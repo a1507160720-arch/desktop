@@ -1,0 +1,12 @@
+/DailyWorkDesk.exe
+/Regression.exe
+/data/
+/demo-data/
+/dist/
+/migration/
+/.testing/
+/.releases/
+/.env
+/.env.*
+*.local.json
+*.log
