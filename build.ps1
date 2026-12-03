@@ -1,9 +1,17 @@
 param(
-    [string]$OutputPath = (Join-Path $PSScriptRoot 'DailyWorkDesk.exe'),
-    [switch]$Regression
+    [string]$OutputPath,
+    [switch]$Regression,
+    [switch]$Design,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$OutputPath) { $OutputPath = Join-Path $PSScriptRoot $(if ($Regression) { 'Regression.exe' } else { 'DailyWorkDesk.exe' }) }
+if (!$Offline) {
+    & (Join-Path $PSScriptRoot 'src/Workbench/build.ps1') -OutputPath $OutputPath -Regression:$Regression -Design:$Design
+    return
+}
+if ($Design) { throw 'The design build is only available for the workbench profile.' }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $references = @('System.Xaml.dll', 'System.Web.Extensions.dll', 'WPF/WindowsBase.dll', 'WPF/PresentationCore.dll', 'WPF/PresentationFramework.dll', 'WPF/UIAutomationTypes.dll')

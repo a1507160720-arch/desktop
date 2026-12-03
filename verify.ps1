@@ -8,8 +8,8 @@ $runPath = Join-Path $testParent ($testPrefix + [Guid]::NewGuid().ToString('N'))
 try {
     $candidate = Join-Path $runPath 'DailyWorkDesk.exe'
     $regression = Join-Path $runPath 'Regression.exe'
-    & (Join-Path $PSScriptRoot 'build.ps1') -OutputPath $candidate
-    & (Join-Path $PSScriptRoot 'build.ps1') -OutputPath $regression -Regression
+    & (Join-Path $PSScriptRoot 'build.ps1') -Offline -OutputPath $candidate
+    & (Join-Path $PSScriptRoot 'build.ps1') -Offline -OutputPath $regression -Regression
     $stdout = Join-Path $runPath 'regression.stdout'
     $stderr = Join-Path $runPath 'regression.stderr'
     $arguments = @{ FilePath = $regression; WorkingDirectory = $runPath; NoNewWindow = $true;
