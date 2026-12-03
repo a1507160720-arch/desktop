@@ -6,7 +6,7 @@
 
 解压 Windows x64 便携包后启动 `DailyWorkDesk.exe`。打开「项目看板」新建工作，从工作卡登记阶段、结果、里程碑和资料链接。在「要求交接」将内容存入本机队列，再用「登记回执」录入实际进度。接手方是本地标签，便于筛选历史记录。
 
-公开版启动时无需账号。工作区没有后台归集、开机启动、模型投递、遥测或自动更新。主动点击 HTTPS 链接时，Windows 会在关联的浏览器中打开它。
+公开版首次启动无需账号。默认不开启后台归集和开机启动。需要模型协作时，可按下文配置本机连接，并在工作级绑定和授权后启用。主动点击 HTTPS 链接时，Windows 会在关联的浏览器中打开它。
 
 工作、请求和人工反馈分别保存为 `data/events.jsonl`、`data/requests/events.jsonl` 和 `data/feedback/events.jsonl`。请求附件保存在 `data/requests/attachments/`。迁移时备份并复制整个 `data` 目录。界面上的导出仅包含工作时间轴日志，用于独立导入或审阅。
 
@@ -19,11 +19,12 @@
 .\DailyWorkDesk.exe --demo
 ```
 
-已有日志可放进一个独立的本机目录。用公开版查看生产数据前，先复制日志及所需的本地附件。保留原始工作区及连接配置。
+离线版可指定独立的本机数据目录。用公开版查看生产数据前，先复制日志及所需的本地附件。保留原始工作区及连接配置。
 
 ```powershell
-.\DailyWorkDesk.exe --data-dir '.\独立 工作区'
-.\DailyWorkDesk.exe --data-dir '.\独立 工作区' --export '.\工作日志.jsonl'
+.\build.ps1 -Offline -OutputPath '.\DailyWorkDesk-Offline.exe'
+.\DailyWorkDesk-Offline.exe --data-dir '.\独立 工作区'
+.\DailyWorkDesk-Offline.exe --data-dir '.\独立 工作区' --export '.\工作日志.jsonl'
 ```
 
 ## 构建与验证
@@ -34,10 +35,23 @@
 .\build.ps1
 .\verify.ps1 -DataOnly
 .\verify.ps1
+.\scripts\Verify-Workbench.ps1
 ```
 
-`-DataOnly` 验证 JSONL、命令行、本机队列与回执。完整回归还检查 WPF 控件，需要有桌面会话的 Windows 环境。`src/Core` 保存数据模型、JSONL 持久化和本地队列。`src/Desktop` 保存启动入口、应用服务和 WPF 界面。两者编译成一个应用程序。
+默认构建同步生产版的工作台，包括浏览器协作、绑定对话和来源链接入口。`-Offline` 可构建 v0.1 的本地交接界面。`verify.ps1` 验证离线版，`-DataOnly` 只运行数据与命令行回归。`Verify-Workbench.ps1` 构建新版，并使用 Python 3.11 或更高版本验证 Gemini 标签恢复。`-DesktopSmoke` 额外检查全新工作区的启动行为，需要 Windows 桌面会话。
 
-打包前运行 `scripts/Test-PublicSources.ps1`。在具备桌面会话的 Windows 环境运行 `scripts/New-WindowsPackage.ps1`，会先验证回归及零配置启动，再生成 ZIP 和 SHA-256 校验文件。启动检查采样核对刷新的进程树和 TCP 连接，并比较启动项。断网操作可另用演示工作区验证。
+## Gemini 绑定与标签恢复
+
+生产同步基线为 `1efe7cd`。恢复时按绑定网址识别同一对话，确认旧页关闭后才重开。具有草稿、附件或正在输出的页面会保留，工作台中的来源入口使用受管连接。
+
+准备本机 Python 3.11 或更高版本、Node.js、Playwright MCP 和已登录的日常 Chrome。使用本机 TOML 中的 `[mcp_servers.playwright_gemini]` 配置。`command` 指向你的 Node.js 可执行文件，`args` 的首项为 Playwright MCP `cli.js` 的绝对路径。日常 Chrome 模式还需要 Playwright 浏览器连接扩展，首次连接时按浏览器提示授权。可使用 `DAILY_WORK_DESK_PYTHON` 指定本机 Python。
+
+```powershell
+.\DailyWorkDesk.exe --conversation-enable '<本机 MCP 配置>' '<本机 Chrome 用户数据目录>'
+```
+
+在工作台的「绑定对话」中为当前工作设置 Gemini 原网址，再从「归集设置」连接日常 Chrome。显式使用 `--conversation-enable-startup` 可登记此安装的 Windows 开机启动项。使用 `--conversation-disable` 停用本工作区的后台归集，并移除指向此安装的启动项。账号、授权与绑定保存在本机。WorkBuddy CLI 可由系统安装信息发现，也可使用 `DAILY_WORK_DESK_WORKBUDDY_CLI` 指定安装入口。
+
+运行 `scripts/Test-PublicSources.ps1` 可检查公开源码范围。`scripts/New-WindowsPackage.ps1` 用于重建 v0.1 离线便携包。启动检查采样核对进程树和 TCP 连接，并比较启动项。断网操作可另用演示工作区验证。
 
 许可证为 [MIT](LICENSE)。系统组件及设计参考见 [第三方说明](THIRD_PARTY_NOTICES.md)。

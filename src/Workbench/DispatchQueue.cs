@@ -1,0 +1,354 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+
+namespace DailyWorkDesk
+{
+    internal sealed class RequestItem
+    {
+        public string Id { get; set; }
+        public string Title { get; set; }
+        public string Destination { get; set; }
+        public string Target { get; set; }
+        public string Body { get; set; }
+        public string WorkId { get; set; }
+        public string State { get; set; }
+        public string CreatedAt { get; set; }
+        public string UpdatedAt { get; set; }
+        public string Receipt { get; set; }
+        public List<RequestAttachment> Attachments { get; set; }
+        public string AttachmentShareUrl { get; set; }
+        public string SummaryDraft { get; set; }
+        public string MentionContext { get; set; }
+        public string SharedWorkContext { get; set; }
+        public bool GeminiDirect { get; set; }
+        public string GeminiReplyRoot { get; set; }
+        public string AssistantAction { get; set; }
+        internal bool Delivered;
+        internal string GeminiQuestionReceipt;
+        internal string WorkBuddyClaim, WorkBuddyDesktopBaseline, WorkBuddyDesktopClaimedAt, WorkBuddyDesktopVerifiedAt, WorkBuddyNativeQuestionId, WorkBuddyNotifiedCodex;
+    }
+
+    internal sealed class RequestAttachment
+    {
+        internal static readonly Regex KeyPattern = new Regex(@"\A[a-f0-9]{32}/[1-9][0-9]*(?:\.[A-Za-z0-9]{1,12})?\z");
+        public string Name { get; set; }
+        public string StorageKey { get; set; }
+        public long Bytes { get; set; }
+    }
+
+    internal sealed class RequestFileDraft
+    {
+        internal string Name;
+        internal string SourcePath;
+        internal byte[] ImageBytes;
+
+        internal static FileStream OpenSource(string path)
+        {
+            try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+            catch (IOException error)
+            {
+                if (error.HResult != unchecked((int)0x80070020) && error.HResult != unchecked((int)0x80070021)) throw;
+                throw new IOException("「" + Path.GetFileName(path) + "」无法读取，其他程序正在锁定文件。请关闭该文件或另存副本后重试。", error);
+            }
+        }
+    }
+
+    internal sealed partial class DispatchQueue
+    {
+        internal const string DotDestination = "Dot";
+        internal static readonly string[] Destinations = { DotDestination, "Gemini", "DeepSeek", "Codex", WorkBuddyHistory.Provider };
+        internal static readonly System.Collections.ObjectModel.ReadOnlyCollection<string> States =
+            Array.AsReadOnly(new[] { "待转交", "已转交", "处理中", "待验收", "完成", "受阻", "已取消" });
+        private const string Pending = "待转交";
+        private const string Unlinked = "无关联工作";
+        private static readonly Dictionary<string, string[]> Transitions = new Dictionary<string, string[]> {
+            { Pending, new[] { "已转交", "处理中", "受阻", "已取消" } },
+            { "已转交", new[] { "处理中", "待验收", "受阻", "已取消" } },
+            { "处理中", new[] { "已转交", "待验收", "受阻", "已取消" } },
+            { "待验收", new[] { "完成", "处理中", "受阻", "已取消" } },
+            { "受阻", new[] { Pending, "已转交", "处理中", "已取消" } },
+            { "完成", new string[0] },
+            { "已取消", new string[0] }
+        };
+        private readonly WorkStore work;
+        private readonly WorkStore requests;
+        private readonly WorkStore feedback;
+
+        internal DispatchQueue(WorkStore work, string storageRoot = null, bool preserveBody = false)
+        {
+            this.work = work;
+            string directory = storageRoot ?? work.DirectoryPath;
+            requests = new WorkStore(Path.Combine(directory, "requests"), Transitions.Keys.ToArray(),
+                preserveBody ? Coordination.AssistantBodyLimit : 4000, true, preserveBody);
+            feedback = new WorkStore(Path.Combine(directory, "feedback"), new[] { "反馈" }, 4000);
+        }
+
+        internal string Revision() { return requests.Revision() + "|" + feedback.Revision(); }
+        internal string RequestRevision() { return requests.Revision(); }
+
+        internal List<WorkEvent> ReadFeedback(string workId)
+        {
+            return feedback.Events().Where(item => workId == null || item.WorkId == workId).Reverse()
+                .OrderByDescending(item => item.RecordedAt, StringComparer.Ordinal).ToList();
+        }
+
+        internal ImportResult ImportFeedback(string file)
+        {
+            var incoming = new Dictionary<string, string>(StringComparer.Ordinal);
+            return feedback.Import(file, FeedbackValidator(), ReplyMarkdown.BodyLimit, (item, previous) => {
+                string body = item.Note;
+                bool modelReply = ReplyMarkdown.Supports(item.Project) && !IsViewReceipt(item);
+                if (!modelReply && body.Trim().Length > ReplyMarkdown.CardLimit)
+                    throw new InvalidDataException("状态回执最多 4000 字符。");
+                item.Note = (modelReply ? ReplyMarkdown.CardText(body) : body).Trim();
+                if (!modelReply) return null;
+                if (previous == null)
+                {
+                    incoming.Add(item.EventId, body);
+                    return () => ReplyMarkdown.ArchiveEvent(work.DirectoryPath, item, item.Project, body);
+                }
+                string recorded;
+                if (!incoming.TryGetValue(item.EventId, out recorded))
+                    recorded = ReplyMarkdown.FullEventText(work.DirectoryPath, previous);
+                if (body.Trim() != previous.Note && body.Trim() != recorded.Trim())
+                    throw new InvalidDataException("反馈 " + item.EventId + " 的原文不同。本批未写入。");
+                return null;
+            });
+        }
+
+        internal const string Viewed = "已查看";
+
+        internal static bool IsViewReceipt(WorkEvent item)
+        {
+            return item.Project == DotDestination && item.Title == Viewed;
+        }
+
+        internal ImportResult RecordDotView(string workId, string receiptId, string viewedAt)
+        {
+            if (String.IsNullOrWhiteSpace(receiptId)) throw new InvalidDataException("请提供稳定的 Dot 查看回执 ID。");
+            return feedback.ImportEvent(new WorkEvent {
+                EventId = "dot-view-" + receiptId, WorkId = workId, RecordedAt = viewedAt,
+                Project = DotDestination, Title = Viewed, Status = "反馈", Source = "Dot 查看回执",
+                Note = "Dot 已查看工作进展。", Milestones = new List<string>()
+            }, FeedbackValidator());
+        }
+
+        internal ImportResult ImportDotSummary(WorkEvent item)
+        {
+            return feedback.ImportEvent(item, FeedbackValidator());
+        }
+
+        internal void AddFeedback(string workId, string destination, string body, string source, string link, string requestId,
+            string geminiNativeReplyId = null)
+        {
+            var entry = new WorkEvent { EventId = "feedback-" + Guid.NewGuid().ToString("N"), WorkId = workId,
+                Project = destination, Title = "反馈", Status = "反馈", Note = body, Source = source,
+                RecordedAt = WorkStore.Now.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
+                Milestones = new List<string>(), Next = requestId, Link = link, GeminiNativeReplyId = geminiNativeReplyId };
+            bool modelReply = ReplyMarkdown.Supports(destination);
+            if (modelReply) entry.Note = ReplyMarkdown.CardText(body);
+            var validate = FeedbackValidator(nativeGeminiReceipt: geminiNativeReplyId != null);
+            feedback.ImportEvent(entry, item => {
+                validate(item);
+                if (modelReply) ReplyMarkdown.ArchiveEvent(work.DirectoryPath, item, destination, body);
+            });
+        }
+
+        private Action<WorkEvent> FeedbackValidator(bool dotExecutionDelivery = false, bool nativeGeminiReceipt = false)
+        {
+            var workIds = new HashSet<string>(work.Read(WorkStore.Now.Date).Work.Select(item => item.WorkId));
+            var byId = Read().ToDictionary(item => item.Id);
+            return item =>
+            {
+                RequestItem request = null;
+                if (item.Next != null) byId.TryGetValue(item.Next, out request);
+                if (!dotExecutionDelivery && request != null && IsDotTask(request))
+                    throw new InvalidDataException("Dot 执行事项须用领取凭证登记回复。");
+                if (item.GeminiNativeReplyId != null && (!nativeGeminiReceipt || request == null ||
+                    request.GeminiQuestionReceipt == null || request.Target != item.Link))
+                    throw new InvalidDataException("Gemini 原生回复编号须由本轮原页回执登记。");
+                if (!workIds.Contains(item.WorkId) || !Destinations.Contains(item.Project))
+                    throw new InvalidDataException("反馈必须关联已有工作及一个可选接手方。");
+                if (item.Next != null && (request == null || request.WorkId != item.WorkId || request.Destination != item.Project))
+                    throw new InvalidDataException("反馈关联请求必须属于同一项工作和接手方。");
+            };
+        }
+
+        internal List<RequestItem> Read()
+        {
+            return requests.Events().GroupBy(x => x.WorkId)
+                .Select(group => {
+                    var item = ToItem(group.First(), group.Last());
+                    item.Delivered = group.Any(entry => entry.Status == "已转交" || entry.Status == "待验收" || entry.Status == "完成") ||
+                        (item.Destination == DotDestination && group.Any(entry => entry.Status == "处理中" &&
+                            entry.EventId.StartsWith("dot-claim-", StringComparison.Ordinal) && entry.Blocker == DotClaimReceipt));
+                    if (item.Destination == WorkBuddyHistory.Provider)
+                    {
+                        item.WorkBuddyClaim = group.Select(entry => WorkBuddyDelivery.ClaimId(entry.Blocker)).LastOrDefault(key => key != null);
+                        item.WorkBuddyNotifiedCodex = group.Select(entry => WorkBuddyDelivery.NotifiedCodex(entry.Blocker))
+                            .LastOrDefault(thread => thread != null);
+                        var desktop = group.LastOrDefault(entry => WorkBuddyDelivery.DesktopBaseline(entry.Blocker) != null);
+                        item.WorkBuddyDesktopBaseline = desktop == null ? null : WorkBuddyDelivery.DesktopBaseline(desktop.Blocker);
+                        item.WorkBuddyDesktopClaimedAt = desktop == null ? null : desktop.RecordedAt;
+                        var verified = group.LastOrDefault(entry => entry.Blocker == WorkBuddyDelivery.DesktopVerifiedReceipt);
+                        item.WorkBuddyDesktopVerifiedAt = verified == null ? null : verified.RecordedAt;
+                        item.WorkBuddyNativeQuestionId = group.Select(entry => WorkBuddyDelivery.NativeQuestionId(entry.Blocker))
+                            .LastOrDefault(receipt => receipt != null);
+                        item.Delivered = item.WorkBuddyNativeQuestionId != null;
+                    }
+                    if (item.Destination == "Gemini")
+                    {
+                        var receipts = group.Where(e => e.Status == "已转交" && e.Next == item.Target &&
+                            (e.Blocker ?? "").StartsWith(WebRelay.DirectReceipt, StringComparison.Ordinal))
+                            .Select(e => e.Blocker.Substring(WebRelay.DirectReceipt.Length)).Distinct().Take(2).ToArray();
+                        if (receipts.Length == 1 && Regex.IsMatch(receipts[0], @"\A用户:[0-9a-fA-F]{8,64}\z"))
+                            item.GeminiQuestionReceipt = receipts[0];
+                    }
+                    return item;
+                })
+                .OrderByDescending(x => x.UpdatedAt, StringComparer.Ordinal).ToList();
+        }
+
+        internal static List<RequestItem> Filter(IEnumerable<RequestItem> items, string destination, string state)
+        {
+            return items.Where(item => (destination == null || item.Destination == destination) &&
+                (state == null || item.State == state)).ToList();
+        }
+
+        internal RequestItem Publish(string destination, string target, string title, string body, string workId,
+            IList<RequestFileDraft> attachments = null, string attachmentShareUrl = null, string summaryDraft = null, string mentionContext = null,
+            string sharedWorkContext = null, string assistantAction = null, string geminiReplyRoot = null, bool geminiDirect = false, string assignmentKey = null)
+        {
+            if (!Destinations.Contains(destination)) throw new InvalidDataException("请选择接手方。");
+            if (!String.IsNullOrWhiteSpace(workId) && !work.Read(WorkStore.Now.Date).Work.Any(candidate => candidate.WorkId == workId))
+                throw new InvalidDataException("关联工作不存在。");
+            if (destination == WorkBuddyHistory.Provider)
+            {
+                var binding = WorkBindings.WorkBuddyContact(new Coordination(work).Route(), workId);
+                if (!binding.Dedicated || binding.Target != target || WorkBindings.WorkBuddyId(target) == null)
+                    throw new InvalidDataException("WorkBuddy 绑定已更新，请核对原对话后重试。");
+                if (String.IsNullOrWhiteSpace(body) || body.Length > WorkBuddyDelivery.BodyLimit ||
+                    (attachments != null && attachments.Count > 0) || attachmentShareUrl != null || mentionContext != null ||
+                    (sharedWorkContext != null && !SharedConversation.IsBodyOnly(sharedWorkContext)) ||
+                    summaryDraft != null || assistantAction != null || geminiReplyRoot != null || geminiDirect)
+                    throw new InvalidDataException("WorkBuddy 原对话目前接收当前工作的文字消息。");
+            }
+            var entry = new WorkEvent {
+                Project = destination, Title = title, Status = Pending, Note = body,
+                Source = String.IsNullOrWhiteSpace(workId) ? Unlinked : workId, Next = target, Link = attachmentShareUrl,
+                AssistantSummaryDraft = summaryDraft, MentionContext = mentionContext, SharedWorkContext = sharedWorkContext,
+                AssistantAction = assistantAction, GeminiReplyRoot = geminiReplyRoot, GeminiDirect = geminiDirect
+            };
+            if (attachments == null || attachments.Count == 0)
+            {
+                var saved = requests.Save(entry, assignmentKey);
+                return ToItem(saved, saved);
+            }
+
+            string batch = Guid.NewGuid().ToString("N");
+            string folder = Path.Combine(requests.DirectoryPath, "attachments", batch);
+            Directory.CreateDirectory(folder);
+            try
+            {
+                entry.RequestAttachments = new List<RequestAttachment>(attachments.Count);
+                for (int i = 0; i < attachments.Count; i++)
+                {
+                    var draft = attachments[i];
+                    string extension = Path.GetExtension(draft.Name);
+                    if (!Regex.IsMatch(extension, @"\A\.[A-Za-z0-9]{1,12}\z")) extension = "";
+                    string storedName = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + extension;
+                    using (var file = new FileStream(Path.Combine(folder, storedName), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        if (draft.ImageBytes != null) file.Write(draft.ImageBytes, 0, draft.ImageBytes.Length);
+                        else using (var source = RequestFileDraft.OpenSource(draft.SourcePath))
+                        {
+                            long length = source.Length;
+                            DateTime modified = File.GetLastWriteTimeUtc(draft.SourcePath);
+                            source.CopyTo(file);
+                            if (file.Length != length || source.Length != length || File.GetLastWriteTimeUtc(draft.SourcePath) != modified)
+                                throw new IOException("「" + draft.Name + "」在复制时发生变化。请在保存完成后重试。");
+                        }
+                        file.Flush(true);
+                        entry.RequestAttachments.Add(new RequestAttachment { Name = draft.Name,
+                            StorageKey = batch + "/" + storedName, Bytes = file.Length });
+                    }
+                }
+                var saved = requests.Save(entry);
+                return ToItem(saved, saved);
+            }
+            catch
+            {
+                Directory.Delete(folder, true);
+                throw;
+            }
+        }
+
+        internal string AttachmentFolder(RequestItem item)
+        {
+            var first = item.Attachments == null ? null : item.Attachments.FirstOrDefault();
+            if (first == null || !RequestAttachment.KeyPattern.IsMatch(first.StorageKey))
+                throw new InvalidDataException("没有可定位的附件。");
+            return Path.Combine(requests.DirectoryPath, "attachments", first.StorageKey.Split('/')[0]);
+        }
+
+        internal RequestItem Update(string id, string state, string receipt, string geminiTarget = null, bool authorizeFiles = false)
+        {
+            if (IsDotExecutionId(id) || (IsDirectDotId(id) &&
+                IsDirectDotTask(Read().SingleOrDefault(item => item.Id == id))))
+                return WithDotTaskLock(id, () => {
+                    if (state != "已取消" || (File.Exists(SummaryPath("Gemini", id, "summary.md")) || File.Exists(SummaryPath("Codex", id, "summary.md"))) || feedback.Events().Any(e => e.Next == id))
+                        throw new InvalidDataException("Dot 执行事项通过领取和交付登记状态。");
+                    return UpdateCore(id, state, receipt, null, false);
+                });
+            return UpdateCore(id, state, receipt, geminiTarget, authorizeFiles);
+        }
+
+        internal bool AdvanceWorkBuddy(RequestItem expected, string state, string receipt)
+        {
+            return WithDotTaskLock(expected.Id, () => {
+                var current = Read().SingleOrDefault(item => item.Id == expected.Id);
+                if (current == null || current.Destination != WorkBuddyHistory.Provider || current.Target != expected.Target ||
+                    current.State != expected.State || current.UpdatedAt != expected.UpdatedAt || current.Receipt != expected.Receipt) return false;
+                UpdateCore(current.Id, state, receipt, workBuddy: true);
+                return true;
+            });
+        }
+
+        private RequestItem UpdateCore(string id, string state, string receipt, string geminiTarget = null, bool authorizeFiles = false, bool workBuddy = false)
+        {
+            if (String.IsNullOrWhiteSpace(receipt))
+                throw new InvalidDataException("登记状态时须填写可核查的回执或原因。");
+            var history = requests.Events().Where(x => x.WorkId == id).ToList();
+            if (history.Count == 0) throw new InvalidDataException("请求 ID 不存在。");
+            var item = history.Last();
+            if (item.Project == WorkBuddyHistory.Provider && !workBuddy)
+                throw new InvalidDataException("WorkBuddy 投递状态由原对话回执登记。");
+            if (state == item.Status && receipt.Trim() == item.Blocker && geminiTarget == null) return ToItem(history[0], item);
+            if (state != item.Status && !Transitions[item.Status].Contains(state))
+                throw new InvalidDataException("不能从「" + item.Status + "」转为「" + state + "」。");
+            item.Status = state;
+            item.Blocker = receipt.Trim();
+            if (geminiTarget != null)
+            {
+                item.Next = geminiTarget;
+                if (authorizeFiles) item.Link = geminiTarget;
+            }
+            return ToItem(history[0], requests.Save(item));
+        }
+
+        private static RequestItem ToItem(WorkEvent first, WorkEvent latest)
+        {
+            return new RequestItem {
+                Id = latest.WorkId, Title = first.Title, Destination = first.Project, Target = latest.Next,
+                Body = first.Note, WorkId = first.Source == Unlinked ? null : first.Source, State = latest.Status,
+                CreatedAt = first.RecordedAt, UpdatedAt = latest.RecordedAt, Receipt = latest.Blocker,
+                Attachments = first.RequestAttachments ?? new List<RequestAttachment>(), AttachmentShareUrl = latest.Link,
+                SummaryDraft = first.AssistantSummaryDraft, MentionContext = first.MentionContext, SharedWorkContext = first.SharedWorkContext,
+                AssistantAction = first.AssistantAction, GeminiReplyRoot = first.GeminiReplyRoot, GeminiDirect = first.GeminiDirect
+            };
+        }
+    }
+}
