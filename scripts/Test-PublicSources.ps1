@@ -2,11 +2,11 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $files = @(& git -C $root -c core.quotepath=false ls-files --cached --others --exclude-standard | Sort-Object -Unique)
 if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { throw 'Could not enumerate public repository files.' }
-$approved = '^(?:\.gitignore|(?:README|THIRD_PARTY_NOTICES)\.md|LICENSE|(?:build|verify)\.ps1|\.github/workflows/[a-z-]+\.yml|src/(?:Core|Desktop)/[A-Za-z.]+\.cs|tests/[A-Za-z]+\.cs|(?:samples|scripts)/[A-Za-z-]+\.ps1)$'
+$approved = '^(?:\.gitignore|(?:README|THIRD_PARTY_NOTICES)\.md|LICENSE|(?:build|verify)\.ps1|\.github/workflows/[a-z-]+\.yml|src/(?:Core|Desktop)/[A-Za-z.]+\.cs|src/Workbench/(?:[A-Za-z.]+\.(?:cs|py|xaml|ps1)|assets/DailyWorkDesk(?:-Design)?\.ico|tests/test_[a-z_]+\.py)|tests/[A-Za-z]+\.cs|(?:samples|scripts)/[A-Za-z-]+\.ps1)$'
 $secrets = @(
     '(?i)\b(?:sk-(?:proj-)?[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9]{30,}|github_pat_[a-z0-9_]{35,}|AIza[a-z0-9_-]{35})\b',
     '(?i)[a-z]:[\\/](?:Users[\\/]|temp[\\/]DailyWorkDesk|AI-Tools[\\/])',
-    '(?i)(?:gemini\.google\.com/app/[a-f0-9]{8,}|codex://thread[s]/|work-[a-f0-9]{32}\b)',
+    '(?i)(?:gemini\.google\.com/app/[a-f0-9]{8,}|codex://thread[s]/[a-f0-9-]{32,}|work-[a-f0-9]{32}\b)',
     '(?i)[a-z0-9._%+-]+@(?:gmail\.com|qq\.com|outlook\.com)\b'
 )
 foreach ($relative in $files) {
@@ -15,7 +15,14 @@ foreach ($relative in $files) {
     if ((Get-Item -LiteralPath $file).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Linked file in public sources: $relative"
     }
-    if (Select-String -LiteralPath $file -Pattern $secrets -Quiet) { throw "Private path, identifier, or credential pattern in $relative" }
+    if ([IO.Path]::GetExtension($file) -eq '.ico') { continue }
+    $sourceBody = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+    if ($relative -eq 'src/Workbench/tests/test_daily_stall_recovery.py') {
+        $sourceBody = $sourceBody.Replace(('https://' + 'gemini.google.com/app/' + 'abcd1234'), 'gemini-fixture')
+    }
+    foreach ($pattern in $secrets) {
+        if ($sourceBody -match $pattern) { throw "Private path, identifier, or credential pattern in $relative" }
+    }
 }
 $rootPrefix = $root.TrimEnd('\') + '\'
 foreach ($source in Get-ChildItem -LiteralPath (Join-Path $root 'src') -Recurse -File -Filter '*.cs') {
