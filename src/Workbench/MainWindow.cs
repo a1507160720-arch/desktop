@@ -44,7 +44,7 @@ namespace DailyWorkDesk
         private const string WorkSurfaceOutline = "#DCE5EF";
         private const double CardRadius = 12;
         private const double PanelRadius = 15;
-        private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "要求交接", "文件记录", "工作助手" };
+        private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "待处理", "文件记录", "工作助手" };
         private static readonly int[] SidebarViews = { 1, 3, FileHistoryView };
         private TextBlock _headerTitleText;
         private StackPanel _dateBarPanel;
@@ -218,6 +218,7 @@ namespace DailyWorkDesk
                     if (idx == 3)
                     {
                         _requestAlert = AlertColor.None;
+                        _showHandoffHistory = false;
                         if (!primaryComposer.Sending) ActivateWorkDraft(null);
                     }
                     else if (idx == 2) _historyStatusFilter = null;
@@ -279,6 +280,8 @@ namespace DailyWorkDesk
                 if (!primaryComposer.Sending) ActivateWorkDraft(null);
                 requestDestination = null;
                 requestState = null;
+                _showHandoffHistory = false;
+                _pendingWork = _pendingStatus = _pendingRecipient = null;
                 _requestAlert = color;
             }
             else
@@ -301,7 +304,7 @@ namespace DailyWorkDesk
             var current = ReadBadgeCounts(() => CountWorkAlerts(_services.Read(today)));
             var handoffs = ReadBadgeCounts(_services.CountHandoffAlerts);
             SetNavBadgePair(1, current, "受阻", "待确认");
-            SetNavBadgePair(3, handoffs, "受阻或入队待核对", "待转交、待接手或待验收");
+            SetNavBadgePair(3, handoffs, "受阻或待核对", "未接手或待确认");
             if (current != null && handoffs != null) _lastNavRevision = revision;
         }
 
@@ -607,18 +610,18 @@ namespace DailyWorkDesk
             _dateBarPanel.Visibility = (viewIndex == 2) ? Visibility.Visible : Visibility.Collapsed;
             _workControls.Visibility = viewIndex == 3 || viewIndex == FileHistoryView || viewIndex == WorkAssistantView
                 ? Visibility.Collapsed : Visibility.Visible;
-            primaryComposer.Frame.Visibility = viewIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
 
+            int sidebarSelection = viewIndex == 3 && _followWorkId != null ? _followReturnView : viewIndex;
             foreach (int i in SidebarViews)
             {
-                bool active = (i == viewIndex);
+                bool active = (i == sidebarSelection);
                 _navButtons[i].Tag = active;
                 AutomationProperties.SetItemStatus(_navButtons[i], active ? "当前视图" : "");
                 _navButtons[i].Background = active ? CreateBrush("#2563EB") : Brushes.Transparent;
                 _navButtons[i].Foreground = active ? Brushes.White : CreateBrush("#CBD5E1");
                 _navButtons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             }
-            bool assistantActive = viewIndex == WorkAssistantView;
+            bool assistantActive = sidebarSelection == WorkAssistantView;
             _workAssistantNavigation.Tag = assistantActive;
             _workAssistantNavigation.Background = assistantActive ? CreateBrush("#2563EB") : Brushes.Transparent;
             _workAssistantNavigation.Foreground = assistantActive ? Brushes.White : CreateBrush("#CBD5E1");
@@ -763,6 +766,7 @@ namespace DailyWorkDesk
             _viewRefreshVersion++;
             _conversationRefreshDeferred = false;
             if (_currentView != 3 || _followWorkId == null) PlacePrimaryComposer(_handoffComposerHost);
+            primaryComposer.Frame.Visibility = _currentView == 3 && _followWorkId != null ? Visibility.Visible : Visibility.Collapsed;
             _refreshFeedbackSelection = null;
             CheckQueuedSharedDraft(primaryComposer);
             RefreshNavBadges();
@@ -780,9 +784,9 @@ namespace DailyWorkDesk
             {
                 try
                 {
-                    _headerTitleText.Text = _followWorkId == null ? "要求交接" : "工作跟进";
+                    _headerTitleText.Text = _followWorkId != null ? "工作跟进" : _showHandoffHistory ? "交接记录" : "待处理";
                     if (_followWorkId != null) _services.RefreshConversationActivity();
-                    _contentHost.Content = _followWorkId == null ? BuildRequestsView() : BuildWorkFollowup(_followWorkId);
+                    _contentHost.Content = _followWorkId == null ? BuildRequestsView(preserveBoardScroll) : BuildWorkFollowup(_followWorkId);
                     if (primaryComposer.Recipient == "Gemini" && primaryComposer.WebTarget == null && primaryComposer.Work != null)
                         SyncComposerAttachmentSharing(primaryComposer);
                     SyncComposerSend(primaryComposer);

@@ -19,7 +19,7 @@ namespace DailyWorkDesk
         private const string RequestFileDirection = "请求附件";
         private const string ResultFileDirection = "返回文件";
         private const string WorkFileDirection = "工作资料";
-        private ComboBox _fileHistoryDay, _fileHistoryWork, _fileHistoryDirection;
+        private ComboBox _fileHistoryDay, _fileHistoryWork, _fileHistoryDirection, _fileHistoryFormat;
         private TextBox _fileHistorySearch;
         private TextBlock _fileHistoryCount, _fileHistoryEmpty;
         private DataGrid _fileHistoryGrid;
@@ -39,6 +39,7 @@ namespace DailyWorkDesk
         private sealed class FileHistoryEntry
         {
             public string Name { get; set; }
+            public string DisplayName { get; set; }
             public string Direction { get; set; }
             public string Source { get; set; }
             public string RecordedAt { get; set; }
@@ -50,6 +51,9 @@ namespace DailyWorkDesk
             public bool CanOpen { get; set; }
             public bool CanAttach { get; set; }
             public bool CanLocate { get; set; }
+            public string MessageWork { get; set; }
+            public string MessageId { get; set; }
+            public bool CanNavigate { get { return MessageId != null && MessageWork != null; } }
             public string Availability { get; set; }
             public string StatusLabel { get { return Availability == "可用" ? "" : Availability; } }
             public string Details { get { return Source + "  ·  " + Time; } }
@@ -73,7 +77,9 @@ namespace DailyWorkDesk
             works.Add("", new FileHistoryChoice { Key = "", Label = "未关联工作" });
             var rows = new List<FileHistoryEntry>();
             var groups = new Dictionary<string, FileHistoryChoice>(StringComparer.Ordinal);
-            foreach (var request in _dispatch.Read().Where(item => item.Attachments.Count > 0))
+            var requests = _dispatch.Read();
+            var requestsById = requests.ToDictionary(item => item.Id, StringComparer.Ordinal);
+            foreach (var request in requests.Where(item => item.Attachments.Count > 0))
                 AddRequestFiles(rows, request, _dispatch.AttachmentFolder(request), request.WorkId, null, request.Destination);
 
             foreach (var ticket in _services.Coordination.ReadFileTickets())
@@ -81,15 +87,21 @@ namespace DailyWorkDesk
                 string partner = ticket.DesignPartner ?? ticket.Request.Destination;
                 string attachmentWorkId = ticket.Request.AssistantAction == Coordination.CreateWorkAction &&
                     works.ContainsKey(ticket.Id) ? ticket.Id : ticket.OriginWorkId;
-                AddRequestFiles(rows, ticket.Request, ticket.AttachmentDirectory, attachmentWorkId, ticket.OwnerWorkId, partner);
+                AddRequestFiles(rows, ticket.Request, ticket.AttachmentDirectory, attachmentWorkId, ticket.OwnerWorkId, partner, ticket.Id);
                 foreach (var result in ticket.Events.Where(entry => entry.Status == Coordination.Resolved))
                     AddHistoryResults(rows, ResultPaths(result, includeReply: ticket.Request.AssistantAction != Coordination.CreateWorkAction,
                         author: ticket.IsAssistant ? ticket.DesignPartner ?? "Codex" : null),
-                        result, ticket.OriginWorkId, ticket.OwnerWorkId, ticket.Request.Title + " · 协作回传");
+                        result, ticket.OriginWorkId, ticket.OwnerWorkId, ticket.Request.Title + " · 协作回传",
+                        ticket.IsAssistant ? ticket.Id + ":response" : null);
             }
 
             foreach (var feedback in _dispatch.ReadFeedback(null))
-                AddHistoryResults(rows, ResultPaths(feedback, RelayResultImage(feedback)), feedback, feedback.WorkId, null, feedback.Project);
+            {
+                RequestItem origin;
+                var source = feedback.Next != null && requestsById.TryGetValue(feedback.Next, out origin) &&
+                    origin.WorkId == feedback.WorkId ? origin.Title + " · " + feedback.Project : feedback.Project;
+                AddHistoryResults(rows, ResultPaths(feedback, RelayResultImage(feedback)), feedback, feedback.WorkId, null, source, feedback.EventId);
+            }
 
             var existingByWork = rows.SelectMany(row => new[] { row.FirstWorkId, row.SecondWorkId }
                 .Where(id => id != null).Select(id => new { Id = id, row.Path }))
@@ -106,8 +118,16 @@ namespace DailyWorkDesk
                 }
             }
 
+            var archive = Path.Combine(_services.DataDirectory, "reply-markdown") + Path.DirectorySeparatorChar;
             foreach (var row in rows)
             {
+                if (row.Path.StartsWith(archive, StringComparison.OrdinalIgnoreCase) &&
+                    row.Name.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                {
+                    int marker = row.Name.IndexOf(" 回复 ", StringComparison.Ordinal);
+                    if (marker > 0 && ReplyMarkdown.Supports(row.Name.Substring(0, marker)))
+                        row.DisplayName = row.Name.Substring(0, marker + 3);
+                }
                 if (!works.ContainsKey(row.FirstWorkId)) row.FirstWorkId = "";
                 if (row.SecondWorkId == row.FirstWorkId || (row.SecondWorkId != null && !works.ContainsKey(row.SecondWorkId)))
                     row.SecondWorkId = null;
@@ -124,21 +144,21 @@ namespace DailyWorkDesk
             return rows.OrderByDescending(row => row.RecordedAt, StringComparer.Ordinal).ToList();
         }
 
-        private static void AddRequestFiles(List<FileHistoryEntry> rows, RequestItem request, string folder, string workId, string otherWork, string partner)
+        private static void AddRequestFiles(List<FileHistoryEntry> rows, RequestItem request, string folder, string workId, string otherWork, string partner, string ticketId = null)
         {
             foreach (var file in request.Attachments)
             {
                 string path = Path.Combine(folder, Path.GetFileName(file.StorageKey));
                 rows.Add(CreateFileHistoryEntry(file.Name, path, RequestFileDirection, request.Title + " · " + partner,
-                    request.CreatedAt, workId, otherWork));
+                    request.CreatedAt, workId, otherWork, (ticketId ?? request.Id) + ":request"));
             }
         }
 
-        private static void AddHistoryResults(List<FileHistoryEntry> rows, List<string> paths, WorkEvent result, string workId, string otherWork, string source)
+        private static void AddHistoryResults(List<FileHistoryEntry> rows, List<string> paths, WorkEvent result, string workId, string otherWork, string source, string messageId)
         {
             for (int i = 0; i < paths.Count; i++)
                 rows.Add(CreateFileHistoryEntry(ResultDisplayName(paths[i], i + 1), paths[i], ResultFileDirection, source,
-                    result.RecordedAt, workId, otherWork));
+                    result.RecordedAt, workId, otherWork, messageId));
         }
 
         private static bool IsLocalHistoryPath(string path)
@@ -149,16 +169,17 @@ namespace DailyWorkDesk
         }
 
         private static FileHistoryEntry CreateFileHistoryEntry(string name, string path, string direction, string source,
-            string recordedAt, string workId, string otherWork)
+            string recordedAt, string workId, string otherWork, string messageId = null)
         {
             string folder = Path.GetDirectoryName(path);
             bool local = IsLocalHistoryPath(path);
             bool exists = local && File.Exists(path);
             bool canOpen = exists && (IsAttachmentImage(Path.GetExtension(path)) || ResultLocalPath(path) != null);
             return new FileHistoryEntry {
-                Name = name, Path = path, Directory = folder, Direction = direction, Source = source, RecordedAt = recordedAt,
+                Name = name, DisplayName = name, Path = path, Directory = folder, Direction = direction, Source = source, RecordedAt = recordedAt,
                 FirstWorkId = workId ?? "", SecondWorkId = otherWork, CanOpen = canOpen, CanAttach = exists,
                 CanLocate = local && System.IO.Directory.Exists(folder),
+                MessageWork = workId, MessageId = messageId,
                 Availability = canOpen ? "可用" : exists ? "仅定位" : "本机缺失"
             };
         }
@@ -214,6 +235,9 @@ namespace DailyWorkDesk
             {
                 SetFileChoices(_fileHistoryDay, "全部日期", days);
                 SetFileChoices(_fileHistoryWork, "全部工作", workOptions);
+                SetFileChoices(_fileHistoryFormat, "全部格式", entries.Select(row => row.FileType).Distinct()
+                    .OrderBy(format => format, StringComparer.CurrentCulture)
+                    .Select(format => new FileHistoryChoice { Key = format, Label = format }));
             }
             finally { _syncingFileHistory = false; }
             _fileHistoryRows = new ListCollectionView(entries);
@@ -244,9 +268,14 @@ namespace DailyWorkDesk
             string work = SelectedFileChoice(_fileHistoryWork);
             string direction = SelectedFileChoice(_fileHistoryDirection);
             string search = _fileHistorySearch.Text.Trim();
-            _fileHistoryRows.Filter = item => MatchesFileHistory((FileHistoryEntry)item, day, work, direction, search);
+            string format = SelectedFileChoice(_fileHistoryFormat);
+            _fileHistoryRows.Filter = item => {
+                var row = (FileHistoryEntry)item;
+                return (format == null || row.FileType == format) && MatchesFileHistory(row, day, work, direction, search);
+            };
             int count = _fileHistoryRows.Count;
-            _fileHistoryCount.Text = "共 " + count + " 个文件";
+            int total = ((System.Collections.ICollection)_fileHistoryRows.SourceCollection).Count;
+            _fileHistoryCount.Text = count == total ? "共 " + count + " 个文件" : "显示 " + count + " / " + total + " 个文件";
             _fileHistoryEmpty.Text = _fileHistoryRows.SourceCollection.Cast<FileHistoryEntry>().Any()
                 ? "没有符合筛选条件的文件。" : "暂无请求附件或已回存的文件。";
             _fileHistoryEmpty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -266,9 +295,10 @@ namespace DailyWorkDesk
             _fileHistoryPage = new DockPanel { Margin = new Thickness(23, 17, 23, 19) };
             var filter = new WrapPanel { Margin = new Thickness(0, 0, 0, 9) };
             _fileHistoryDay = AddFileFilter(filter, "日期", 125);
-            _fileHistoryWork = AddFileFilter(filter, "工作", 218);
-            _fileHistoryDirection = AddFileFilter(filter, "类型", 106);
-            SetFileChoices(_fileHistoryDirection, "全部类型", new[] {
+            _fileHistoryWork = AddFileFilter(filter, "工作", 177);
+            _fileHistoryDirection = AddFileFilter(filter, "来源", 109);
+            _fileHistoryFormat = AddFileFilter(filter, "格式", 105);
+            SetFileChoices(_fileHistoryDirection, "全部来源", new[] {
                 new FileHistoryChoice { Key = RequestFileDirection, Label = RequestFileDirection },
                 new FileHistoryChoice { Key = ResultFileDirection, Label = ResultFileDirection },
                 new FileHistoryChoice { Key = WorkFileDirection, Label = WorkFileDirection }
@@ -282,7 +312,7 @@ namespace DailyWorkDesk
             reset.Margin = new Thickness(0, 0, 0, 6);
             reset.Click += delegate {
                 _syncingFileHistory = true;
-                _fileHistoryDay.SelectedIndex = _fileHistoryWork.SelectedIndex = _fileHistoryDirection.SelectedIndex = 0;
+                _fileHistoryDay.SelectedIndex = _fileHistoryWork.SelectedIndex = _fileHistoryDirection.SelectedIndex = _fileHistoryFormat.SelectedIndex = 0;
                 _fileHistorySearch.Clear();
                 _syncingFileHistory = false;
                 ApplyFileHistoryFilter();
@@ -333,7 +363,7 @@ namespace DailyWorkDesk
                 CanUserDeleteRows = false, CanUserReorderColumns = false, CanUserResizeColumns = false, CanUserSortColumns = false,
                 HeadersVisibility = DataGridHeadersVisibility.Column, GridLinesVisibility = DataGridGridLinesVisibility.Horizontal,
                 HorizontalGridLinesBrush = CreateBrush("#EDF1F6"), Background = Brushes.White, BorderThickness = new Thickness(0),
-                RowHeight = 57, RowHeaderWidth = 0, SelectionMode = DataGridSelectionMode.Single };
+                RowHeight = 56, RowHeaderWidth = 0, SelectionMode = DataGridSelectionMode.Single };
             AutomationProperties.SetName(grid, "文件记录列表");
             if (!SystemParameters.HighContrast) StyleFileGrid(grid);
             ScrollViewer.SetHorizontalScrollBarVisibility(grid, ScrollBarVisibility.Disabled);
@@ -343,18 +373,19 @@ namespace DailyWorkDesk
             grid.GroupStyle.Add(FileHistoryGroupStyle("#FFFFFF", "#64748B", 11, 15, 6));
             var fileName = new DataGridTemplateColumn { Header = "文件", Width = new DataGridLength(285), CellTemplate = FileNameTemplate() };
             grid.Columns.Add(fileName);
-            grid.Columns.Add(new DataGridTemplateColumn { Header = "类型", Width = new DataGridLength(102),
+            grid.Columns.Add(new DataGridTemplateColumn { Header = "来源", Width = new DataGridLength(92),
                 CellTemplate = new DataTemplate { VisualTree = FileTypeBadge() } });
             var status = FileText("StatusLabel", "#9A3412", 12, false);
             status.SetValue(FrameworkElement.MarginProperty, new Thickness(6, 0, 0, 0));
-            grid.Columns.Add(new DataGridTemplateColumn { Header = "状态", Width = new DataGridLength(83),
+            grid.Columns.Add(new DataGridTemplateColumn { Header = "状态", Width = new DataGridLength(76),
                 CellTemplate = new DataTemplate { VisualTree = status } });
             var actions = new FrameworkElementFactory(typeof(StackPanel));
             actions.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
             actions.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             actions.AppendChild(FileHistoryAction("打开", "CanOpen", "#1D4ED8", OpenHistoryFile));
             actions.AppendChild(FileHistoryAction("所在文件夹", "CanLocate", "#334155", LocateHistoryFile));
-            grid.Columns.Add(new DataGridTemplateColumn { Header = "操作", Width = new DataGridLength(148),
+            actions.AppendChild(FileHistoryAction("定位对话", "CanNavigate", "#1D4ED8", LocateHistoryMessage));
+            grid.Columns.Add(new DataGridTemplateColumn { Header = "操作", Width = new DataGridLength(197),
                 CellTemplate = new DataTemplate { VisualTree = actions } });
             grid.SizeChanged += delegate {
                 // Group edges and the vertical scrollbar share the grid's viewport.
@@ -368,7 +399,8 @@ namespace DailyWorkDesk
         {
             var header = new Style(typeof(DataGridColumnHeader));
             header.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
-            header.Setters.Add(new Setter(Control.ForegroundProperty, CreateBrush("#64748B")));
+            header.Setters.Add(new Setter(Control.ForegroundProperty, CreateBrush("#475569")));
+            header.Setters.Add(new Setter(Control.FontWeightProperty, FontWeights.SemiBold));
             header.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
             header.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(9, 4, 4, 10)));
             grid.ColumnHeaderStyle = header;
@@ -438,7 +470,10 @@ namespace DailyWorkDesk
             glyph.AppendChild(ext);
             row.AppendChild(glyph);
             var text = new FrameworkElementFactory(typeof(StackPanel));
-            var name = FileText("Name", "#17263D", 13, true);
+            var name = FileText("DisplayName", "#17263D", 13, false);
+            name.SetBinding(FrameworkElement.ToolTipProperty, new Binding("Name"));
+            name.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            name.SetValue(FrameworkElement.MaxHeightProperty, 34.0);
             name.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
             text.AppendChild(name);
             var details = FileText("Details", "#64748B", 11, true);
@@ -524,6 +559,19 @@ namespace DailyWorkDesk
             }
             if (IsAttachmentImage(Path.GetExtension(row.Path))) ShowAttachmentPreview(row.Name, row.Path, null);
             else UseWorkLink(row.Path, true);
+        }
+
+        private void LocateHistoryMessage(object sender, RoutedEventArgs e)
+        {
+            if (primaryComposer.Sending || threadComposer.Sending || threadComposer.Checking)
+            {
+                ShowBanner("当前消息正在提交，请稍后再定位来源。", false);
+                return;
+            }
+            var row = (FileHistoryEntry)((FrameworkElement)sender).DataContext;
+            var work = FindFollowWork(row.MessageWork);
+            if (work == null || !TryOpenWorkMessage(work, row.MessageId))
+                ShowBanner("这份文件的原消息暂未归集。可从当前记录打开文件。", false);
         }
 
         private void LocateHistoryFile(object sender, RoutedEventArgs e)

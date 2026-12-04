@@ -16,6 +16,46 @@ namespace DailyWorkDesk
 {
     public partial class MainWindow
     {
+        private readonly HashSet<string> _openBoardDocumentTimelines = new HashSet<string>(StringComparer.Ordinal);
+
+        private UIElement BuildBoardArtifacts(CodexOutputProjection projection)
+        {
+            if (projection == null || (projection.Replies.Count == 0 && projection.State == null)) return null;
+            var panel = new StackPanel { Margin = new Thickness(0, 7, 0, 0) };
+            var newest = projection.Replies.OrderByDescending(ArtifactDate).FirstOrDefault();
+            if (newest != null)
+            {
+                var files = new WrapPanel();
+                var label = FollowCompact("最新文档", 11.5, "#64748B");
+                label.Margin = new Thickness(0, 5, 8, 0);
+                files.Children.Add(label);
+                bool[] available;
+                projection.DotAvailability.TryGetValue(newest.Id, out available);
+                for (int i = 0; i < Math.Min(2, newest.CodexArtifacts.Length); i++)
+                {
+                    var file = BuildArtifactFileButton(newest.CodexArtifacts[i], verifyOnClick: true,
+                        observedAvailable: available != null ? (bool?)available[i] : null);
+                    file.MaxWidth = 300;
+                    file.Margin = new Thickness(0, 0, 6, 4);
+                    files.Children.Add(file);
+                }
+                if (newest.CodexArtifacts.Length > 2)
+                {
+                    var more = MakeActionButton("另有 " + (newest.CodexArtifacts.Length - 2) + " 个", "#FFFFFF", "#1D4ED8", "#BFDBFE");
+                    more.Click += (_, __) => OpenDocumentReply(projection.WorkId, newest.Id, more);
+                    files.Children.Add(more);
+                }
+                panel.Children.Add(files);
+            }
+            var timeline = DeferredDetail("Codex 文档时间轴" + (projection.Replies.Count == 0 ? "" : " · " + projection.Replies.Count + " 节点"),
+                () => BuildCodexDocumentNodes(projection));
+            timeline.Expanded += delegate { _openBoardDocumentTimelines.Add(projection.WorkId); };
+            timeline.Collapsed += delegate { _openBoardDocumentTimelines.Remove(projection.WorkId); };
+            timeline.IsExpanded = _openBoardDocumentTimelines.Contains(projection.WorkId);
+            panel.Children.Add(timeline);
+            return panel;
+        }
+
         private UIElement BuildCodexDocumentNodes(CodexOutputProjection projection, bool showAll = false)
         {
             var body = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };

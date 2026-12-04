@@ -340,8 +340,10 @@ namespace DailyWorkDesk
             var dotCheck = _services.DotWork(current, out checkedAt);
             bool running = _services.IsWorkConversationActive(current.WorkId) || DotObservedRunning(dotCheck, checkedAt);
             var side = new StackPanel { VerticalAlignment = VerticalAlignment.Top };
-            side.Children.Add(BuildWorkStageGauge(current.Status, running));
-            side.Children.Add(BuildWorkBindingsButton(current.WorkId));
+            var gauge = new Viewbox { Child = BuildWorkStageGauge(current.Status, running), StretchDirection = StretchDirection.DownOnly };
+            var bindings = BuildWorkBindingsButton(current.WorkId);
+            side.Children.Add(gauge);
+            side.Children.Add(bindings);
             Grid.SetColumn(side, 1);
             overview.Children.Add(side);
             var facts = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
@@ -373,7 +375,17 @@ namespace DailyWorkDesk
             Grid.SetRow(subtasks, 2);
             Grid.SetColumnSpan(subtasks, 2);
             overview.Children.Add(subtasks);
-            root.Children.Add(FollowPanel(overview));
+            var overviewScroll = new ScrollViewer { Content = overview, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            AutomationProperties.SetName(overviewScroll, "工作概况");
+            var overviewPanel = FollowPanel(overviewScroll);
+            root.SizeChanged += delegate {
+                bool compact = root.ActualHeight < 540;
+                overviewPanel.MaxHeight = compact ? 104 : Double.PositiveInfinity;
+                gauge.MaxHeight = compact ? 43 : Double.PositiveInfinity;
+                bindings.Margin = new Thickness(0, compact ? 4 : 9, 0, 0);
+            };
+            root.Children.Add(overviewPanel);
 
             var timeline = BuildSharedTimeline(current);
             Grid.SetRow(timeline, 1);

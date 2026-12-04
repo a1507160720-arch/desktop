@@ -1098,8 +1098,8 @@ namespace DailyWorkDesk
                     leftInput.TranslatePoint(new Point(leftInput.ActualWidth, 0), timeline).X <= rightPane.TranslatePoint(new Point(), timeline).X &&
                     atSide.OfType<RadioButton>().Count(button =>
                     AutomationProperties.GetName(button).StartsWith("选择 ", StringComparison.Ordinal)) == 5 &&
-                    atSide.OfType<Button>().Any(button => Equals(button.Content, "粘贴截图")) &&
-                    atSide.OfType<Button>().Any(button => Equals(button.Content, "+ 添加文件或图片")),
+                    atSide.OfType<Button>().Any(button => AutomationProperties.GetName(button) == "粘贴截图") &&
+                    atSide.OfType<Button>().Any(button => AutomationProperties.GetName(button) == "添加文件或图片"),
                     "the full thread composer and its five providers and file tools coexist with the footer composer");
                 Assert(Descendants(timeline).OfType<GridSplitter>().Any(divider => divider.ResizeDirection == GridResizeDirection.Columns &&
                     divider.Visibility == Visibility.Visible) && atSide.OfType<Thumb>().Any(thumb =>
@@ -1717,10 +1717,10 @@ namespace DailyWorkDesk
                 action(newer).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 var persisted = new WorkPins(store.DirectoryPath);
                 Assert(persisted.Read().SequenceEqual(new[] { newer.WorkId, older.WorkId }), "newer pins are listed first and survive reopening");
-                var filtered = Invoke(window, "BuildContent", summary, null, older.Title, 1);
+                var filtered = Invoke(window, "BuildContent", summary, null, older.Title, 1, null);
                 Assert(cards(filtered).Count == 1 && AutomationProperties.GetItemStatus(cards(filtered).Single()) == "已置顶",
                     "pins respect the same filter as other cards");
-                var history = Invoke(window, "BuildContent", summary, null, "", 2);
+                var history = Invoke(window, "BuildContent", summary, null, "", 2, null);
                 Assert(!Descendants(history).OfType<TextBlock>().Any(label => label.Text.StartsWith("置顶 (", StringComparison.Ordinal)),
                     "historical snapshots stay separate from current pin preferences");
                 action(older).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
@@ -2303,7 +2303,7 @@ namespace DailyWorkDesk
                 const string preciseTime = "2026-11-21T00:09:45.4602863+08:00";
                 var demoRequest = new RequestItem { Target = "HTML", CreatedAt = preciseTime, UpdatedAt = null };
                 Func<TextBlock> getMetadata = () => {
-                    var requestCard = Invoke(window, "RenderRequestCard", demoRequest);
+                    var requestCard = Invoke(window, "RenderRequestCard", demoRequest, (string)null);
                     var detail = Descendants(requestCard).OfType<Expander>().Single(x => Equals(x.Header, "查看请求"));
                     Assert(detail.Content == null, "collapsed request allocates no detail controls or thumbnails");
                     detail.IsExpanded = true;
@@ -2443,19 +2443,24 @@ namespace DailyWorkDesk
                 var boxes = Descendants(window).OfType<ComboBox>().ToList();
                 var dates = boxes.Single(box => AutomationProperties.GetName(box) == "文件记录日期筛选");
                 var works = boxes.Single(box => AutomationProperties.GetName(box) == "文件记录工作筛选");
-                var types = boxes.Single(box => AutomationProperties.GetName(box) == "文件记录类型筛选");
+                var types = boxes.Single(box => AutomationProperties.GetName(box) == "文件记录来源筛选");
+                var formats = boxes.Single(box => AutomationProperties.GetName(box) == "文件记录格式筛选");
                 var search = Descendants(window).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == "搜索文件");
                 dates.SelectedIndex = 2;
                 Assert(view.Count == 2, "historical date limits entries");
                 dates.SelectedIndex = 0;
                 works.SelectedItem = works.Items.Cast<object>().Single(option => option.ToString().EndsWith("示例工作 1"));
                 Assert(view.Count == 4, "either party can find a shared request and its response under the work filter");
+                formats.SelectedItem = formats.Items.Cast<object>().Single(option => option.ToString() == "TXT");
+                Assert(view.Cast<object>().All(row => (string)read(row, "FileType") == "TXT"),
+                    "file extension is an independent filter on the linked work");
                 types.SelectedIndex = 2;
                 search.Text = "TXT";
                 Assert(view.Count == 1 && (string)read(view.GetItemAt(0), "Name") == "返回说明.txt",
                     "work, direction, and case-insensitive search intersect");
                 WaitForFileHistory(window, () => Invoke(window, "RefreshView"));
-                Assert(((ListCollectionView)grid.ItemsSource).Count == 1 && search.Text == "TXT", "refresh retains file filters and search");
+                Assert(((ListCollectionView)grid.ItemsSource).Count == 1 && search.Text == "TXT" && formats.SelectedItem.ToString() == "TXT",
+                    "refresh retains file direction, format and search");
                 Descendants(window).OfType<Button>().Single(button => Equals(button.Content, "清除筛选"))
                     .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert(((ListCollectionView)grid.ItemsSource).Count == 8 && search.Text.Length == 0, "reset restores the full file history");
@@ -2481,9 +2486,9 @@ namespace DailyWorkDesk
 
         private static void CheckSidebarTemplate(MainWindow window)
         {
-            var labels = new[] { "今日总览", "项目看板", "日期历史", "要求交接", "文件记录" };
+            var labels = new[] { "今日总览", "项目看板", "日期历史", "待处理", "文件记录" };
             var nav = Descendants(window).OfType<Button>().Where(x => labels.Contains(AutomationProperties.GetName(x))).ToArray();
-            Assert(nav.Select(AutomationProperties.GetName).SequenceEqual(new[] { "项目看板", "要求交接", "文件记录" }) &&
+            Assert(nav.Select(AutomationProperties.GetName).SequenceEqual(new[] { "项目看板", "待处理", "文件记录" }) &&
                 nav.All(x => x.Focusable && x.Template == nav[0].Template), "board, handoffs and file history share the sidebar template");
             Assert(nav[0].Tag.Equals(true) && AutomationProperties.GetItemStatus(nav[0]) == "当前视图", "selected view metadata");
             nav[0].ApplyTemplate();
@@ -2515,10 +2520,10 @@ namespace DailyWorkDesk
             using (var services = new AppServices(store))
             {
                 var window = new MainWindow(services);
-                var button = Descendants(window).OfType<Button>().Single(x => AutomationProperties.GetName(x) == "要求交接");
+                var button = Descendants(window).OfType<Button>().Single(x => AutomationProperties.GetName(x) == "待处理");
                 Func<string, string, Button> badge = (view, color) => Descendants(window).OfType<Button>()
                     .Single(item => AutomationProperties.GetName(item).StartsWith(view + " · " + color + " ·", StringComparison.Ordinal));
-                Func<string> badgeValues = () => badge("要求交接", "红色").Content + "," + badge("要求交接", "黄色").Content;
+                Func<string> badgeValues = () => badge("待处理", "红色").Content + "," + badge("待处理", "黄色").Content;
                 Assert(badgeValues() == "0,0", "both counts are visible when empty");
                 Assert(badge("项目看板", "红色").Focusable && badge("项目看板", "黄色").Focusable, "board badges are independently focusable");
                 Action<Button> click = item => item.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -2538,15 +2543,16 @@ namespace DailyWorkDesk
                 services.Coordination.Register("work-0", "work-1", "合成待接手", "测试", null);
                 Invoke(services, "NotifyIfChanged");
                 Assert(badgeValues() == "1,3", "blocked, queued, awaiting acceptance and cross-work coordination counts");
-                Assert(AutomationProperties.GetHelpText(button).Contains("受阻或入队待核对 · 1 项") &&
-                    AutomationProperties.GetHelpText(button).Contains("待转交、待接手或待验收 · 3 项"), "badge meanings and counts are accessible");
-                click(badge("要求交接", "红色"));
-                Assert(visibleText("合成受阻交接") && visibleText("合成阻塞") && visibleText("接手方 Dot") &&
-                    !visibleText("合成待转交") && !visibleText("合成待接手"), "red handoff opens only blocked items with owner and reason");
-                click(badge("要求交接", "黄色"));
-                Assert(visibleText("合成待转交") && visibleText("接手方 Gemini") && visibleText("待发起方验收") &&
-                    visibleText("合成待接手") && visibleText("接手方 本地 Codex") && !visibleText("合成受阻交接"),
-                    "yellow handoff lists matching requests and shared coordination with who is expected");
+                Assert(AutomationProperties.GetHelpText(button).Contains("受阻或待核对 · 1 项") &&
+                    AutomationProperties.GetHelpText(button).Contains("未接手或待确认 · 3 项"), "badge meanings and counts are accessible");
+                click(badge("待处理", "红色"));
+                Assert(visibleText("合成受阻交接") && visibleText("Dot") &&
+                    !visibleText("合成阻塞") && !visibleText("合成待转交") && !visibleText("合成待接手"),
+                    "red inbox opens only compact blocked rows and keeps diagnostics in details");
+                click(badge("待处理", "黄色"));
+                Assert(visibleText("合成待转交") && visibleText("Gemini") && visibleText("待确认") &&
+                    visibleText("合成待接手") && visibleText("Codex") && !visibleText("合成受阻交接"),
+                    "yellow inbox lists pending coordination and requests using readable statuses");
 
                 queue.Update(blocked.Id, "待转交", "合成解阻");
                 queue.Update(review.Id, "完成", "合成验收");
@@ -2555,6 +2561,24 @@ namespace DailyWorkDesk
                 Assert(visibleText("合成受阻交接") && !visibleText("合成待验收"), "active alert list refreshes without changing the filter");
                 button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert(badgeValues() == "0,3" && (bool)button.Tag, "badges stay visible on selected sidebar entry");
+                var primaryInput = ComposerField<TextBox>(Composer(window), "Body");
+                Assert(!primaryInput.IsVisible && visibleText("待处理事项") && !visibleText("合成待验收"),
+                    "the default inbox keeps the composer and completed history outside the list");
+                var filter = Descendants(window).OfType<ComboBox>().Single(item =>
+                    AutomationProperties.GetName(item) == "待处理工作筛选");
+                Assert(filter.Items.Count == 2, "work filter uses only real linked pending work choices");
+                click(Descendants(window).OfType<Button>().Single(item => Equals(item.Content, "交接记录")));
+                Assert(visibleText("合成待验收") && !primaryInput.IsVisible, "completed records remain available in history");
+                click(Descendants(window).OfType<Button>().Single(item => Equals(item.Content, "返回待处理")));
+                Assert(!visibleText("合成待验收"), "history can be left without changing the queue");
+                var latest = services.Read(services.Today).Work.Single(item => item.WorkId == "work-1");
+                Assert((bool)Invoke(window, "TryOpenWorkMessage", latest, review.Id + ":request"),
+                    "handoff target opens the original work message by stable request id");
+                Assert(Descendants(window).OfType<Border>().Any(item =>
+                    AutomationProperties.GetName(item) == "回复侧栏" && item.Visibility == Visibility.Visible),
+                    "jump to original selects the matching discussion");
+                Invoke(window, "ReturnFromFollowup");
+                Assert(visibleText("待处理事项"), "opening a work message retains the inbox as the return surface");
                 int materialized = 0;
                 var host = new StackPanel();
                 var cards = Enumerable.Range(0, 122).Select(i => (Func<UIElement>)(() => {
@@ -2686,7 +2710,8 @@ namespace DailyWorkDesk
             using (var services = new AppServices(store))
             {
                 var window = new MainWindow(services);
-                var view = Invoke(window, "BuildSharedTimeline", work);
+                Invoke(window, "OpenHandoffComposer", work);
+                var view = window;
                 Action<string> select = text => Descendants(view).OfType<Button>().Single(button =>
                     AutomationProperties.GetName(button).Contains(text)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Func<TextBox> editor = () => Descendants(view).OfType<TextBox>().SingleOrDefault(input =>
@@ -2719,9 +2744,10 @@ namespace DailyWorkDesk
                 select("合成 Codex 提问");
                 Assert(editor() != null && editor().Text == "应当保留的合成草稿" && origin.Visibility == Visibility.Collapsed,
                     "moving through WorkBuddy history preserves a different provider's open draft");
-                var filter = Descendants(view).OfType<Button>().Single(button =>
-                    AutomationProperties.GetName(button) == "筛选 WorkBuddy 对话");
-                filter.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var filter = ComposerField<Dictionary<string, RadioButton>>(left, "Recipients")["WorkBuddy"];
+                filter.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Assert(!Descendants(view).OfType<Button>().Any(button =>
+                    AutomationProperties.GetName(button).Contains("合成 Codex 提问")), "the left provider pill filters only unified history");
                 select("合成提问");
                 Assert(editor().Text == "WorkBuddy 追问草稿", "switching between threads preserves the WorkBuddy draft");
                 var restored = Invoke(window, "BuildSharedTimeline", work);
@@ -4546,7 +4572,8 @@ namespace DailyWorkDesk
                 CheckAutoDlSettingsTab(window, tabs, store.DirectoryPath);
                 var cards = api.Children.OfType<Border>().ToArray();
                 var apiChoices = cards.Select(card => Descendants(card).OfType<ComboBox>().Single(c => AutomationProperties.GetName(c).EndsWith("API 模型"))).ToArray();
-                var webChoices = ((Grid)coding.Children[0]).Children.OfType<ComboBox>().ToArray();
+                var webChoices = Descendants(coding.Children[0]).OfType<ComboBox>().ToArray();
+                var saveWebModel = Descendants(coding).OfType<Button>().Single(button => Equals(button.Content, "保存网页模型"));
                 Assert(cards.Length == 2 && AutomationProperties.GetName(apiChoices[0]) == "GPT 默认 API 模型" &&
                     AutomationProperties.GetName(apiChoices[1]) == "DeepSeek API 模型" &&
                     !Descendants(api).OfType<Button>().Any(button => Equals(button.Content, "保存 API 模型")),
@@ -4572,7 +4599,7 @@ namespace DailyWorkDesk
                     .Select(card => Descendants(card).OfType<ComboBox>().Single(c => AutomationProperties.GetName(c).EndsWith("API 模型")).SelectedItem).ToArray();
                 Assert(reloaded.SequenceEqual(new[] { "gpt-6.2-sol", "deepseek-v4-pro" }),
                     "reopening Settings restores both automatically saved models");
-                ((DockPanel)coding.Children[1]).Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                saveWebModel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 var both = ModelSettings.Read(store.DirectoryPath);
                 var browser = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(both.GeminiSelection()));
                 var gpt = Json.Deserialize<Dictionary<string, object>>(SidecarTransmissionReview.BuildRequest("合成材料", both.Gpt));
@@ -4587,7 +4614,7 @@ namespace DailyWorkDesk
                 }, both.DeepSeek);
                 Assert(title == "公开资料核对", "switching API model preserves existing response handling");
                 webChoices[0].SelectedItem = ModelSettings.UseCurrentGemini;
-                ((DockPanel)coding.Children[1]).Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                saveWebModel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert(ModelSettings.Read(store.DirectoryPath).GeminiSelection() == null &&
                     ModelSettings.Read(store.DirectoryPath).DeepSeek == "deepseek-v4-pro",
                     "restoring original webpage choice preserves API settings");
@@ -5453,45 +5480,46 @@ namespace DailyWorkDesk
             var monitor = Descendants(followup).OfType<Expander>().Single(e => Equals(e.Header, "并行子任务"));
             Assert(!monitor.IsExpanded && !window.OwnedWindows.OfType<Window>().Any(),
                 "active subtasks neither expand the inline monitor nor create a separate window");
+            var previousContext = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
             monitor.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, monitor));
             try
             {
                 monitor.IsExpanded = true;
                 Func<string> visible = () => String.Join("\n", Descendants(monitor).OfType<TextBlock>().Select(t => t.Text));
-                Assert(visible().Contains("执行中 2") && visible().Contains("核对公开证据") &&
-                    visible().Contains("准备独立草稿") && !window.OwnedWindows.OfType<Window>().Any(),
-                    "the work page expands its own live subtask status without creating a window");
-                RunExecutable(executable, 0, "--assistant-subtask-report", ticket.Id, thread, "draft", "3", "blocked", "worker-b", "等待合成材料");
-                Action<string> awaitVisible = token => {
+                Func<string, int> laneCount = state => Descendants(monitor).OfType<Expander>().Count(lane =>
+                    AutomationProperties.GetName(lane).Contains(" · " + state + " · "));
+                Action<Func<bool>, string> awaitState = (condition, explanation) => {
                     var frame = new DispatcherFrame();
-                    var probe = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-                    var deadline = DateTime.UtcNow.AddSeconds(6);
-                    probe.Tick += delegate {
-                        if (visible().Contains(token) || DateTime.UtcNow >= deadline) frame.Continue = false;
-                    };
+                    var probe = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+                    var deadline = DateTime.UtcNow.AddSeconds(7);
+                    probe.Tick += delegate { if (condition() || DateTime.UtcNow >= deadline) frame.Continue = false; };
                     probe.Start();
                     try { Dispatcher.PushFrame(frame); }
                     finally { probe.Stop(); }
-                    Assert(visible().Contains(token), "live monitor failed to display: " + token);
+                    Assert(condition(), explanation);
                 };
-                awaitVisible("等待合成材料");
-                Assert(visible().Contains("执行中 1") && visible().Contains("受阻 1"),
-                    "open monitor refreshes the updated sibling from another process without reopening");
+                awaitState(() => laneCount("启动待核对") == 2, "both locally reported subtasks wait for native confirmation");
+                Assert(visible().Contains("核对公开证据") && visible().Contains("准备独立草稿") &&
+                    !window.OwnedWindows.OfType<Window>().Any(), "the two work-scoped progress lanes remain inline");
+                RunExecutable(executable, 0, "--assistant-subtask-report", ticket.Id, thread, "draft", "3", "blocked", "worker-b", "等待合成材料");
+                Func<bool> updated = () => laneCount("启动待核对") == 1 && laneCount("受阻") == 1 && visible().Contains("等待合成材料");
+                awaitState(updated, "open monitor refreshes one child without reopening");
                 string saved = Path.Combine(folder, "data", "coordination", "subtasks", ticket.Id + ".json");
                 var verified = File.ReadAllBytes(saved);
+                Func<bool> damaged = () => visible().Contains("子任务记录需要核对");
                 File.WriteAllText(saved, "{corrupted");
-                try { awaitVisible("子任务记录格式有误"); }
+                try { awaitState(damaged, "invalid JSON is indicated"); }
                 finally { File.WriteAllBytes(saved, verified); }
-                awaitVisible("执行中 1");
+                awaitState(() => updated() && !damaged(), "the monitor recovers when the record is restored");
                 try
                 {
                     File.WriteAllText(saved, "{\"TicketId\":\"" + ticket.Id + "\",\"WorkId\":\"" + parent.WorkId +
                         "\",\"Title\":\"malformed\",\"Tasks\":[null,null]}");
-                    awaitVisible("子任务记录格式有误");
+                    awaitState(damaged, "invalid record shape is indicated");
                 }
                 finally { File.WriteAllBytes(saved, verified); }
-                awaitVisible("执行中 1");
-                Assert(!visible().Contains("子任务记录格式有误"), "the live monitor recovers from parse and shape failures in place");
+                awaitState(() => updated() && !damaged(), "the monitor recovers from parse and shape failures in place");
                 var rebuilt = Descendants((UIElement)Invoke(window, "BuildWorkFollowup", parent.WorkId)).OfType<Expander>()
                     .Single(e => Equals(e.Header, "并行子任务"));
                 Assert(rebuilt.IsExpanded, "refreshing the current work retains a manually opened inline monitor");
@@ -5503,6 +5531,7 @@ namespace DailyWorkDesk
             finally
             {
                 monitor.RaiseEvent(new RoutedEventArgs(FrameworkElement.UnloadedEvent, monitor));
+                SynchronizationContext.SetSynchronizationContext(previousContext);
             }
             RunExecutable(executable, 1, "--assistant-subtask-report", ticket.Id, thread, "draft", "3", "done", "worker-b", "陈旧进度");
             RunExecutable(executable, 0, "--assistant-subtask-report", ticket.Id, thread, "evidence", "3", "done", "worker-a", "已得到合成核对结果");

@@ -40,7 +40,7 @@ namespace DailyWorkDesk
         {
             var panel = new DockPanel { Margin = new Thickness(18, 14, 18, 14), LastChildFill = true };
             AutomationProperties.SetName(panel, "工作助手对话");
-            var heading = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var heading = new DockPanel { Margin = new Thickness(0, 0, 0, 10), MaxWidth = 1040 };
             DockPanel.SetDock(heading, Dock.Top);
             var actions = new StackPanel { Orientation = Orientation.Horizontal };
             DockPanel.SetDock(actions, Dock.Right);
@@ -57,7 +57,7 @@ namespace DailyWorkDesk
             heading.Children.Add(title);
             panel.Children.Add(heading);
 
-            var footer = new DockPanel { Margin = new Thickness(0, 10, 0, 0), LastChildFill = true };
+            var footer = new DockPanel { Margin = new Thickness(0, 10, 0, 0), MaxWidth = 1040, LastChildFill = true };
             DockPanel.SetDock(footer, Dock.Bottom);
             var notice = FollowText("", "#526075");
             DockPanel.SetDock(notice, Dock.Top);
@@ -66,8 +66,8 @@ namespace DailyWorkDesk
             footer.Children.Add(BuildComposer(chatComposer));
             panel.Children.Add(footer);
 
-            var messages = new StackPanel { Margin = new Thickness(10, 8, 10, 8) };
-            var transcript = new ScrollViewer { Content = messages, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var messages = new StackPanel { Margin = new Thickness(16, 12, 16, 12), MaxWidth = 1006 };
+            var transcript = new ScrollViewer { Content = messages, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
             AutomationProperties.SetName(transcript, "Codex 原对话消息");
             panel.Children.Add(new Border { Child = transcript, CornerRadius = new CornerRadius(12), Background = Brushes.White,
                 BorderBrush = CreateBrush(WorkSurfaceOutline), BorderThickness = new Thickness(1) });
@@ -227,15 +227,16 @@ namespace DailyWorkDesk
             var id = message.IsUser ? AssistantAttachmentTicketId(message.Text) : null;
             var ticket = id == null ? null : _services.Coordination.FindAssistantAttachmentMessage(id, thread);
             string body = ticket == null ? message.Text : ticket.Request.Body ?? "";
-            var text = new TextBox { IsReadOnly = true, Text = body, TextWrapping = TextWrapping.Wrap,
-                Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0),
-                Margin = new Thickness(0, 4, 0, 0) };
-            if (body.Length > 480)
+            Func<UIElement> render = () => message.IsUser
+                ? (UIElement)ConversationSelectableText(body, "工作助手提问正文")
+                : ConversationMarkdownBody(body, "Codex", "工作助手回复正文");
+            string preview = ReplyMarkdown.InlineExcerpt(body);
+            if (preview.Length < body.Length)
             {
-                stack.Children.Add(FollowText(SharedConversation.Abbreviate(body, 200), "#172033"));
-                stack.Children.Add(new Expander { Header = "查看全文", Content = text });
+                stack.Children.Add(ConversationSelectableText(preview + "…", "工作助手消息预览"));
+                stack.Children.Add(DeferredDetail("查看全文", render));
             }
-            else if (body.Length > 0) stack.Children.Add(text);
+            else if (body.Length > 0) stack.Children.Add(render());
             if (ticket != null && ticket.AttachmentDirectory != null)
             {
                 var attachments = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
@@ -245,8 +246,12 @@ namespace DailyWorkDesk
                 stack.Children.Add(attachments);
             }
             return new Border { Child = stack, CornerRadius = new CornerRadius(10),
-                Margin = message.IsUser ? new Thickness(55, 4, 0, 4) : new Thickness(0, 4, 55, 4),
-                Background = CreateBrush(message.IsUser ? "#EEF4FF" : "#F6F8FC"), Padding = new Thickness(12, 8, 12, 8) };
+                HorizontalAlignment = message.IsUser ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                MaxWidth = message.IsUser ? 670 : 850,
+                Margin = message.IsUser ? new Thickness(36, 4, 0, 4) : new Thickness(0, 4, 36, 4),
+                Background = CreateBrush(message.IsUser ? "#EEF4FF" : "#FFFFFF"),
+                BorderBrush = CreateBrush(message.IsUser ? "#D6E4FC" : WorkSurfaceOutline), BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8) };
         }
     }
 }

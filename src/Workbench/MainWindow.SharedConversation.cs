@@ -21,6 +21,7 @@ namespace DailyWorkDesk
     {
         private string _conversationViewWork, _conversationQuestionId;
         private string _documentReplyJumpWork, _documentReplyJumpId;
+        private string _workMessageJumpWork, _workMessageJumpId;
         private int _conversationQuestionLimit = 24;
         private ScrollViewer _conversationQuestionsScroll, _conversationRepliesScroll;
         private string _conversationReplyFilter = "全部";
@@ -204,6 +205,17 @@ namespace DailyWorkDesk
             return thread;
         }
 
+        private static ConversationThread FindWorkMessageThread(IEnumerable<ConversationThread> threads,
+            Dictionary<string, ConversationMessage> originals, string messageId, out ConversationMessage message)
+        {
+            ConversationMessage canonical;
+            message = null;
+            if (String.IsNullOrEmpty(messageId) || !originals.TryGetValue(messageId, out canonical)) return null;
+            var thread = threads.FirstOrDefault(item => item.Question == canonical || item.Followups.Contains(canonical) || item.Replies.Contains(canonical));
+            if (thread != null) message = canonical;
+            return thread;
+        }
+
         private static Border FindDocumentReplyCard(DependencyObject node, ConversationMessage reply)
         {
             var card = node as Border;
@@ -255,9 +267,18 @@ namespace DailyWorkDesk
                 }
                 else ShowBanner("找不到这条文档对应的工作回复。", true);
             }
+            ConversationMessage handoffMessage;
+            var handoffThread = FindWorkMessageThread(threads, originals,
+                work.WorkId == _workMessageJumpWork ? _workMessageJumpId : null, out handoffMessage);
+            _workMessageJumpWork = _workMessageJumpId = null;
+            if (handoffThread != null)
+            {
+                _historyReplyModel = null;
+                _conversationReplyFilter = "全部";
+            }
             int notices = threads.Count(thread => thread.Question != null && thread.Question.ListenerNotice);
             var availableQuestions = threads.Where(thread => thread.Question != null &&
-                (_showListenerNotices || !thread.Question.ListenerNotice || thread == documentThread)).ToList();
+                (_showListenerNotices || !thread.Question.ListenerNotice || thread == documentThread || thread == handoffThread)).ToList();
             Func<List<ConversationThread>> filteredQuestions = () => _historyReplyModel == null ? availableQuestions :
                 availableQuestions.Where(t => t.HasReplyFrom(_historyReplyModel) ||
                     (_historyReplyModel == "WorkBuddy" && t.Question.Recipient == "WorkBuddy")).ToList();
@@ -325,7 +346,7 @@ namespace DailyWorkDesk
             columns.ColumnDefinitions.Add(questionColumn);
             columns.ColumnDefinitions.Add(dividerColumn);
             columns.ColumnDefinitions.Add(replyColumn);
-            var divider = new GridSplitter { Background = CreateBrush("#CBD5E1"), Cursor = Cursors.SizeWE,
+            var divider = new GridSplitter { Background = CreateBrush("#DCE5EF"), Cursor = Cursors.SizeWE,
                 HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch,
                 ResizeDirection = GridResizeDirection.Columns, ResizeBehavior = GridResizeBehavior.PreviousAndNext,
                 ToolTip = "拖动调整左右宽度", Visibility = Visibility.Collapsed };
@@ -370,7 +391,7 @@ namespace DailyWorkDesk
             lane.Children.Add(questionRows);
 
             var sidebar = new DockPanel { Margin = new Thickness(9, 0, 0, 0) };
-            var replyHeader = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var replyHeader = new StackPanel { Margin = new Thickness(0, 0, 0, 5) };
             DockPanel.SetDock(replyHeader, Dock.Top);
             var replyHeading = new DockPanel();
             replyHeader.Children.Add(replyHeading);
@@ -382,13 +403,11 @@ namespace DailyWorkDesk
             replyHeading.Children.Add(close);
             var replyTitle = FollowHeading("回复");
             replyTitle.Margin = new Thickness(0, 3, 8, 3);
-            replyHeading.Children.Add(replyTitle);
-            var replyTools = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
-            replyHeader.Children.Add(replyTools);
-            var replyActions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+            var replyActions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 5, 0) };
             DockPanel.SetDock(replyActions, Dock.Right);
-            replyTools.Children.Add(replyActions);
-            var latest = MakeActionButton("跳到最新", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            replyHeading.Children.Add(replyActions);
+            replyHeading.Children.Add(replyTitle);
+            var latest = MakeActionButton("最新", "#EFF6FF", "#1D4ED8", "#BFDBFE");
             latest.Visibility = Visibility.Collapsed;
             latest.ToolTip = "跳到当前筛选下的最后一条消息";
             AutomationProperties.SetName(latest, "跳到最新回复");
@@ -402,7 +421,7 @@ namespace DailyWorkDesk
             openNative.Click += delegate { if (nativeReplyTarget != null) OpenConversationSource(nativeReplyTarget); };
             var replyDetails = FollowCompact("", 11.5, "#475569");
             replyDetails.VerticalAlignment = VerticalAlignment.Center;
-            replyTools.Children.Add(replyDetails);
+            replyHeader.Children.Add(replyDetails);
             sidebar.Children.Add(replyHeader);
             var replyContent = new StackPanel { Margin = new Thickness(0, 0, 5, 0) };
             var composer = new Border();
@@ -442,7 +461,10 @@ namespace DailyWorkDesk
             };
             _conversationRepliesScroll = replyScroll;
             sidebar.Children.Add(replyScroll);
-            var replyPane = new Border { Child = sidebar, Visibility = Visibility.Collapsed };
+            var replyPane = new Border { Child = sidebar, Visibility = Visibility.Collapsed,
+                Padding = new Thickness(2, 6, 7, 7), BorderThickness = new Thickness(1),
+                BorderBrush = CreateBrush(WorkSurfaceOutline), Background = CreateBrush("#FBFDFF"),
+                CornerRadius = new CornerRadius(CardRadius), Margin = new Thickness(5, 0, 0, 0) };
             AutomationProperties.SetName(replyPane, "回复侧栏");
             Grid.SetColumn(replyPane, 2);
             columns.Children.Add(replyPane);
@@ -514,7 +536,8 @@ namespace DailyWorkDesk
                 {
                     replyTitle.Text = thread.Question == null ? "独立回复" : "第 " + thread.Number +
                         (workBuddy ? " 条 · WorkBuddy" : thread.GeminiDiscussion ? " 条 · Gemini 讨论" : " 条 · 回复");
-                    replyDetails.Text = thread.Replies.Count == 0 ? "暂无回复" : thread.Replies.Count + " 条回复";
+                    replyDetails.Text = (thread.Followups.Count == 0 ? "" : thread.Followups.Count + " 条追问 · ") +
+                        (thread.Replies.Count == 0 ? "暂无回复" : thread.Replies.Count + " 条回复");
                     FillConversationReplies(thread, reference, replyContent);
                 }
                 if (threadComposerHost != null && (!replying || threadComposerHost != composer))
@@ -601,7 +624,7 @@ namespace DailyWorkDesk
                     threadComposer.ThreadRoot == _conversationQuestionId) threadComposer.ThreadRoot = previouslySelected.Id;
                 _conversationQuestionId = moved == null ? previouslySelected.Id : moved.Question.Id;
             }
-            var restored = documentThread ?? threads.FirstOrDefault(thread => threadId(thread) == _conversationQuestionId);
+            var restored = handoffThread ?? documentThread ?? threads.FirstOrDefault(thread => threadId(thread) == _conversationQuestionId);
             if (restored != null && questions.Contains(restored))
                 _conversationQuestionLimit = Math.Max(_conversationQuestionLimit, questions.Count - questions.IndexOf(restored));
 
@@ -694,7 +717,20 @@ namespace DailyWorkDesk
             };
             replyScroll.Loaded += delegate {
                 if (openedByClick) return;
-                if (documentReply != null && documentThread != null)
+                if (handoffThread != null)
+                {
+                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate {
+                        if (_conversationRepliesScroll != replyScroll || _conversationQuestionId != threadId(handoffThread))
+                            return;
+                        Button question;
+                        if (handoffThread.Question != null && questionButtons.TryGetValue(handoffThread.Question.Id, out question))
+                            question.BringIntoView();
+                        var card = FindDocumentReplyCard(replyContent, handoffMessage);
+                        if (card == null) replyScroll.ScrollToTop();
+                        else card.BringIntoView();
+                    }));
+                }
+                else if (documentReply != null && documentThread != null)
                 {
                     Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate {
                         if (_conversationRepliesScroll != replyScroll || _conversationQuestionId != threadId(documentThread))

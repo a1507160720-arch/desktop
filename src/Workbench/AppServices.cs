@@ -209,7 +209,7 @@ namespace DailyWorkDesk
         internal HandoffCounts CountHandoffAlerts()
         {
             var alerts = Dispatch.Read().Select(item => SidebarAlerts.Request(item.State))
-                .Concat(Coordination.Read().Select(item => SidebarAlerts.Coordination(item.Latest.Status))).ToList();
+                .Concat(Coordination.Read().Select(item => SidebarAlerts.Coordination(item))).ToList();
             return new HandoffCounts(alerts.Count(color => color == AlertColor.Red), alerts.Count(color => color == AlertColor.Yellow));
         }
 
@@ -274,17 +274,42 @@ namespace DailyWorkDesk
     {
         internal static string WorkStatus(AlertColor color) { return color == AlertColor.Red ? "受阻" : "待确认"; }
 
+        internal static string RequestHandoffState(RequestItem item)
+        {
+            switch (item.State)
+            {
+                case "受阻": return "受阻";
+                case "待转交": return "未接手";
+                case "待验收": return "待确认";
+                default: return null;
+            }
+        }
+
         internal static AlertColor Request(string state)
         {
             if (state == "受阻") return AlertColor.Red;
             return state == "待转交" || state == "待验收" ? AlertColor.Yellow : AlertColor.None;
         }
 
-        internal static AlertColor Coordination(string state)
+        internal static string CoordinationHandoffState(CoordinationTicket ticket)
         {
-            if (state == DailyWorkDesk.Coordination.Unknown) return AlertColor.Red;
-            return state == DailyWorkDesk.Coordination.Pending || state == DailyWorkDesk.Coordination.Sending ||
-                state == DailyWorkDesk.Coordination.Queued ? AlertColor.Yellow : AlertColor.None;
+            if (ticket.Latest.Note != null && ticket.NeedsUserAnswer) return "待确认";
+            switch (ticket.Latest.Status)
+            {
+                case DailyWorkDesk.Coordination.Unknown: return "待核对";
+                case DailyWorkDesk.Coordination.AssistantBlocked: return "受阻";
+                case DailyWorkDesk.Coordination.Pending:
+                case DailyWorkDesk.Coordination.Sending:
+                case DailyWorkDesk.Coordination.Queued: return "未接手";
+                default: return null;
+            }
+        }
+
+        internal static AlertColor Coordination(CoordinationTicket ticket)
+        {
+            string state = CoordinationHandoffState(ticket);
+            if (state == "受阻" || state == "待核对") return AlertColor.Red;
+            return state == null ? AlertColor.None : AlertColor.Yellow;
         }
     }
 

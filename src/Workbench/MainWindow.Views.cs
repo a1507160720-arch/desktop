@@ -37,13 +37,13 @@ namespace DailyWorkDesk
             if (view == 0 || view == 1)
             {
                 var counts = workList.GroupBy(item => item.Status).ToDictionary(group => group.Key, group => group.Count());
-                var statusPreview = BuildStatusPreview(counts, _statusFilter, status => {
+                Action<string> applyStatus = status => {
                     _statusFilter = status;
                     _workFilterFromBadge = false;
                     RenderCurrentSummary();
-                });
-                root.Children.Add(view == 1 ? new Viewbox { Child = statusPreview, MaxWidth = 472,
-                    StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Left } : statusPreview);
+                };
+                root.Children.Add(view == 1 ? BuildBoardStatusBand(counts, _statusFilter, applyStatus)
+                    : BuildStatusPreview(counts, _statusFilter, applyStatus));
                 if (_statusFilter != null)
                 {
                     workList.RemoveAll(item => item.Status != _statusFilter);
@@ -288,17 +288,18 @@ namespace DailyWorkDesk
             bar.Children.Add(sortGroup);
             if (!groupByStatus) return bar;
 
-            var actions = new Grid();
+            var actions = new Grid { Margin = new Thickness(0, 0, 0, 11) };
             actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            bar.VerticalAlignment = VerticalAlignment.Top;
+            bar.VerticalAlignment = VerticalAlignment.Center;
+            bar.Margin = new Thickness(0);
             actions.Children.Add(bar);
 
             var add = MakeActionButton("＋ 添加工作", "#2563EB", "#FFFFFF", "#2563EB");
-            add.Height = 36;
-            add.Padding = new Thickness(16, 0, 16, 0);
-            add.Margin = new Thickness(12, 12, 10, 6);
-            add.VerticalAlignment = VerticalAlignment.Bottom;
+            add.Height = 32;
+            add.Padding = new Thickness(14, 0, 14, 0);
+            add.Margin = new Thickness(12, 0, 9, 0);
+            add.VerticalAlignment = VerticalAlignment.Center;
             AutomationProperties.SetName(add, "添加工作");
             add.Click += delegate { OpenAddWorkDialog(project); };
             Grid.SetColumn(add, 1);

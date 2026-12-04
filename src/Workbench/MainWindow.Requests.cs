@@ -18,150 +18,302 @@ namespace DailyWorkDesk
         private string requestState;
         private AlertColor _requestAlert;
 
-        private UIElement BuildRequestsView()
+        private bool _showHandoffHistory;
+        private string _pendingWork, _pendingStatus, _pendingRecipient;
+        private ScrollViewer _handoffListScroll;
+        private Panel _handoffListRows;
+        private int _handoffRowsVisible;
+        private bool _handoffListIsHistory;
+
+        private sealed class PendingHandoff
         {
-            ScrollViewer scroll = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
-            };
-            StackPanel root = new StackPanel
-            {
-                Margin = new Thickness(18, 14, 18, 24)
-            };
-            scroll.Content = root;
-            if (primaryComposer.Recipient == "Codex" && _requestAlert == AlertColor.None)
-            {
-                string workId = primaryComposer.Work == null ? null : primaryComposer.Work.WorkId;
-                root.Children.Add(BuildAssistantConversation(workId, _services.Coordination.ReadAssistant(workId)));
-            }
-
-            Border headerCard = new Border
-            {
-                Background = Brushes.White,
-                BorderBrush = CreateBrush(WorkSurfaceOutline),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(CardRadius),
-                Padding = new Thickness(14, 12, 14, 12),
-                Margin = new Thickness(0, 0, 0, 12)
-            };
-
-            DockPanel headerDock = new DockPanel();
-            StackPanel actions = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-
-            Button refreshBtn = MakeActionButton("刷新队列", "#F8FAFC", "#334155", "#CBD5E1");
-            refreshBtn.Margin = new Thickness(0, 0, 8, 0);
-            refreshBtn.Click += delegate { RefreshView(); };
-            actions.Children.Add(refreshBtn);
-            if (_requestAlert != AlertColor.None)
-            {
-                var clear = MakeActionButton("返回交接列表", "#FFFFFF", "#1D4ED8", "#BFDBFE");
-                clear.Click += delegate { _requestAlert = AlertColor.None; RefreshView(); };
-                actions.Children.Add(clear);
-            }
-
-            DockPanel.SetDock(actions, Dock.Right);
-            headerDock.Children.Add(actions);
-
-            StackPanel titleStack = new StackPanel();
-            titleStack.Children.Add(new TextBlock
-            {
-                Text = _requestAlert == AlertColor.Red ? "受阻与入队待核对" :
-                    _requestAlert == AlertColor.Yellow ? "待转交、待接手与待验收" : "交接记录",
-                FontSize = 15,
-                FontWeight = FontWeights.Bold,
-                Foreground = CreateBrush("#0F172A")
-            });
-            headerDock.Children.Add(titleStack);
-            headerCard.Child = headerDock;
-            root.Children.Add(headerCard);
-
-            List<RequestItem> items = null;
-            try
-            {
-                items = _dispatch != null ? _dispatch.Read() : new List<RequestItem>();
-                if (_requestAlert != AlertColor.None)
-                {
-                    AddHandoffAlertCards(root, items, _services.Coordination.Read(), _requestAlert);
-                    return scroll;
-                }
-            }
-            catch (Exception ex)
-            {
-                Border errBox = new Border
-                {
-                    Background = CreateBrush("#FEF2F2"),
-                    BorderBrush = CreateBrush("#FECACA"),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(CardRadius),
-                    Padding = new Thickness(12, 10, 12, 10)
-                };
-                errBox.Child = new TextBlock
-                {
-                    Text = "读取本机交接队列失败：" + ex.Message,
-                    Foreground = CreateBrush("#B91C1C"),
-                    TextWrapping = TextWrapping.Wrap
-                };
-                root.Children.Add(errBox);
-                return scroll;
-            }
-
-            TextBlock countText = new TextBlock();
-            StackPanel found = new StackPanel();
-            Action render = delegate
-            {
-                found.Children.Clear();
-                List<RequestItem> matching = DispatchQueue.Filter(items, requestDestination, requestState);
-                countText.Text = string.Format("显示 {0} / {1} 条", matching.Count, items.Count);
-                if (matching.Count == 0)
-                {
-                    found.Children.Add(MakeEmptyTip(items.Count == 0
-                        ? "交接队列暂无请求。可在下方输入要求。"
-                        : "没有符合条件的请求。"));
-                }
-                AppendRequestPage(found, matching.Select(request => (Func<UIElement>)(() => RenderRequestCard(request))).ToList(), 0);
-            };
-            root.Children.Add(BuildRequestFilters(countText, requestDestination, requestState, (destination, state) =>
-            {
-                requestDestination = destination;
-                requestState = state;
-                render();
-            }));
-            root.Children.Add(found);
-            render();
-
-            return scroll;
+            internal RequestItem Request;
+            internal CoordinationTicket Ticket;
+            internal string WorkId, WorkTitle, State, UpdatedAt;
+            internal AlertColor Alert;
         }
 
-        private void AddHandoffAlertCards(Panel root, IEnumerable<RequestItem> requests, IEnumerable<CoordinationTicket> coordination,
-            AlertColor alert)
+        private UIElement BuildRequestsView(bool preserveScroll)
         {
-            var cards = new List<KeyValuePair<string, Func<UIElement>>>();
-            foreach (var request in requests.Where(item => SidebarAlerts.Request(item.State) == alert))
+            bool restore = preserveScroll && _handoffListScroll != null && _handoffListIsHistory == _showHandoffHistory;
+            double previousOffset = restore ? _handoffListScroll.VerticalOffset : 0;
+            int previousRows = restore ? _handoffRowsVisible : 24;
+            var page = new DockPanel { Margin = new Thickness(18, 14, 18, 18) };
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var list = new StackPanel { Margin = new Thickness(0, 0, 8, 4) };
+            scroll.Content = list;
+            _handoffListScroll = scroll;
+            _handoffListRows = list;
+            _handoffListIsHistory = _showHandoffHistory;
+            _handoffRowsVisible = 0;
+            if (previousOffset > 0)
+                scroll.Loaded += delegate { scroll.ScrollToVerticalOffset(previousOffset); };
+            var header = new DockPanel();
+            var toggle = MakeActionButton(_showHandoffHistory ? "返回待处理" : "交接记录", "#FFFFFF", "#1D4ED8", "#BFDBFE");
+            toggle.Click += delegate {
+                _showHandoffHistory = !_showHandoffHistory;
+                if (_showHandoffHistory) _requestAlert = AlertColor.None;
+                RefreshView();
+            };
+            DockPanel.SetDock(toggle, Dock.Right);
+            header.Children.Add(toggle);
+            var heading = FollowHeading(_showHandoffHistory ? "交接记录" : "待处理事项");
+            heading.VerticalAlignment = VerticalAlignment.Center;
+            header.Children.Add(heading);
+
+            var controls = new StackPanel();
+            controls.Children.Add(header);
+            DockPanel.SetDock(controls, Dock.Top);
+            page.Children.Add(controls);
+            page.Children.Add(scroll);
+
+            var requests = _dispatch.Read();
+            var tickets = _services.Coordination.Read();
+            var titles = _services.Read(_services.Today).Work.ToDictionary(work => work.WorkId, work => work.Title, StringComparer.Ordinal);
+            if (_showHandoffHistory)
             {
-                string assignee = request.State == "待验收" ? "待发起方验收 · 接手方 " + request.Destination : "接手方 " + request.Destination;
-                cards.Add(new KeyValuePair<string, Func<UIElement>>(request.UpdatedAt,
-                    () => BuildHandoffAlertCard(request.Title, request.State, assignee, request.State == "受阻" ? request.Receipt : null,
-                        () => RenderRequestCard(request))));
+                var count = new TextBlock();
+                Action renderHistory = delegate {
+                    list.Children.Clear();
+                    var history = DispatchQueue.Filter(requests, requestDestination, requestState)
+                        .Select(request => new KeyValuePair<string, Func<UIElement>>(request.UpdatedAt, () => {
+                            string title;
+                            titles.TryGetValue(request.WorkId ?? "", out title);
+                            return RenderRequestCard(request, title);
+                        }))
+                        .Concat(tickets.Where(ticket => requestState == null &&
+                            (requestDestination == null || requestDestination == "Codex"))
+                            .Select(ticket => new KeyValuePair<string, Func<UIElement>>(ticket.Latest.RecordedAt,
+                                () => {
+                                    string title;
+                                    titles.TryGetValue(ticket.OriginWorkId ?? "", out title);
+                                    var items = new StackPanel();
+                                    items.Children.Add(HandoffHistoryCaption(title, "Codex", ticket.Latest.RecordedAt));
+                                    items.Children.Add(DeferredDetail(ticket.Request.Title, () => BuildHandoffTicketDetail(ticket)));
+                                    return FollowPanel(items);
+                                })))
+                        .OrderByDescending(row => row.Key, StringComparer.Ordinal).ToList();
+                    count.Text = history.Count + " 条记录";
+                    if (history.Count == 0) list.Children.Add(MakeEmptyTip("没有符合条件的交接记录。"));
+                    AppendHandoffRows(list, history.Select(row => row.Value).ToList(), 0, previousRows);
+                    previousRows = 24;
+                };
+                controls.Children.Add(BuildRequestFilters(count, requestDestination, requestState, (destination, state) => {
+                    requestDestination = destination;
+                    requestState = state;
+                    renderHistory();
+                }));
+                renderHistory();
+                return page;
             }
-            foreach (var ticket in coordination.Where(item => SidebarAlerts.Coordination(item.Latest.Status) == alert))
+
+            var pending = requests.Select(request => new PendingHandoff {
+                    Request = request, WorkId = request.WorkId, UpdatedAt = request.UpdatedAt,
+                    State = SidebarAlerts.RequestHandoffState(request), Alert = SidebarAlerts.Request(request.State)
+                }).Concat(tickets.Select(ticket => new PendingHandoff {
+                    Request = ticket.Request, Ticket = ticket, WorkId = ticket.OriginWorkId,
+                    UpdatedAt = ticket.Latest.RecordedAt, State = SidebarAlerts.CoordinationHandoffState(ticket),
+                    Alert = SidebarAlerts.Coordination(ticket)
+                })).Where(row => row.State != null)
+                .OrderBy(row => row.Alert == AlertColor.Red ? 0 : row.State == "待确认" ? 1 : 2)
+                .ThenByDescending(row => row.UpdatedAt, StringComparer.Ordinal).ToList();
+            foreach (var row in pending)
             {
-                cards.Add(new KeyValuePair<string, Func<UIElement>>(ticket.Latest.RecordedAt,
-                    () => BuildHandoffAlertCard(ticket.Request.Title, ticket.Latest.Status, "接手方 本地 Codex · " + ticket.ThreadTitle,
-                        alert == AlertColor.Red ? ticket.Latest.Note : null, () => BuildHandoffTicketDetail(ticket))));
+                string title;
+                row.WorkTitle = row.WorkId != null && titles.TryGetValue(row.WorkId, out title) ? title : null;
             }
-            if (cards.Count == 0) root.Children.Add(MakeEmptyTip("当前没有对应的交接事项。"));
-            AppendRequestPage(root, cards.OrderByDescending(item => item.Key, StringComparer.Ordinal)
-                .Select(card => card.Value).ToList(), 0);
+
+            var filters = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var workChoices = pending.GroupBy(row => row.WorkTitle == null ? "" : row.WorkId)
+                .OrderBy(group => group.First().WorkTitle ?? "未关联工作", StringComparer.CurrentCulture)
+                .Select(group => new FileHistoryChoice { Key = group.Key, Label = group.First().WorkTitle ?? "未关联工作" });
+            var workFilter = MakePendingFilter(filters, "工作", 194, "全部工作", workChoices, _pendingWork);
+            var stateFilter = MakePendingFilter(filters, "状态", 142, "全部待处理状态",
+                new[] { "受阻", "待核对", "未接手", "待确认" }.Select(state => new FileHistoryChoice { Key = state, Label = state }),
+                _pendingStatus);
+            var recipientFilter = MakePendingFilter(filters, "接手方", 125, "全部接手方",
+                DispatchQueue.Destinations.Select(name => new FileHistoryChoice { Key = name, Label = name }), _pendingRecipient);
+            var clear = MakeActionButton("清除筛选", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            clear.Margin = new Thickness(0, 0, 0, 6);
+            filters.Children.Add(clear);
+            bool resetting = false;
+            controls.Children.Add(new Border { Child = filters, Background = Brushes.White, BorderBrush = CreateBrush(WorkSurfaceOutline),
+                BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(CardRadius),
+                Margin = new Thickness(0, 9, 0, 8), Padding = new Thickness(12, 2, 12, 5) });
+            var columnLabels = (Grid)BuildPendingColumns(null);
+            columnLabels.Margin = new Thickness(13, 0, 19, 5);
+            controls.Children.Add(columnLabels);
+            scroll.ScrollChanged += delegate {
+                double scrollbar = scroll.ComputedVerticalScrollBarVisibility == Visibility.Visible
+                    ? SystemParameters.VerticalScrollBarWidth : 0;
+                var aligned = new Thickness(13, 0, 19 + scrollbar, 5);
+                if (columnLabels.Margin != aligned) columnLabels.Margin = aligned;
+            };
+            Action render = delegate {
+                if (resetting) return;
+                _pendingWork = ((FileHistoryChoice)workFilter.SelectedItem).Key;
+                _pendingStatus = ((FileHistoryChoice)stateFilter.SelectedItem).Key;
+                _pendingRecipient = ((FileHistoryChoice)recipientFilter.SelectedItem).Key;
+                var visible = pending.Where(row => (_requestAlert == AlertColor.None || row.Alert == _requestAlert) &&
+                    (_pendingWork == null || (row.WorkTitle == null ? "" : row.WorkId) == _pendingWork) &&
+                    (_pendingStatus == null || row.State == _pendingStatus) &&
+                    (_pendingRecipient == null || row.Request.Destination == _pendingRecipient)).ToList();
+                bool filtered = _requestAlert != AlertColor.None || _pendingWork != null || _pendingStatus != null || _pendingRecipient != null;
+                clear.IsEnabled = filtered;
+                heading.Text = "待处理事项 · " + visible.Count + (filtered ? " / " + pending.Count : "") + " 项";
+                list.Children.Clear();
+                if (visible.Count == 0) list.Children.Add(MakeEmptyTip(
+                    pending.Count == 0 ? "当前没有需要处理的交接事项。" : "没有符合当前筛选的待处理事项。"));
+                AppendHandoffRows(list, visible.Select(row => (Func<UIElement>)(() => BuildPendingColumns(row))).ToList(), 0, previousRows);
+                previousRows = 24;
+            };
+            Action update = delegate { if (!resetting) { scroll.ScrollToTop(); render(); } };
+            workFilter.SelectionChanged += delegate { update(); };
+            stateFilter.SelectionChanged += delegate { update(); };
+            recipientFilter.SelectionChanged += delegate { update(); };
+            clear.Click += delegate {
+                _requestAlert = AlertColor.None;
+                resetting = true;
+                workFilter.SelectedIndex = stateFilter.SelectedIndex = recipientFilter.SelectedIndex = 0;
+                resetting = false;
+                update();
+            };
+            render();
+            return page;
+        }
+
+        private static ComboBox MakePendingFilter(Panel host, string caption, int width, string all,
+            IEnumerable<FileHistoryChoice> choices, string active)
+        {
+            var options = new[] { new FileHistoryChoice { Label = all } }.Concat(choices).ToList();
+            var box = new ComboBox { Width = width, Height = 32, MaxDropDownHeight = 260, ItemsSource = options };
+            box.SelectedItem = options.FirstOrDefault(item => item.Key == active) ?? options[0];
+            AutomationProperties.SetName(box, "待处理" + caption + "筛选");
+            host.Children.Add(FileFilterField(caption, box));
+            return box;
+        }
+
+        private UIElement BuildPendingColumns(PendingHandoff row)
+        {
+            var columns = new Grid { Margin = new Thickness(12, row == null ? 0 : 6, 10, row == null ? 5 : 6) };
+            columns.ColumnDefinitions.Add(new ColumnDefinition());
+            foreach (var width in new[] { 98, 85, 113, 101 })
+                columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width) });
+            if (row == null)
+            {
+                var labels = new[] { "关联工作与事项", "接手方", "当前状态", "更新 · 北京时间", "操作" };
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    var label = FollowCompact(labels[i], 12, "#64748B");
+                    label.FontWeight = FontWeights.SemiBold;
+                    Grid.SetColumn(label, i);
+                    columns.Children.Add(label);
+                }
+                return columns;
+            }
+
+            var name = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            var subject = FollowCompact(row.Request.Title ?? "未命名事项", 13, "#0F172A");
+            subject.FontWeight = FontWeights.SemiBold;
+            subject.TextWrapping = TextWrapping.Wrap;
+            subject.MaxHeight = 34;
+            subject.ToolTip = row.Request.Title;
+            name.Children.Add(subject);
+            var work = FollowCompact(row.WorkTitle ?? "未关联工作", 11.5, "#64748B");
+            work.ToolTip = row.WorkTitle;
+            name.Children.Add(work);
+            columns.Children.Add(name);
+            var assignee = (FrameworkElement)ProviderLabel(row.Request.Destination, row.Request.Destination ?? "—");
+            assignee.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(assignee, 1);
+            columns.Children.Add(assignee);
+
+            string ink = row.Alert == AlertColor.Red ? "#B91C1C" : row.State == "待确认" ? "#92400E" : "#475569";
+            string fill = row.Alert == AlertColor.Red ? "#FEF2F2" : row.State == "待确认" ? "#FFFBEB" : "#F1F5F9";
+            var badge = new Border { Child = FollowCompact("●  " + row.State, 11.5, ink), Background = CreateBrush(fill),
+                CornerRadius = new CornerRadius(10), Padding = new Thickness(8, 4, 8, 4),
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(badge, 2);
+            columns.Children.Add(badge);
+            string tooltip;
+            string display = FormatRequestTimestamp(row.UpdatedAt, out tooltip);
+            DateTimeOffset clock;
+            if (SharedConversation.TryBeijingTime(row.UpdatedAt, out clock))
+                display = clock.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            var timestamp = FollowCompact(display, 12, "#475569");
+            timestamp.VerticalAlignment = VerticalAlignment.Center;
+            timestamp.ToolTip = tooltip;
+            Grid.SetColumn(timestamp, 3);
+            columns.Children.Add(timestamp);
+            var open = MakeActionButton(row.WorkTitle == null ? "查看请求" : "查看原消息", "#FFFFFF", "#1D4ED8", "#BFDBFE");
+            open.HorizontalAlignment = HorizontalAlignment.Left;
+            open.VerticalAlignment = VerticalAlignment.Center;
+            open.Click += delegate { OpenPendingHandoff(row); };
+            Grid.SetColumn(open, 4);
+            columns.Children.Add(open);
+            return new Border { Child = columns, Background = Brushes.White, BorderBrush = CreateBrush(WorkSurfaceOutline),
+                BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(CardRadius),
+                Margin = new Thickness(0, 0, 0, 6) };
+        }
+
+        private void OpenPendingHandoff(PendingHandoff item)
+        {
+            if (primaryComposer.Sending || threadComposer.Sending || threadComposer.Checking)
+            {
+                ShowBanner("当前消息正在提交，请稍后再打开原消息。", false);
+                return;
+            }
+            var work = item.WorkTitle == null ? null : FindFollowWork(item.WorkId);
+            string messageId = (item.Ticket == null ? item.Request.Id : item.Ticket.Id) + ":request";
+            if (work != null && TryOpenWorkMessage(work, messageId)) return;
+            var details = new StackPanel();
+            details.Children.Add(item.Ticket == null ? BuildRequestDetail(item.Request) : BuildHandoffTicketDetail(item.Ticket));
+            if (item.Ticket == null)
+            {
+                if (item.Request.Destination == WorkBuddyHistory.Provider) details.Children.Add(BuildWorkBuddyDelivery(item.Request));
+                else if (item.Request.Target != null && (item.Request.Destination == "Gemini" || item.Request.Destination == "DeepSeek"))
+                    details.Children.Add(BuildWebDelivery(item.Request));
+                else if (!String.IsNullOrWhiteSpace(item.Request.Receipt))
+                    details.Children.Add(FollowText(item.Request.Receipt));
+                if (work != null)
+                {
+                    var open = MakeActionButton("打开所在工作", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+                    open.HorizontalAlignment = HorizontalAlignment.Left;
+                    open.Click += delegate {
+                        Window.GetWindow(open).Close();
+                        _followReturnView = 3;
+                        OpenHandoffComposer(work);
+                    };
+                    details.Children.Add(open);
+                }
+            }
+            ShowFollowDetail(item.Request.Title ?? "交接请求", details);
+        }
+
+        private bool TryOpenWorkMessage(WorkEvent work, string messageId)
+        {
+            Dictionary<string, ConversationMessage> originals;
+            ConversationMessage exact;
+            var threads = _services.Conversation.Threads(work.WorkId, out originals, saveReplyFiles: false, displayUserReports: true);
+            if (FindWorkMessageThread(threads, originals, messageId, out exact) == null) return false;
+            _workMessageJumpId = messageId;
+            _workMessageJumpWork = work.WorkId;
+            _followReturnView = _currentView;
+            _followWorkId = work.WorkId;
+            ActivateWorkDraft(work);
+            SwitchView(3);
+            return true;
         }
 
         private void AppendRequestPage(Panel host, IList<Func<UIElement>> cards, int start)
         {
-            const int pageSize = 24;
-            int end = Math.Min(start + pageSize, cards.Count);
+            AppendHandoffRows(host, cards, start, 24);
+        }
+
+        private void AppendHandoffRows(Panel host, IList<Func<UIElement>> cards, int start, int count)
+        {
+            int end = Math.Min(start + Math.Max(24, count), cards.Count);
+            if (ReferenceEquals(host, _handoffListRows)) _handoffRowsVisible = end;
             for (int i = start; i < end; i++) host.Children.Add(cards[i]());
             if (end >= cards.Count) return;
             var more = MakeActionButton("显示更多交接（" + end + " / " + cards.Count + "）", "#FFFFFF", "#1D4ED8", "#BFDBFE");
@@ -177,33 +329,36 @@ namespace DailyWorkDesk
         {
             var body = new StackPanel();
             body.Children.Add(FollowText(ticket.Request.Body));
-            body.Children.Add(FollowText(ticket.Latest.Note));
+            body.Children.Add(FollowText(ticket.Latest.Status + (String.IsNullOrWhiteSpace(ticket.Latest.Note) ? "" : " · " + ticket.Latest.Note)));
+            if (ticket.AttachmentDirectory != null && ticket.Request.Attachments != null && ticket.Request.Attachments.Count > 0)
+                body.Children.Add(BuildSavedAttachments(ticket.AttachmentDirectory, ticket.Request.Attachments));
             var follow = MakeActionButton("打开工作跟进", "#FFFFFF", "#1D4ED8", "#BFDBFE");
             follow.HorizontalAlignment = HorizontalAlignment.Left;
             follow.Click += delegate {
-                _followWorkId = ticket.OriginWorkId;
+                var work = FindFollowWork(ticket.OriginWorkId);
+                if (work == null || primaryComposer.Sending || threadComposer.Sending || threadComposer.Checking) return;
+                var dialog = Window.GetWindow(follow);
+                if (dialog != null && dialog != this && dialog.Owner == this) dialog.Close();
                 _followReturnView = 3;
-                RefreshView();
+                OpenHandoffComposer(work);
             };
             body.Children.Add(follow);
             return body;
         }
 
-        private UIElement BuildHandoffAlertCard(string title, string status, string assignee, string reason, Func<UIElement> details)
+        private TextBlock HandoffHistoryCaption(string workTitle, string recipient, string updatedAt)
         {
-            var header = new StackPanel();
-            var line = new DockPanel();
-            var statusBadge = CreateRequestStateBadge(status);
-            DockPanel.SetDock(statusBadge, Dock.Left);
-            line.Children.Add(statusBadge);
-            line.Children.Add(FollowHeading(title));
-            header.Children.Add(line);
-            header.Children.Add(FollowText(assignee, "#475569"));
-            if (!String.IsNullOrWhiteSpace(reason)) header.Children.Add(FollowCompact(reason, 12, "#9F1239"));
-            return FollowPanel(DeferredDetail(header, details));
+            string timestamp;
+            string visibleTime = FormatRequestTimestamp(updatedAt, out timestamp);
+            var caption = FollowCompact(String.Join("  ·  ", new[] { workTitle, recipient, visibleTime }
+                .Where(value => !String.IsNullOrWhiteSpace(value))), 11.5, "#64748B");
+            caption.TextWrapping = TextWrapping.Wrap;
+            caption.ToolTip = timestamp;
+            caption.Margin = new Thickness(0, 4, 0, 1);
+            return caption;
         }
 
-        private UIElement RenderRequestCard(RequestItem req)
+        private UIElement RenderRequestCard(RequestItem req, string workTitle)
         {
             Border card = new Border
             {
@@ -269,14 +424,19 @@ namespace DailyWorkDesk
                 VerticalAlignment = VerticalAlignment.Center
             });
             body.Children.Add(topRow);
+            body.Children.Add(HandoffHistoryCaption(workTitle, null, req.UpdatedAt ?? req.CreatedAt));
 
-            var detail = DeferredDetail("查看请求", () => BuildRequestDetail(req));
+            var detail = DeferredDetail("查看请求", () => {
+                var content = new StackPanel();
+                if (req.Destination == WorkBuddyHistory.Provider)
+                    content.Children.Add(BuildWorkBuddyDelivery(req));
+                else if (req.Destination == "Gemini" || (req.Destination == "DeepSeek" && req.Target != null))
+                    content.Children.Add(BuildWebDelivery(req));
+                content.Children.Add(BuildRequestDetail(req));
+                return content;
+            });
             detail.Margin = new Thickness(0, 5, 0, 0);
             body.Children.Add(detail);
-            if (req.Destination == WorkBuddyHistory.Provider)
-                body.Children.Add(BuildWorkBuddyDelivery(req));
-            else if (req.Destination == "Gemini" || (req.Destination == "DeepSeek" && req.Target != null))
-                body.Children.Add(BuildWebDelivery(req));
             return card;
         }
 
