@@ -30,9 +30,11 @@ namespace DailyWorkDesk
             AutomationProperties.SetName(list, "GPT 密钥列表");
             listRow.Children.Add(list);
             body.Children.Add(listRow);
+            body.Children.Add(BuildApiModelChoice(ApiProvider.Gpt, "GPT 默认 API 模型"));
 
-            var editor = new StackPanel();
-            body.Children.Add(editor);
+            var editor = new StackPanel { Margin = new Thickness(5, 5, 5, 0) };
+            var editProfile = new Expander { Header = "管理所选密钥", Content = editor, Margin = new Thickness(0, 7, 0, 0) };
+            body.Children.Add(editProfile);
             Action<FrameworkElement, string> addField = (field, name) => {
                 var label = FollowCompact(name, 11, "#475569");
                 label.Margin = new Thickness(0, 1, 0, 3);
@@ -73,6 +75,7 @@ namespace DailyWorkDesk
             string editingId = null;
             bool refreshing = false;
             Action hide = () => { shown.Text = ""; shown.Visibility = Visibility.Collapsed; view.Content = "查看密钥"; };
+            editProfile.Collapsed += delegate { hide(); };
             Action<ApiKeys.GptProfileInfo> fill = item => {
                 hide();
                 editingId = item == null ? null : item.Id;
@@ -128,6 +131,7 @@ namespace DailyWorkDesk
                 list.SelectedIndex = -1;
                 fill(null);
                 note.Text = "";
+                editProfile.IsExpanded = true;
                 alias.Focus();
             };
             save.Click += delegate { perform(() => {
@@ -181,7 +185,6 @@ namespace DailyWorkDesk
             body.Unloaded += delegate { currentStatusTimer.Stop(); };
             editor.IsEnabled = add.IsEnabled = false;
             perform(() => refresh(null));
-            body.Children.Add(BuildApiModelChoice(ApiProvider.Gpt, "GPT 默认 API 模型"));
             return FollowPanel(body);
         }
     }

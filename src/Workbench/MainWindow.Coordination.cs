@@ -469,7 +469,22 @@ namespace DailyWorkDesk
         {
             var tabs = SettingsNavigation();
             foreach (var contact in report.Contacts)
-                AddSettingsPage(tabs, contact.Agent, BuildWorkBindingRow(report.WorkId, contact), contact.Agent);
+            {
+                var state = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4),
+                    Margin = new Thickness(0, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
+                Action<WorkContact> updateState = binding => {
+                    state.Background = CreateBrush(binding.Dedicated ? "#16A34A" : "#94A3B8");
+                    state.ToolTip = binding.Dedicated ? "已绑定原对话" : "未绑定独立对话";
+                };
+                var page = AddSettingsPage(tabs, contact.Agent, BuildWorkBindingRow(report.WorkId, contact, updateState), contact.Agent);
+                var header = new DockPanel();
+                DockPanel.SetDock(state, Dock.Right);
+                header.Children.Add(state);
+                var label = page.Header as UIElement;
+                page.Header = null;
+                header.Children.Add(label);
+                page.Header = header;
+            }
             var dot = new StackPanel { Margin = new Thickness(12) };
             dot.Children.Add(FollowHeading("Dot · 全局入口"));
             var open = MakeActionButton("打开 Dot", "#EFF6FF", "#1D4ED8", "#BFDBFE");
@@ -510,13 +525,18 @@ namespace DailyWorkDesk
             return new Expander { Header = "全局 Gemini 调用工作规程", IsExpanded = expanded, Content = panel, Margin = new Thickness(0, 5, 0, 6) };
         }
 
-        private UIElement BuildWorkBindingRow(string workId, WorkContact contact)
+        private UIElement BuildWorkBindingRow(string workId, WorkContact contact, Action<WorkContact> updateState)
         {
             var provider = contact.Agent;
             var body = new StackPanel { Margin = new Thickness(12) };
-            body.Children.Add(FollowHeading(provider));
-            var label = FollowText("", "#334155");
-            body.Children.Add(label);
+            var heading = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+            heading.Children.Add(FollowHeading(provider));
+            var label = FollowCompact("", 12);
+            var chip = new Border { Child = label, CornerRadius = new CornerRadius(11),
+                Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(9, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center };
+            heading.Children.Add(chip);
+            body.Children.Add(heading);
             body.Children.Add(FollowCompact("原对话链接或会话编号", 11.5, "#475569"));
             var controls = new WrapPanel { Margin = new Thickness(0, 7, 0, 0) };
             var open = MakeActionButton("打开对话", "#EFF6FF", "#1D4ED8", "#BFDBFE");
@@ -540,7 +560,7 @@ namespace DailyWorkDesk
             if (provider == "Gemini")
             {
                 refresh = AddGeminiBindingMonitor(body, workId, () => contact);
-                body.Children.Add(BuildGeminiWorkflowEditor());
+                var advanced = new StackPanel { Margin = new Thickness(9, 5, 0, 0) };
                 var browserChoice = new ComboBox { ItemsSource = new[] { "专用 Chrome", "日常 Chrome" },
                     Width = 150, Margin = new Thickness(0, 4, 0, 4) };
                 AutomationProperties.SetName(browserChoice, "Gemini 浏览器");
@@ -549,7 +569,7 @@ namespace DailyWorkDesk
                 var browserRow = new StackPanel { Orientation = Orientation.Horizontal };
                 browserRow.Children.Add(browserChoice);
                 browserRow.Children.Add(applyBrowser);
-                body.Children.Add(browserRow);
+                advanced.Children.Add(browserRow);
                 var automatic = new Expander { Header = "日常 Chrome 免重复授权",
                     Margin = new Thickness(0, 4, 0, 4) };
                 var credentialPanel = new StackPanel { Margin = new Thickness(14, 4, 0, 0) };
@@ -566,7 +586,10 @@ namespace DailyWorkDesk
                 credentialActions.Children.Add(saveCredential);
                 credentialActions.Children.Add(clearCredential);
                 credentialPanel.Children.Add(credentialActions);
-                body.Children.Add(automatic);
+                advanced.Children.Add(automatic);
+                advanced.Children.Add(BuildGeminiWorkflowEditor());
+                body.Children.Add(new Expander { Header = "浏览器与全局规程", Content = advanced,
+                    Margin = new Thickness(0, 7, 0, 0) });
                 Action credentialState = () => {
                     bool configured = GeminiDailyChromeCredential.IsConfigured;
                     automatic.Header = "日常 Chrome 免重复授权 · " + (configured ? "已配置" : "待配置");
@@ -625,12 +648,15 @@ namespace DailyWorkDesk
                 .Contacts.Single(row => row.Agent == provider);
             Action<WorkContact> render = binding => {
                 contact = binding;
-                label.Text = (binding.Status == "默认联络" ? "未绑定" : binding.Status) +
-                    (binding.Dedicated && !String.IsNullOrWhiteSpace(binding.Title) ? " · " + binding.Title : "");
+                updateState(binding);
+                label.Text = "●  " + (binding.Status == "默认联络" ? "未绑定" : binding.Status);
+                label.Foreground = CreateBrush(binding.Dedicated ? "#166534" : "#475569");
+                chip.Background = CreateBrush(binding.Dedicated ? "#DCFCE7" : "#F1F5F9");
+                chip.ToolTip = binding.Title;
                 input.Text = binding.Status == "默认联络" ? "" : binding.Target ?? "";
                 open.IsEnabled = binding.Dedicated && !_services.UsesDemoData;
-                status.Text = provider == "WorkBuddy" ? "本机原对话 · 工作台派发默认 Hy4 · 完整权限" :
-                    provider == "Codex" ? "" : binding.GeminiDaily ? "日常 Chrome" : "专用 Chrome";
+                status.Text = provider == "WorkBuddy" ? "本机原对话" :
+                    provider == "Gemini" ? "当前通道 · " + (binding.GeminiDaily ? "日常 Chrome" : "专用 Chrome") : "";
                 updateBrowserControls(binding);
             };
             render(contact);
@@ -695,10 +721,30 @@ namespace DailyWorkDesk
             heading.VerticalAlignment = VerticalAlignment.Center;
             title.Children.Add(heading);
             body.Children.Add(title);
-            var details = FollowText("等待读取工作台连接状态", "#334155");
+            var details = new StackPanel { Margin = new Thickness(0, 6, 0, 2) };
             AutomationProperties.SetName(details, "Gemini 连接、归集与投递状态");
             AutomationProperties.SetLiveSetting(details, AutomationLiveSetting.Polite);
             body.Children.Add(details);
+            IList<KeyValuePair<string, string>> shown = null;
+            Action<IList<KeyValuePair<string, string>>> renderStatus = values => {
+                if (shown != null && shown.SequenceEqual(values)) return;
+                shown = values;
+                details.Children.Clear();
+                foreach (var entry in values)
+                {
+                    var line = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+                    line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
+                    line.ColumnDefinitions.Add(new ColumnDefinition());
+                    var label = FollowCompact(entry.Key, 12, "#475569");
+                    label.FontWeight = FontWeights.SemiBold;
+                    line.Children.Add(label);
+                    var value = FollowText(entry.Value, "#334155");
+                    Grid.SetColumn(value, 1);
+                    line.Children.Add(value);
+                    details.Children.Add(line);
+                }
+            };
+            renderStatus(new[] { GeminiStatusEntry("原页连接", "等待读取工作台连接状态") });
             var panel = FollowPanel(body);
             panel.Visibility = Visibility.Collapsed;
             page.Children.Add(panel);
@@ -707,9 +753,19 @@ namespace DailyWorkDesk
             Action refresh = async delegate {
                 if (!page.IsLoaded || !page.IsVisible) return;
                 var binding = contact();
-                bool available = !_services.UsesDemoData && binding.Dedicated && binding.Target != null;
+                bool available = binding.Dedicated && binding.Target != null;
                 panel.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
                 if (!available || reading) return;
+                if (_services.UsesDemoData)
+                {
+                    renderStatus(new[] {
+                        GeminiStatusEntry("原页连接", "演示模式"),
+                        GeminiStatusEntry("归集状态", "暂无演示归集记录"),
+                        GeminiStatusEntry("投递", "演示模式不向原对话发送")
+                    });
+                    refreshButton.IsEnabled = false;
+                    return;
+                }
                 string target = binding.Target;
                 bool daily = binding.GeminiDaily;
                 reading = true;
@@ -717,7 +773,7 @@ namespace DailyWorkDesk
                 string key = target + "|" + daily;
                 if (!Equals(details.Tag, key))
                 {
-                    details.Text = "等待读取工作台连接状态";
+                    renderStatus(new[] { GeminiStatusEntry("原页连接", "等待读取工作台连接状态") });
                     details.Tag = key;
                 }
                 Func<bool> displayCurrent = () => page.IsLoaded && page.IsVisible &&
@@ -725,11 +781,11 @@ namespace DailyWorkDesk
                 try
                 {
                     var status = await Task.Run(() => ReadGeminiBindingMonitor(workId, target, daily));
-                    if (displayCurrent() && details.Text != status) details.Text = status;
+                    if (displayCurrent()) renderStatus(status);
                 }
                 catch (Exception error)
                 {
-                    if (displayCurrent()) details.Text = "工作台状态读取失败 · " + error.Message;
+                    if (displayCurrent()) renderStatus(new[] { GeminiStatusEntry("读取失败", error.Message) });
                 }
                 finally
                 {
@@ -754,23 +810,28 @@ namespace DailyWorkDesk
             return refresh;
         }
 
-        private string ReadGeminiBindingMonitor(string workId, string target, bool daily)
+        private static KeyValuePair<string, string> GeminiStatusEntry(string label, string value)
+        {
+            return new KeyValuePair<string, string>(label, value);
+        }
+
+        private IList<KeyValuePair<string, string>> ReadGeminiBindingMonitor(string workId, string target, bool daily)
         {
             var conversation = _services.Conversation;
             var queue = _services.Gemini.ReadGeminiQueue(workId);
             if (_services.Coordination.WebUrlFor(workId, "Gemini") != target ||
                 conversation.PrefersDailyGemini(workId, target) != daily)
-                return "工作绑定已更新 · 重新打开此页查看";
+                return new[] { GeminiStatusEntry("绑定更新", "重新打开此页查看") };
             var source = conversation.Source(workId, "Gemini");
             var sidecar = conversation.GeminiFirstState(workId);
             bool sameSidecar = sidecar.Enabled && sidecar.GeminiUrl == target;
             bool currentSource = source != null && source.Thread == target && (!daily || source.DailyBackup);
             string collected = currentSource ? source.State : null;
             string connection = sameSidecar ? sidecar.ReadStatus : null;
-            var lines = new List<string> {
-                "原页连接 · " + (connection ?? collected ?? "等待工作台检查原对话"),
-                "归集状态 · " + (collected ?? "当前连接暂无归集记录") +
-                    (currentSource && source.ObservedAt != null ? " · " + FormatConversationClock(source.ObservedAt, false) : "")
+            var lines = new List<KeyValuePair<string, string>> {
+                GeminiStatusEntry("原页连接", connection ?? collected ?? "等待工作台检查原对话"),
+                GeminiStatusEntry("归集状态", (collected ?? "当前连接暂无归集记录") +
+                    (currentSource && source.ObservedAt != null ? " · " + FormatConversationClock(source.ObservedAt, false) : ""))
             };
 
             var pending = queue.Messages.Where(row => row.Target == target && row.ReceiptId == null &&
@@ -782,30 +843,30 @@ namespace DailyWorkDesk
                 .ThenByDescending(row => row.EnqueuedAt ?? row.ClaimAt, StringComparer.Ordinal).FirstOrDefault();
             if (pending == null)
             {
-                lines.Add("投递 · 当前无待发送或待核对消息");
+                lines.Add(GeminiStatusEntry("投递", "当前无待发送或待核对消息"));
                 if (sameSidecar && sidecar.CommandRequestId == null && !String.IsNullOrWhiteSpace(sidecar.CommandStatus) &&
                     sidecar.CommandStatus != connection && sidecar.CommandStatus != collected)
-                    lines.Add("命令状态 · " + sidecar.CommandStatus);
-                return String.Join("\n", lines);
+                    lines.Add(GeminiStatusEntry("命令状态", sidecar.CommandStatus));
+                return lines;
             }
-            string delivery = (pending.InStack ? "投递" : "最近投递") + " · " +
-                (pending.Origin == "用户" ? "用户消息" : pending.Origin) + " · " + pending.State;
+            string delivery = (pending.Origin == "用户" ? "用户消息" : pending.Origin) + " · " + pending.State;
             string check = pending.LatestCheck != null ? pending.LatestCheck.Detail :
                 sameSidecar && sidecar.CommandRequestId == pending.Id ? sidecar.CommandStatus : null;
             if (check == connection || check == collected) check = null;
-            lines.Add(delivery + (pending.Reason == null || pending.Reason == check ? "" : " · " + pending.Reason));
-            if (!String.IsNullOrWhiteSpace(check)) lines.Add("命令状态 · " + check);
+            lines.Add(GeminiStatusEntry(pending.InStack ? "投递" : "最近投递", delivery +
+                (pending.Reason == null || pending.Reason == check ? "" : " · " + pending.Reason)));
+            if (!String.IsNullOrWhiteSpace(check)) lines.Add(GeminiStatusEntry("命令状态", check));
             if (pending.Progress != null)
             {
                 var progress = pending.Progress;
-                string step = progress.Attachments <= 0 ? "发送步骤" :
-                    progress.Attachment <= 0 ? "上传 · " + progress.Attachments + " 份附件" :
-                    "上传 · 附件 " + progress.Attachment + "/" + progress.Attachments;
-                lines.Add(step + " · " + progress.Step +
+                string step = progress.Attachments <= 0 ? "" :
+                    progress.Attachment <= 0 ? progress.Attachments + " 份附件 · " :
+                    "附件 " + progress.Attachment + "/" + progress.Attachments + " · ";
+                lines.Add(GeminiStatusEntry(progress.Attachments <= 0 ? "发送步骤" : "上传", step + progress.Step +
                     (String.IsNullOrWhiteSpace(progress.Outcome) || progress.Outcome == check ? "" : " · " + progress.Outcome) +
-                    (progress.At == null ? "" : " · " + FormatConversationClock(progress.At, false)));
+                    (progress.At == null ? "" : " · " + FormatConversationClock(progress.At, false))));
             }
-            return String.Join("\n", lines);
+            return lines;
         }
 
         private void OpenCoordinationDialog(WorkEvent origin, IList<WorkEvent> work)

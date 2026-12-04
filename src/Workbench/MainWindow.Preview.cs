@@ -12,6 +12,38 @@ namespace DailyWorkDesk
 {
     public partial class MainWindow : Window
     {
+        private UIElement BuildBoardStatusBand(Dictionary<string, int> counts, string active, Action<string> select)
+        {
+            var band = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1 };
+            AutomationProperties.SetName(band, "项目看板状态概览");
+            foreach (var status in AllStatuses)
+            {
+                int count;
+                counts.TryGetValue(status, out count);
+                bool selected = status == active;
+                var button = MakeActionButton(status + " " + count + " 项",
+                    selected ? "#E9F1FF" : "#FFFFFF", "#17263D", selected ? "#93B4F7" : "#E0E8F3");
+                button.Margin = new Thickness(3, 0, 3, 0);
+                button.Height = 32;
+                button.Padding = new Thickness(5, 0, 5, 0);
+                var label = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                label.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = GetStatusBrush(status),
+                    VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
+                var caption = FollowCompact(status + " " + count + " 项", 12, "#17263D");
+                caption.FontWeight = selected ? FontWeights.Bold : FontWeights.SemiBold;
+                label.Children.Add(caption);
+                button.Content = label;
+                AutomationProperties.SetName(button, "状态筛选 " + status + "，共 " + count + " 项" +
+                    (selected ? "，已选中，再次选择清除" : ""));
+                button.Click += delegate { select(selected ? null : status); };
+                band.Children.Add(button);
+            }
+            return new Border { Child = band, Background = CreateBrush("#F8FAFD"),
+                BorderBrush = CreateBrush(WorkSurfaceOutline), BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(CardRadius), Padding = new Thickness(7, 6, 7, 6),
+                Margin = new Thickness(0, 0, 0, 8) };
+        }
+
         private UIElement BuildStatusPreview(Dictionary<string, int> counts, string activeStatus, Action<string> onSelect)
         {
             const double x = 228, y = 134, inner = 54, outer = 82, tickEnd = 92, labelRadius = 98;

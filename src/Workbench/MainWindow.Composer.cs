@@ -99,8 +99,9 @@ namespace DailyWorkDesk
             body.Children.Add(contextRow);
 
             var recipients = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
-            recipients.Children.Add(new TextBlock { Text = composer.IsThread ? "追问" : "发给", VerticalAlignment = VerticalAlignment.Center,
-                FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, composer.IsThread ? 6 : 10, 3) });
+            var recipientCaption = new TextBlock { Text = composer.IsThread ? "追问" : "发给", VerticalAlignment = VerticalAlignment.Center,
+                FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, composer.IsThread ? 6 : 10, 3) };
+            recipients.Children.Add(recipientCaption);
             foreach (string name in composer.IsAssistantChat ? new[] { "Codex" } :
                 DispatchQueue.Destinations)
             {
@@ -160,8 +161,9 @@ namespace DailyWorkDesk
             EnableComposerFileTransfers(composer);
             if (!composer.IsAssistantChat) body.Children.Add(BuildMentionControls(composer));
             composer.FileTiles = new WrapPanel();
-            body.Children.Add(new ScrollViewer { MaxHeight = 116, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = composer.FileTiles });
+            var fileStrip = new ScrollViewer { MaxHeight = 116, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = composer.FileTiles };
+            body.Children.Add(fileStrip);
             body.Children.Add(composer.Body);
             composer.ShareAttachments = new CheckBox { Visibility = Visibility.Collapsed,
                 Margin = new Thickness(0, 0, 0, 6), Foreground = CreateBrush("#334155") };
@@ -187,21 +189,56 @@ namespace DailyWorkDesk
 
             var addFiles = MakeActionButton("+ 添加文件或图片", "#F8FAFC", "#334155", "#CBD5E1");
             addFiles.Margin = new Thickness(0, 0, 7, 4);
+            AutomationProperties.SetName(addFiles, "添加文件或图片");
             addFiles.Click += delegate { ChooseHandoffFiles(composer); };
             var paste = MakeActionButton("粘贴截图", "#F8FAFC", "#334155", "#CBD5E1");
             paste.Margin = new Thickness(0, 0, 9, 4);
+            AutomationProperties.SetName(paste, "粘贴截图");
             paste.Click += delegate { TryAttachHandoffImage(composer, true); };
             var addActions = new WrapPanel();
             addActions.Children.Add(addFiles);
             addActions.Children.Add(paste);
             toolbar.Children.Add(addActions);
+            bool compact = false;
             Action arrangeToolbar = delegate {
-                bool stacked = toolbar.ActualWidth < (composer.TransportHint.Visibility == Visibility.Visible ? 445 : 340);
+                bool stacked = toolbar.ActualWidth < (compact ? 244 :
+                    composer.TransportHint.Visibility == Visibility.Visible ? 445 : 340);
                 Grid.SetColumn(sendGroup, stacked ? 0 : 1);
                 Grid.SetColumnSpan(sendGroup, stacked ? 2 : 1);
                 Grid.SetRow(sendGroup, stacked ? 1 : 0);
                 Grid.SetColumnSpan(addActions, stacked ? 2 : 1);
             };
+            Action setDensity = delegate {
+                bool next = frame.ActualWidth > 0 && frame.ActualWidth < 410;
+                if (next == compact) return;
+                compact = next;
+                frame.Padding = compact ? new Thickness(8, 5, 8, 5) : new Thickness(12, 7, 12, 7);
+                contextRow.MaxHeight = compact ? 0 : Double.PositiveInfinity;
+                contextRow.Margin = new Thickness(0, 0, 0, compact ? 0 : 7);
+                recipientCaption.Text = composer.IsThread ? "追问" : compact && !composer.IsAssistantChat ? "新对话" : "发给";
+                foreach (var pill in composer.Recipients.Values)
+                {
+                    var label = (StackPanel)pill.Content;
+                    label.Children.OfType<TextBlock>().Last().Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+                    ((FrameworkElement)label.Children[0]).Margin = new Thickness(0, 0, compact ? 0 : 5, 0);
+                    pill.Height = compact ? 26 : 30;
+                }
+                recipients.Margin = new Thickness(0, 0, 0, compact ? 2 : 5);
+                composer.Body.MinHeight = compact ? 35 : composer.IsThread ? 46 : 54;
+                composer.Body.Margin = new Thickness(0, 0, 0, compact ? 4 : 7);
+                fileStrip.MaxHeight = compact ? 56 : 116;
+                addFiles.Content = compact ? "＋ 附件" : "+ 添加文件或图片";
+                paste.Content = compact ? "截图" : "粘贴截图";
+                composer.Send.MinWidth = compact ? 90 : 116;
+                addFiles.Height = paste.Height = composer.Send.Height = compact ? 27 : 30;
+                composer.TransportHint.MaxWidth = compact ? 0 : Double.PositiveInfinity;
+                composer.TransportHint.Margin = new Thickness(0, 0, compact ? 0 : 9, 0);
+                arrangeToolbar();
+            };
+            frame.SizeChanged += delegate(object sender, SizeChangedEventArgs args) {
+                if (args.WidthChanged) setDensity();
+            };
+            frame.Loaded += delegate { setDensity(); };
             toolbar.SizeChanged += delegate { arrangeToolbar(); };
             toolbar.Loaded += delegate { arrangeToolbar(); };
             composer.TransportHint.IsVisibleChanged += delegate { arrangeToolbar(); };
@@ -239,6 +276,7 @@ namespace DailyWorkDesk
             content.Children.Add(icon);
             content.Children.Add(new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center });
             pill.Content = content;
+            pill.ToolTip = name;
             AutomationProperties.SetName(pill, "选择 " + name);
             var template = new ControlTemplate(typeof(RadioButton));
             var border = new FrameworkElementFactory(typeof(Border));
@@ -484,7 +522,7 @@ namespace DailyWorkDesk
             if (composer.Send == null) return;
             SyncWorkBuddyReceipt(composer);
             bool assistant = composer.Recipient == "Codex";
-            composer.EnterSends = composer.IsThread || composer.Work != null || assistant;
+            composer.EnterSends = composer.IsAssistantChat || composer.IsThread || composer.Work != null || assistant;
             if (composer.IsAssistantChat)
             {
                 composer.Body.MaxLength = Coordination.AssistantBodyLimit;

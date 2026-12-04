@@ -64,19 +64,22 @@ namespace DailyWorkDesk
             api.Children.Add(BuildApiKeySetting(keys, ApiProvider.DeepSeek, "DeepSeek", "DEEPSEEK_API_KEY"));
 
             var coding = new StackPanel { Margin = new Thickness(12) };
+            var modelCard = new StackPanel();
+            modelCard.Children.Add(FollowHeading("Gemini 网页设置"));
             var webModels = NewModelGrid();
-            coding.Children.Add(webModels);
+            modelCard.Children.Add(webModels);
             var gemini = ModelChoice(webModels, "Gemini 网页模型", ModelSettings.GeminiChoices,
                 settings.Gemini ?? ModelSettings.GeminiChoices[0]);
             var thinking = ModelChoice(webModels, "Neon 思考强度", ModelSettings.ThinkingChoices, settings.GeminiThinking);
             thinking.IsEnabled = Equals(gemini.SelectedItem, "4 Neon");
             gemini.SelectionChanged += delegate { thinking.IsEnabled = Equals(gemini.SelectedItem, "4 Neon"); };
-            AddModelSave(coding, "保存网页模型", current => {
+            AddModelSave(modelCard, "保存网页模型", current => {
                 current.Gemini = (string)gemini.SelectedItem;
                 current.GeminiThinking = (string)thinking.SelectedItem;
             }, true);
-            coding.Children.Add(BuildGeminiReconnectSetting(settings.AutoReconnectGemini));
-            coding.Children.Add(BuildGeminiProcessLockSetting(settings.AutoReclaimGeminiProcessLock));
+            coding.Children.Add(FollowPanel(modelCard));
+            coding.Children.Add(FollowPanel(BuildGeminiReconnectSetting(settings.AutoReconnectGemini)));
+            coding.Children.Add(FollowPanel(BuildGeminiProcessLockSetting(settings.AutoReclaimGeminiProcessLock)));
             var tabs = SettingsNavigation();
             AddSettingsPage(tabs, "API Key", api);
             AddSettingsPage(tabs, "Coding Plan", coding);
@@ -95,7 +98,7 @@ namespace DailyWorkDesk
             var frame = new FrameworkElementFactory(typeof(Border), "Frame");
             frame.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
             frame.SetValue(Border.PaddingProperty, new Thickness(11, 7, 10, 7));
-            frame.SetValue(Border.BackgroundProperty, CreateBrush("#F5F8FD"));
+            frame.SetValue(Border.BackgroundProperty, Brushes.Transparent);
             frame.SetValue(Border.BorderBrushProperty, Brushes.Transparent);
             frame.SetValue(Border.BorderThicknessProperty, new Thickness(1));
             var title = new FrameworkElementFactory(typeof(ContentPresenter));
@@ -116,12 +119,13 @@ namespace DailyWorkDesk
             return tabs;
         }
 
-        private static void AddSettingsPage(TabControl tabs, string title, UIElement content, string provider = null)
+        private static TabItem AddSettingsPage(TabControl tabs, string title, UIElement content, string provider = null)
         {
             var page = new TabItem { Header = provider == null ? (object)title : ProviderLabel(provider, title),
                 Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } };
             AutomationProperties.SetName(page, title);
             tabs.Items.Add(page);
+            return page;
         }
 
         private UIElement BuildAutoDlSettingsPage(AutoDlSettings settings)
@@ -380,7 +384,7 @@ namespace DailyWorkDesk
 
         private Panel BuildModelSwitch(string name, string details, bool enabled, Action<ModelSettings, bool> change)
         {
-            var section = new StackPanel { Margin = new Thickness(0, 18, 0, 0) };
+            var section = new StackPanel();
             var row = new DockPanel();
             var toggle = new ToggleButton { IsChecked = enabled, VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(10, 0, 0, 0), ToolTip = details };
@@ -394,7 +398,10 @@ namespace DailyWorkDesk
             label.VerticalAlignment = VerticalAlignment.Center;
             row.Children.Add(label);
             section.Children.Add(row);
-            section.Children.Add(FollowText(details, "#475569"));
+            var detailsText = FollowText(details, "#475569");
+            var help = new Expander { Header = "查看规则", Content = detailsText,
+                Margin = new Thickness(0, 4, 0, 0) };
+            section.Children.Add(help);
             var status = FollowCompact("", 11, "#B91C1C");
             status.Visibility = Visibility.Collapsed;
             section.Children.Add(status);
@@ -429,20 +436,24 @@ namespace DailyWorkDesk
             var section = BuildModelSwitch("Gemini 进程锁自动回收",
                 "确认持有进程退出后，等待 " + GeminiTabLease.ProcessReclaimDelaySeconds + " 秒再回收锁。", enabled,
                 (settings, value) => settings.GeminiAutoReclaimProcessLock = value);
-            var work = new ComboBox { Margin = new Thickness(0, 8, 0, 5), Height = 29, DisplayMemberPath = "Title" };
+            var diagnostic = new StackPanel { Margin = new Thickness(7, 6, 7, 6) };
+            diagnostic.Children.Add(FollowCompact("诊断目标工作", 12, "#334155"));
+            var work = new ComboBox { Margin = new Thickness(0, 4, 0, 6), Height = 29, DisplayMemberPath = "Title" };
             AutomationProperties.SetName(work, "选择要查看进程锁的工作");
             var status = FollowText("", "#475569");
             AutomationProperties.SetName(status, "Gemini 进程锁状态");
             var refresh = MakeActionButton("刷新状态", "#FFFFFF", "#334155", "#CBD5E1");
-            var reclaim = MakeActionButton("回收失效锁", "#FFFFFF", "#334155", "#CBD5E1");
+            var reclaim = MakeActionButton("回收失效锁", "#FFFBEB", "#92400E", "#FDE68A");
             reclaim.Margin = new Thickness(6, 0, 0, 0);
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 5, 0, 0) };
             buttons.Children.Add(refresh);
             buttons.Children.Add(reclaim);
-            section.Children.Add(work);
-            section.Children.Add(status);
-            section.Children.Add(buttons);
+            diagnostic.Children.Add(work);
+            diagnostic.Children.Add(status);
+            diagnostic.Children.Add(buttons);
+            var inspect = new Expander { Header = "连接诊断", Content = diagnostic, Margin = new Thickness(0, 6, 0, 0) };
+            section.Children.Add(inspect);
 
             bool updating = false;
             Func<bool, Task> update = async remove => {
@@ -485,7 +496,7 @@ namespace DailyWorkDesk
                     reclaim.IsEnabled = work.SelectedItem != null;
                 }
             };
-            section.Loaded += async delegate { await update(false); };
+            inspect.Expanded += async delegate { await update(false); };
             work.SelectionChanged += async delegate { await update(false); };
             refresh.Click += async delegate { await update(false); };
             reclaim.Click += async delegate { await update(true); };

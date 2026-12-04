@@ -59,8 +59,13 @@ namespace DailyWorkDesk
             string title = item.Title ?? "(无标题)";
             if (!String.IsNullOrWhiteSpace(item.Project) && !title.StartsWith(item.Project + " ", StringComparison.Ordinal))
                 title = "[" + item.Project + "] " + title;
-            var name = FollowCompact(title, 15, "#0F172A");
+            var name = FollowCompact(title, 14.5, "#0F172A");
             name.VerticalAlignment = VerticalAlignment.Center;
+            if (editable)
+            {
+                name.TextWrapping = TextWrapping.Wrap;
+                name.MaxHeight = 39;
+            }
             name.FontWeight = FontWeights.Bold;
             name.ToolTip = editable ? title + (pinned ? "\n右键取消置顶" : "\n右键置顶") : title;
             var heading = new DockPanel();
@@ -71,6 +76,14 @@ namespace DailyWorkDesk
                 heading.Children.Add(badge);
             }
             heading.Children.Add(name);
+            if (pinned)
+            {
+                var pinLabel = FollowCompact("置顶", 11, "#64748B");
+                pinLabel.VerticalAlignment = VerticalAlignment.Center;
+                pinLabel.Margin = new Thickness(0, 0, 8, 0);
+                DockPanel.SetDock(pinLabel, Dock.Left);
+                heading.Children.Insert(0, pinLabel);
+            }
             body.Children.Add(heading);
 
             bool running = editable && (_services.IsWorkConversationActive(item.WorkId) ||
@@ -84,7 +97,7 @@ namespace DailyWorkDesk
                 stage.Background = Brushes.Transparent;
                 stage.BorderThickness = new Thickness(0);
                 var command = new StackPanel();
-                command.Children.Add(new Viewbox { Child = stage, Width = 104, Height = 67, Stretch = Stretch.Uniform });
+                command.Children.Add(new Viewbox { Child = stage, Width = 89, Height = 52, Stretch = Stretch.Uniform });
                 var caption = FollowCompact("更新阶段与结果", 11, "#1D4ED8");
                 caption.TextAlignment = TextAlignment.Center;
                 command.Children.Add(caption);
@@ -119,6 +132,11 @@ namespace DailyWorkDesk
             }
             var next = FollowCompact(item.Next == null ? ProcessNoteHeading(item.Note) : "下一步  " + item.Next, 12);
             next.VerticalAlignment = VerticalAlignment.Center;
+            if (editable)
+            {
+                next.TextWrapping = TextWrapping.Wrap;
+                next.MaxHeight = 34;
+            }
             next.ToolTip = item.Next ?? item.Note;
             signals.Children.Add(next);
             glance.Children.Add(signals);
@@ -139,7 +157,8 @@ namespace DailyWorkDesk
             else glance.Children.Add(BuildProgressRail(history, true));
             content.Children.Add(glance);
             body.Children.Add(content);
-            if (editable) body.Children.Add(BuildCodexDocumentNodes(outputs));
+            var artifacts = editable ? BuildBoardArtifacts(outputs) : null;
+            if (artifacts != null) body.Children.Add(artifacts);
             if (!editable) return new Border { Background = Brushes.White, BorderBrush = outline,
                 BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(CardRadius), Child = body, Padding = padding, Margin = margin };
             var open = new Button { Content = body, Template = _workCardTemplate, Background = Brushes.White,
