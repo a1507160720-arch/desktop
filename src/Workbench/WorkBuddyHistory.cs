@@ -13,6 +13,8 @@ namespace DailyWorkDesk
     internal sealed class WorkBuddyHistory
     {
         internal const string Provider = "WorkBuddy";
+        internal const string Generating = "生成中";
+        internal const string ListeningPaused = "WorkBuddy 监听已暂停";
         private readonly WorkStore store;
         private readonly Coordination coordination;
         private readonly SharedConversation conversation;
@@ -63,12 +65,27 @@ namespace DailyWorkDesk
         {
             var route = coordination.Route();
             if (route == null || route.WorkRoutes == null || !route.WorkRoutes.Values.Any(entry => entry != null && entry.WorkBuddy != null)) return;
+            bool listenByDefault = ModelSettings.Read(store.DirectoryPath).DefaultWorkBuddyListening;
             foreach (var work in store.Read(WorkStore.Now.Date).Work)
             {
                 if (requestedWork != null && requestedWork != work.WorkId) continue;
                 var buddy = WorkBindings.WorkBuddyContact(route, work.WorkId);
-                if (buddy.Dedicated) TryRead(() => Refresh(work, route, buddy.Target));
+                if (!buddy.Dedicated) continue;
+                TryRead(() => {
+                    if (conversation.WorkBuddyListeningOverride(work.WorkId) ?? listenByDefault)
+                        Refresh(work, route, buddy.Target);
+                    else
+                        Pause(work.WorkId, buddy.Target);
+                });
             }
+        }
+
+        private void Pause(string workId, string target)
+        {
+            string paused = target + "|" + ListeningPaused;
+            string previous;
+            if (revisions.TryGetValue(workId, out previous) && previous == paused) return;
+            if (conversation.PauseWorkBuddyHistory(workId, target)) revisions[workId] = paused;
         }
 
         private static void TryRead(Action action)
@@ -96,26 +113,34 @@ namespace DailyWorkDesk
                 source.WorkBuddyDirectoryAligned = true;
                 path = FindLog(WorkBindings.WorkBuddyId(target));
                 source.State = path == null ? "等待 WorkBuddy 原生记录" :
-                    session.Status == "working" ? "生成中" :
-                    session.Status == "failed" ? "本轮失败" : "已同步";
+                    session.Status == "working" ? Generating :
+                    session.Status == "failed" ? "本轮失败" :
+                    session.Status == "cancelled" || session.Status == "terminated" ? "本轮已中断" : "已同步";
             }
             var file = path == null ? null : new FileInfo(path);
             string revision = target + "|" + folder + "|" + source.State + "|" + path + "|" +
+                (session == null ? "" : session.Status) + "|" +
                 (file == null ? "" : file.Length + ":" + file.LastWriteTimeUtc.Ticks);
             string previous;
             if (revisions.TryGetValue(work.WorkId, out previous) && previous == revision) return;
             if (path != null)
             {
-                var messages = ReadLog(path, WorkBindings.WorkBuddyId(target), folder);
+                // While the session is generating, the last log row is an intermediate progress
+                // note with a fresh Id; defer it until the turn completes to avoid duplicate replies.
+                string latestQuestion;
+                var messages = ReadLog(path, WorkBindings.WorkBuddyId(target), folder, session.Status == "completed", out latestQuestion);
                 if (messages == null)
                 {
                     source.State = "WorkBuddy 日志目录待核对";
                     source.WorkBuddyDirectoryAligned = false;
                 }
-                else source.Messages = messages;
+                else
+                {
+                    source.Messages = messages;
+                    if (source.State == Generating) source.WorkBuddyGeneratingQuestionId = latestQuestion;
+                }
             }
-            conversation.Ingest(work.WorkId, Provider, source, verifiedWorkBuddyLog: true);
-            revisions[work.WorkId] = revision;
+            if (conversation.CollectWorkBuddyHistory(work.WorkId, source)) revisions[work.WorkId] = revision;
         }
 
         internal WorkBuddySession OpenDeliverySession(WorkEvent work, string target, out string path)
@@ -190,12 +215,23 @@ namespace DailyWorkDesk
                 StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static List<ConversationMessage> ReadLog(string path, string sessionId, string folder)
+        internal static List<ConversationMessage> ReadLog(string path, string sessionId, string folder,
+            bool includePending = true)
         {
+            string latestQuestion;
+            return ReadLog(path, sessionId, folder, includePending, out latestQuestion);
+        }
+
+        private static List<ConversationMessage> ReadLog(string path, string sessionId, string folder,
+            bool includePending, out string latestQuestion)
+        {
+            latestQuestion = null;
             var rows = new List<ConversationMessage>();
             var roots = new Dictionary<string, string>(StringComparer.Ordinal);
             var serializer = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
             string question = null;
+            ConversationMessage pending = null;
+            string turnQuestion = null;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var reader = new StreamReader(stream, Encoding.UTF8))
             {
@@ -215,19 +251,51 @@ namespace DailyWorkDesk
                     bool user = role == "user";
                     if (Text(row, "type") == "message" && cwd != null && (user || role == "assistant"))
                     {
+                        if (user)
+                        {
+                            // A user row is a turn boundary even when its text is client-injected context
+                            // that must not be stored. Flush before filtering so the previous reply survives.
+                            if (pending != null)
+                            {
+                                if (String.IsNullOrEmpty(pending.QuestionId)) pending.QuestionId = turnQuestion ?? "";
+                                rows.Add(pending);
+                                pending = null;
+                            }
+                            turnQuestion = latestQuestion = null;
+                        }
                         string text = MessageText(row, user);
                         string time = Timestamp(Value(row, "timestamp"));
                         if (text != null && time != null)
                         {
-                            if (user) question = root = id;
-                            rows.Add(new ConversationMessage { Id = id, Author = user ? "用户" : Provider, Text = text,
+                            var message = new ConversationMessage { Id = id, Author = user ? "用户" : Provider, Text = text,
                                 QuestionId = user ? null : root ?? "", RecordedAt = time,
                                 WorkBuddyRequestId = Text(Value(row, "providerData") as Dictionary<string, object>, "conversationRequestId"),
-                                WorkBuddyEffectiveModel = Text(Value(row, "providerData") as Dictionary<string, object>, "model") });
+                                WorkBuddyEffectiveModel = Text(Value(row, "providerData") as Dictionary<string, object>, "model") };
+                            if (user)
+                            {
+                                // One desktop reply can span several assistant log rows (progress notes plus
+                                // the final answer). Keep only the last row of a turn so the shared timeline
+                                // records one reply per question, matching what the user sees in the client.
+                                latestQuestion = question = root = id;
+                                rows.Add(message);
+                            }
+                            else
+                            {
+                                pending = message;
+                                if (!String.IsNullOrEmpty(message.QuestionId)) turnQuestion = message.QuestionId;
+                            }
                         }
                     }
                     roots[id] = root;
                 }
+            }
+            // A trailing assistant row belongs to the still-open turn. Its Id changes with every
+            // progress segment, so storing it on each scan would multiply replies. Only keep it
+            // when the caller has confirmed the turn is finished.
+            if (pending != null && includePending)
+            {
+                if (String.IsNullOrEmpty(pending.QuestionId)) pending.QuestionId = turnQuestion ?? "";
+                rows.Add(pending);
             }
             return rows;
         }
@@ -249,15 +317,27 @@ namespace DailyWorkDesk
             const string begin = "<user_query>", end = "</user_query>";
             text = text.Trim();
             const string reminder = "</system-reminder>";
-            if (text.StartsWith("<system-reminder", StringComparison.Ordinal))
+            bool wrapped = text.StartsWith("<system-reminder", StringComparison.Ordinal);
+            if (wrapped)
             {
                 int close = text.LastIndexOf(reminder, StringComparison.Ordinal);
                 if (close < 0) return null;
                 text = text.Substring(close + reminder.Length).Trim();
-                if (!text.StartsWith(begin, StringComparison.Ordinal) || !text.EndsWith(end, StringComparison.Ordinal)) return null;
             }
-            return text.StartsWith(begin, StringComparison.Ordinal) && text.EndsWith(end, StringComparison.Ordinal) ?
-                text.Substring(begin.Length, text.Length - begin.Length - end.Length).Trim() : text;
+            // A compaction summary embeds historical <user_query> rows; none of them is a fresh
+            // request. Filter only after the system-reminder wrapper is stripped, so a real
+            // <user_query> carried alongside context is still recognized as a question.
+            int open = text.IndexOf(begin, StringComparison.Ordinal);
+            int finish = open < 0 ? -1 : text.IndexOf(end, open + begin.Length, StringComparison.Ordinal);
+            if (open >= 0 && finish > open + begin.Length)
+            {
+                string question = text.Substring(open + begin.Length, finish - open - begin.Length).Trim();
+                if (text.StartsWith("<cb_summary", StringComparison.Ordinal) ||
+                    text.StartsWith("<session-reminder", StringComparison.Ordinal) ||
+                    text.StartsWith("<local-command", StringComparison.Ordinal)) return null;
+                return question;
+            }
+            return wrapped ? null : text;
         }
 
         private static string Timestamp(object raw)
@@ -285,5 +365,59 @@ namespace DailyWorkDesk
         }
 
         private static string Text(Dictionary<string, object> value, string key) { return Value(value, key) as string; }
+    }
+
+    internal sealed partial class SharedConversation
+    {
+        private string WorkBuddyListeningFile(string workId) { return Path.Combine(WorkFolder(workId), "workbuddy-listening.json"); }
+
+        internal bool? WorkBuddyListeningOverride(string workId)
+        {
+            var settings = Read<Dictionary<string, bool?>>(WorkBuddyListeningFile(workId));
+            bool? enabled;
+            return settings != null && settings.TryGetValue("Enabled", out enabled) ? enabled : null;
+        }
+
+        internal bool WorkBuddyListeningEnabled(string workId)
+        {
+            return WorkBuddyListeningOverride(workId) ?? ModelSettings.Read(store.DirectoryPath).DefaultWorkBuddyListening;
+        }
+
+        internal void SetWorkBuddyListening(string workId, bool? enabled)
+        {
+            Work(workId);
+            WithLock(workId, () => {
+                if (WorkBuddyListeningOverride(workId) != enabled)
+                    Write(WorkBuddyListeningFile(workId), new Dictionary<string, bool?> { { "Enabled", enabled } });
+            });
+        }
+
+        internal bool PauseWorkBuddyHistory(string workId, string target)
+        {
+            bool paused = false;
+            WithLock(workId, () => {
+                if (WorkBuddyListeningEnabled(workId)) return;
+                var source = Source(workId, WorkBuddyHistory.Provider);
+                if (source != null && source.Thread == target && source.State != WorkBuddyHistory.ListeningPaused)
+                {
+                    source.State = WorkBuddyHistory.ListeningPaused;
+                    source.WorkBuddyGeneratingQuestionId = null;
+                    Write(Path.Combine(WorkFolder(workId), WorkBuddyHistory.Provider + ".json"), source);
+                }
+                paused = true;
+            });
+            return paused;
+        }
+
+        internal bool CollectWorkBuddyHistory(string workId, ConversationSource source)
+        {
+            bool collected = false;
+            WithLock(workId, () => {
+                if (!WorkBuddyListeningEnabled(workId)) return;
+                Ingest(workId, WorkBuddyHistory.Provider, source, verifiedWorkBuddyLog: true);
+                collected = true;
+            });
+            return collected;
+        }
     }
 }

@@ -26,14 +26,15 @@ namespace DailyWorkDesk
         {
             internal Border Frame, Context;
             internal TextBox Body;
-            internal Button Send, Unlink, AnswerReady;
+            internal Button Send, Unlink, AnswerReady, ReuseMessageImage;
             internal TextBlock TransportHint, TitleHint, ContextTitle, Notice, WorkBuddyReceipt;
             internal WrapPanel FileTiles, MentionChips;
             internal CheckBox ShareAttachments;
             internal Popup MentionPopup;
             internal WorkEvent Work;
             internal string ThreadRoot, Recipient, WebTarget, WorkBuddyTarget, WorkBuddyOriginal, QueuedWork, QueuedBody, QueuedReference;
-            internal bool IsThread, IsAssistantChat, Sending, Checking, EnterSends, ComposingText;
+            internal bool IsThread, IsAssistantChat, Sending, Checking, EnterSends, ComposingText, HasCurrentMessageImage;
+            internal string AssistantRecipient;
             internal Func<bool> CanSubmit;
             internal Func<Task> Submit;
             internal int MentionStart = -1, MentionEnd;
@@ -98,11 +99,12 @@ namespace DailyWorkDesk
             contextRow.Children.Add(composer.TitleHint);
             body.Children.Add(contextRow);
 
+            string assistantRecipient = composer.AssistantRecipient ?? "Codex";
             var recipients = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
             var recipientCaption = new TextBlock { Text = composer.IsThread ? "追问" : "发给", VerticalAlignment = VerticalAlignment.Center,
                 FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, composer.IsThread ? 6 : 10, 3) };
             recipients.Children.Add(recipientCaption);
-            foreach (string name in composer.IsAssistantChat ? new[] { "Codex" } :
+            foreach (string name in composer.IsAssistantChat ? new[] { assistantRecipient } :
                 DispatchQueue.Destinations)
             {
                 var pill = BuildRecipientPill(composer, name);
@@ -111,8 +113,8 @@ namespace DailyWorkDesk
             }
             if (composer.IsAssistantChat)
             {
-                composer.Recipient = "Codex";
-                composer.Recipients["Codex"].IsChecked = true;
+                composer.Recipient = assistantRecipient;
+                composer.Recipients[assistantRecipient].IsChecked = true;
             }
             body.Children.Add(recipients);
 
@@ -120,7 +122,7 @@ namespace DailyWorkDesk
                 TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Padding = new Thickness(8, 6, 8, 6), BorderBrush = CreateBrush(WorkSurfaceOutline),
                 Margin = new Thickness(0, 0, 0, 7) };
-            AutomationProperties.SetName(composer.Body, composer.IsAssistantChat ? "工作助手输入框" : "输入交接要求");
+            AutomationProperties.SetName(composer.Body, composer.IsAssistantChat ? assistantRecipient + " 输入框" : "输入交接要求");
             composer.Body.TextChanged += delegate(object sender, TextChangedEventArgs args)
             {
                 if (!composer.ApplyingHistory)
@@ -198,6 +200,30 @@ namespace DailyWorkDesk
             var addActions = new WrapPanel();
             addActions.Children.Add(addFiles);
             addActions.Children.Add(paste);
+            if (composer.IsThread)
+            {
+                composer.ReuseMessageImage = MakeActionButton("带上本条截图", "#F8FAFC", "#334155", "#CBD5E1");
+                composer.ReuseMessageImage.Margin = new Thickness(0, 0, 7, 4);
+                composer.ReuseMessageImage.ToolTip = "从当前留言的工作台归档取图；不会发送，确认后点发送给 WorkBuddy。";
+                composer.ReuseMessageImage.Visibility = Visibility.Collapsed;
+                composer.ReuseMessageImage.Click += delegate {
+                    if (composer.Recipient != WorkBuddyHistory.Provider || composer.Work == null ||
+                        composer.WorkBuddyTarget == null || composer.Files.Count != 0 || composer.Sending) return;
+                    try
+                    {
+                        var selected = WorkBuddyAttachmentHandoff.FromCurrentMessage(_dispatch, composer.Work.WorkId, composer.ThreadRoot);
+                        composer.Files.AddRange(selected.Drafts());
+                        RefreshHandoffFiles(composer);
+                        SetHandoffNotice(composer, null);
+                    }
+                    catch (Exception error)
+                    {
+                        if (!(error is InvalidDataException || error is IOException || error is UnauthorizedAccessException)) throw;
+                        SetHandoffNotice(composer, error.Message);
+                    }
+                };
+                addActions.Children.Add(composer.ReuseMessageImage);
+            }
             toolbar.Children.Add(addActions);
             bool compact = false;
             Action arrangeToolbar = delegate {
@@ -521,12 +547,16 @@ namespace DailyWorkDesk
         {
             if (composer.Send == null) return;
             SyncWorkBuddyReceipt(composer);
+            if (composer.ReuseMessageImage != null)
+                composer.ReuseMessageImage.Visibility = composer.HasCurrentMessageImage &&
+                    composer.Recipient == WorkBuddyHistory.Provider && composer.WorkBuddyTarget != null &&
+                    !composer.Sending && composer.Files.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             bool assistant = composer.Recipient == "Codex";
             composer.EnterSends = composer.IsAssistantChat || composer.IsThread || composer.Work != null || assistant;
             if (composer.IsAssistantChat)
             {
                 composer.Body.MaxLength = Coordination.AssistantBodyLimit;
-                composer.Send.Content = composer.Sending ? "正在发送…" : "发送给 Codex";
+                composer.Send.Content = composer.Sending ? "正在发送…" : "发送给 " + (composer.AssistantRecipient ?? "Codex");
                 composer.TransportHint.Visibility = Visibility.Collapsed;
                 composer.Send.IsEnabled = !composer.Sending && composer.CanSubmit != null && composer.CanSubmit() &&
                     (!String.IsNullOrWhiteSpace(composer.Body.Text) || composer.Files.Count > 0);
@@ -538,13 +568,18 @@ namespace DailyWorkDesk
                 composer.Body.MaxLength = WorkBuddyDelivery.BodyLimit;
                 composer.Send.Content = composer.Sending ? "正在提交…" : "发送给 WorkBuddy";
                 composer.Send.IsEnabled = !composer.Sending && composer.WorkBuddyTarget != null &&
-                    composer.MentionedWork.Count == 0 && composer.Files.Count == 0 &&
-                    composer.Body.Text.Length <= WorkBuddyDelivery.BodyLimit && !String.IsNullOrWhiteSpace(composer.Body.Text);
+                    composer.MentionedWork.Count == 0 &&
+                    composer.Body.Text.Length <= WorkBuddyDelivery.BodyLimit &&
+                    (!String.IsNullOrWhiteSpace(composer.Body.Text) || composer.Files.Count > 0);
                 composer.TransportHint.Visibility = Visibility.Visible;
-                composer.TransportHint.Text = composer.WorkBuddyTarget == null ?
+                composer.TransportHint.Text = composer.Sending ? "正在提交，完成后可继续发送" :
+                    composer.WorkBuddyTarget == null ?
                     (composer.WorkBuddyOriginal == null ? "请先绑定 WorkBuddy 原对话" : "请核对 WorkBuddy 原对话绑定") :
                     composer.MentionedWork.Count != 0 ? "请先移除跨工作引用" :
-                    composer.Files.Count != 0 ? "附件请在 WorkBuddy 原对话添加" : "Hy4 · 完整权限 · 发送到绑定原对话";
+                    composer.Body.Text.Length > WorkBuddyDelivery.BodyLimit ?
+                        "正文最多 " + WorkBuddyDelivery.BodyLimit + " 字符，草稿已保留" :
+                    String.IsNullOrWhiteSpace(composer.Body.Text) && composer.Files.Count == 0 ?
+                        "请输入正文或添加附件" : "发送到绑定的 WorkBuddy 原对话";
                 composer.TransportHint.ToolTip = composer.TransportHint.Text;
                 composer.TitleHint.Visibility = Visibility.Collapsed;
                 composer.Unlink.Visibility = _followWorkId == null ? Visibility.Visible : Visibility.Collapsed;
@@ -956,8 +991,9 @@ namespace DailyWorkDesk
 
         private async Task QueueWorkBuddy(ComposerState composer)
         {
-            if (composer.Work == null || composer.WorkBuddyTarget == null || composer.Files.Count != 0 ||
-                composer.MentionedWork.Count != 0 || String.IsNullOrWhiteSpace(composer.Body.Text)) return;
+            if (composer.Work == null || composer.WorkBuddyTarget == null ||
+                composer.MentionedWork.Count != 0 ||
+                (String.IsNullOrWhiteSpace(composer.Body.Text) && composer.Files.Count == 0)) return;
             var work = composer.Work;
             string target = composer.WorkBuddyTarget;
             if (composer.WorkBuddyOriginal != null && composer.WorkBuddyOriginal != target) return;
@@ -969,12 +1005,14 @@ namespace DailyWorkDesk
             SyncComposerSend(composer);
             try
             {
+                var files = composer.Files.ToArray();
                 await Task.Run(() => _dispatch.Publish(WorkBuddyHistory.Provider, target, GetHandoffTitle(body), body, work.WorkId,
-                    sharedWorkContext: root == null ? null : SharedConversation.BodyOnlyContext(root, null)));
+                    files, sharedWorkContext: root == null ? null : SharedConversation.BodyOnlyContext(root, null)));
                 if (composer.Work != null && composer.Work.WorkId == work.WorkId && composer.ThreadRoot == root)
                 {
                     composer.Body.Clear();
-
+                    composer.Files.Clear();
+                    RefreshHandoffFiles(composer);
                 }
                 else _handoffDrafts.Remove(HandoffDraftKey(work, root));
                 RefreshView();

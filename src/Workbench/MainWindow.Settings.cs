@@ -73,12 +73,27 @@ namespace DailyWorkDesk
             var thinking = ModelChoice(webModels, "Neon 思考强度", ModelSettings.ThinkingChoices, settings.GeminiThinking);
             thinking.IsEnabled = Equals(gemini.SelectedItem, "4 Neon");
             gemini.SelectionChanged += delegate { thinking.IsEnabled = Equals(gemini.SelectedItem, "4 Neon"); };
+            var waitGrid = NewModelGrid();
+            modelCard.Children.Add(waitGrid);
+            var uploadDelay = ModelChoice(waitGrid, "附件就绪后发送延迟（秒）",
+                Enumerable.Range(0, ModelSettings.GeminiMaxAttachmentSettleSeconds + 1).Select(value => value.ToString()).ToArray(),
+                settings.AttachmentSettleSeconds.ToString());
+            modelCard.Children.Add(FollowCompact("默认 5 秒，仅适用于带附件的消息。上传中或上传失败不会发送；文本消息不额外等待。", 11, "#475569"));
             AddModelSave(modelCard, "保存网页模型", current => {
                 current.Gemini = (string)gemini.SelectedItem;
                 current.GeminiThinking = (string)thinking.SelectedItem;
+                current.GeminiAttachmentSettleSeconds = uploadDelay.SelectedIndex;
             }, true);
+            var browser = BuildModelSwitch("默认使用日常 Chrome",
+                "工作未指定浏览器时使用日常 Chrome。关闭后，未指定浏览器的工作使用专用 Chrome。可在各工作的归集设置中指定浏览器。",
+                settings.DefaultDailyGemini, (current, value) => current.GeminiDefaultDailyChrome = value,
+                "已保存，下次调用生效。");
+            browser.Margin = new Thickness(0, 12, 0, 0);
+            modelCard.Children.Add(browser);
             coding.Children.Add(FollowPanel(modelCard));
-            coding.Children.Add(FollowPanel(BuildGeminiReconnectSetting(settings.AutoReconnectGemini)));
+            coding.Children.Add(BuildWorkBuddySettings(settings));
+            coding.Children.Add(FollowPanel(BuildDefaultListeningSettings(settings)));
+            coding.Children.Add(FollowPanel(BuildGeminiReconnectSetting(settings)));
             coding.Children.Add(FollowPanel(BuildGeminiProcessLockSetting(settings.AutoReclaimGeminiProcessLock)));
             var tabs = SettingsNavigation();
             AddSettingsPage(tabs, "API Key", api);
@@ -86,8 +101,393 @@ namespace DailyWorkDesk
             var autoDl = AutoDlSettings.ForStore(_services.DataDirectory, _services.UsesDemoData);
             AddSettingsPage(tabs, "AutoDL", BuildAutoDlSettingsPage(autoDl));
             AddSettingsPage(tabs, "Gemini 工作规程", BuildGeminiWorkflowEditor(true));
+            AddSettingsPage(tabs, "Gemini 后台控制", BuildGeminiDiagnosticsSetting());
+            AddSettingsPage(tabs, "WorkBuddy 工作流程", BuildWorkBuddyWorkflowEditor());
+            AddSettingsPage(tabs, "WorkBuddy 接口", BuildWorkBuddyInterfaceSettings());
+            AddSettingsPage(tabs, "Dot 唤醒", BuildDotSlackWakeSettings());
+            AddSettingsPage(tabs, "待处理事项", BuildPendingInboxSettings());
             tabs.SelectedIndex = 0;
             return tabs;
+        }
+
+        private UIElement BuildPendingInboxSettings()
+        {
+            var panel = new StackPanel();
+            panel.Children.Add(FollowHeading("待办保留时间"));
+            panel.Children.Add(FollowText("设定从事项创建算起的待办显示时间。默认 15 分钟；到期或手动移出不会删除历史、中止投递或标记送达。", "#475569"));
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+            var value = new TextBox { Width = 92, Height = 28, Text = PendingInbox.ExpiryMinutes(_services.DataDirectory).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+            System.Windows.Automation.AutomationProperties.SetName(value, "待办保留分钟数");
+            row.Children.Add(value);
+            var save = MakeActionButton("保存分钟数", "#FFFFFF", "#1D4ED8", "#BFDBFE");
+            save.Margin = new Thickness(8, 0, 0, 0);
+            row.Children.Add(save);
+            panel.Children.Add(row);
+            var status = FollowText("", "#475569");
+            panel.Children.Add(status);
+            save.Click += delegate {
+                int minutes;
+                if (!Int32.TryParse(value.Text.Trim(), out minutes) || minutes < 1 || minutes > 1440) {
+                    status.Text = "请输入 1–1440 的分钟整数。"; return;
+                }
+                try {
+                    PendingInbox.SetExpiryMinutes(_services.DataDirectory, minutes);
+                    status.Text = "已保存。";
+                    RefreshView();
+                }
+                catch (IOException error) { status.Text = error.Message; }
+                catch (UnauthorizedAccessException error) { status.Text = error.Message; }
+            };
+            return FollowPanel(panel);
+        }
+
+        private Panel BuildDefaultListeningSettings(ModelSettings settings)
+        {
+            var panel = new StackPanel();
+            panel.Children.Add(FollowHeading("全局监听默认值"));
+            var codex = BuildModelSwitch("Codex 委托监听",
+                "在绑定的 Gemini 原对话识别用户明确交给 Codex 的任务。",
+                settings.DefaultCodexDelegationListening, (current, value) => current.CodexDelegationListening = value,
+                "已保存。跟随全局的工作将采用新设置。");
+            var research = BuildModelSwitch("允许 Gemini 研究委托",
+                "在 Codex 委托监听已开启的工作中识别绑定 Gemini 提出的研究委托。每条委托仍需核对来源和授权。",
+                settings.DefaultGeminiResearchDelegation, (current, value) => current.GeminiResearchDelegation = value,
+                "已保存。跟随全局的工作将采用新设置。");
+            var workBuddy = BuildModelSwitch("WorkBuddy 原对话监听",
+                "归集绑定原对话的消息，并审核其他绑定对话中交给 WorkBuddy 的任务。关闭时保留历史，暂停新的自动审核与投递。手动发送仍会核对送达。",
+                settings.DefaultWorkBuddyListening, (current, value) => current.WorkBuddyListening = value,
+                "已保存。跟随全局的工作将采用新设置。");
+            foreach (var entry in new[] { codex, research, workBuddy })
+            {
+                entry.Margin = new Thickness(0, 6, 0, 6);
+                panel.Children.Add(entry);
+            }
+            panel.Children.Add(FollowText("「归集设置」中的单独选择优先于全局默认值。", "#475569"));
+            var apply = MakeActionButton("让已有工作跟随全局", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+            apply.HorizontalAlignment = HorizontalAlignment.Left;
+            apply.Margin = new Thickness(0, 6, 0, 0);
+            var status = FollowCompact("", 11, "#475569");
+            panel.Children.Add(apply);
+            panel.Children.Add(status);
+            apply.Click += async delegate {
+                if (MessageBox.Show(Window.GetWindow(apply), "将把已有工作的三项监听选择恢复为跟随全局默认。原有对话和已归集消息会保留。",
+                    "应用全局监听设置", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+                apply.IsEnabled = false;
+                try
+                {
+                    var results = await Task.Run(() => {
+                        int applied = 0, failed = 0;
+                        foreach (var work in _services.Read(_services.Today).Work)
+                        {
+                            try
+                            {
+                                var chat = _services.Conversation;
+                                var state = chat.GeminiFirstState(work.WorkId);
+                                if (state.CodexDelegationListeningOverride.HasValue) chat.ConfigureGeminiSidecar(work.WorkId, null);
+                                if (state.GeminiResearchDelegationOverride.HasValue) chat.ConfigureGeminiDelegation(work.WorkId, null);
+                                if (chat.WorkBuddyListeningOverride(work.WorkId).HasValue) chat.SetWorkBuddyListening(work.WorkId, null);
+                                applied++;
+                            }
+                            catch (Exception error)
+                            {
+                                if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
+                                    error is InvalidOperationException || error is ArgumentException)) throw;
+                                failed++;
+                            }
+                        }
+                        return new { Applied = applied, Failed = failed };
+                    });
+                    status.Text = results.Applied + " 项工作跟随全局默认" +
+                        (results.Failed == 0 ? "。" : "，" + results.Failed + " 项未能全部应用，请重试。");
+                    status.Foreground = results.Failed == 0 ? Brushes.SeaGreen : Brushes.Firebrick;
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException)) throw;
+                    status.Text = "暂时无法读取工作记录，请重试。";
+                    status.Foreground = Brushes.Firebrick;
+                }
+                finally { apply.IsEnabled = true; }
+            };
+            return panel;
+        }
+
+        private UIElement BuildWorkListeningSettings(string id)
+        {
+            var panel = new StackPanel();
+            panel.Children.Add(FollowHeading("本工作监听"));
+            var grid = NewModelGrid();
+            panel.Children.Add(grid);
+            var chat = _services.Conversation;
+            var gemini = chat.GeminiFirstState(id);
+            bool legacy = !gemini.Sidecar && !String.IsNullOrEmpty(gemini.MonitorThread);
+            var codex = AddWorkListeningChoice(grid, "Codex 委托监听", gemini.CodexDelegationListeningOverride,
+                value => chat.ConfigureGeminiSidecar(id, value));
+            var research = AddWorkListeningChoice(grid, "允许 Gemini 研究委托", gemini.GeminiResearchDelegationOverride,
+                value => chat.ConfigureGeminiDelegation(id, value));
+            AddWorkListeningChoice(grid, "WorkBuddy 原对话监听", chat.WorkBuddyListeningOverride(id),
+                value => chat.SetWorkBuddyListening(id, value));
+            codex.IsEnabled = research.IsEnabled = !legacy;
+            panel.Children.Add(FollowCompact(legacy ? "此工作使用独立 Gemini 监听。请在「Gemini 讨论监听」中管理。" :
+                "跟随全局的工作使用「设置 → Coding Plan」中的默认值。Gemini 研究委托还需要开启 Codex 委托监听和两个专属对话绑定。", 11, "#475569"));
+            var reviews = MakeActionButton("查看 WorkBuddy 委派审核", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+            reviews.HorizontalAlignment = HorizontalAlignment.Left;
+            reviews.Margin = new Thickness(0, 5, 0, 4);
+            reviews.Click += delegate { ShowWorkBuddyDispatch(id); };
+            panel.Children.Add(reviews);
+            return panel;
+        }
+
+        private void ShowWorkBuddyDispatch(string id)
+        {
+            var panel = new StackPanel();
+            var refresh = MakeActionButton("刷新审核状态", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+            refresh.HorizontalAlignment = HorizontalAlignment.Left;
+            var overview = FollowCompact("正在读取本工作记录…", 12, "#475569");
+            var results = new StackPanel();
+            panel.Children.Add(refresh);
+            panel.Children.Add(overview);
+            panel.Children.Add(results);
+            Action reload = null;
+            reload = async delegate {
+                if (!refresh.IsEnabled) return;
+                refresh.IsEnabled = false;
+                try
+                {
+                    var state = await Task.Run(() => _services.Conversation.ReadWorkBuddyDispatchStatus(id));
+                    overview.Text = (!state.Enabled ? "监听已暂停" : state.Bound ? "监听已开启" : "等待绑定 WorkBuddy") +
+                        "  ·  待审核 " + state.PendingReview + "  ·  待原生送达 " + state.PendingDelivery + "  ·  需核对 " + state.RequiresReview;
+                    results.Children.Clear();
+                    foreach (var row in state.Reviews)
+                        results.Children.Add(BuildWorkBuddyDispatchCard(row, delegate {
+                            try { _services.Conversation.RetryWorkBuddyDispatch(id, row.SourceId); reload(); }
+                            catch (Exception error) { overview.Text = error.Message; }
+                        }));
+                    if (state.Reviews.Length == 0) results.Children.Add(MakeEmptyTip("该工作暂无新的 WorkBuddy 委派审核。"));
+                }
+                catch (Exception error) { overview.Text = "暂时无法读取委派审核。"; Program.LogRuntimeFailure(error); }
+                finally { refresh.IsEnabled = true; }
+            };
+            refresh.Click += delegate { reload(); };
+            reload();
+            ShowFollowDetail("WorkBuddy 委派审核", panel);
+        }
+
+        internal static Border BuildWorkBuddyDispatchCard(WorkBuddyDispatchRowStatus row, Action retryReview)
+        {
+            var card = new StackPanel();
+            bool checkDelivery = row.SendEvidence != null && row.DisplayStage == "需要核对";
+            var stage = row.HasNativeQuestionId ? row.DisplayStage + " · " + row.DeliveryState : row.DisplayStage;
+            card.Children.Add(FollowSubheading(row.SourceAuthor + " · " + stage));
+            if (row.SendEvidence != null)
+            {
+                var evidence = FollowText(row.SendEvidence, checkDelivery ? "#92400E" : "#475569");
+                evidence.FontSize = 12;
+                card.Children.Add(evidence);
+            }
+            if (checkDelivery) card.Children.Add(FollowText("先核对 WorkBuddy 原对话的接收记录。", "#92400E"));
+            if (row.FastPath) card.Children.Add(FollowCompact("明确前缀直接登记", 11, "#475569"));
+            else if (row.Flag == true) card.Children.Add(FollowCompact("审核通过", 11, "#475569"));
+            if (!String.IsNullOrWhiteSpace(row.Task)) card.Children.Add(FollowText(row.Task));
+            if (!String.IsNullOrWhiteSpace(row.Reason ?? row.DeliveryReceipt))
+                card.Children.Add(FollowText(row.Reason ?? row.DeliveryReceipt, "#475569"));
+            if (row.RetryAt != null)
+                card.Children.Add(FollowCompact("下次核对 " + FormatConversationClock(row.RetryAt, false), 11, "#475569"));
+            if (row.CanRetryReview)
+            {
+                var retry = MakeActionButton("重试这条审核", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+                retry.HorizontalAlignment = HorizontalAlignment.Left;
+                retry.Click += delegate { retryReview(); };
+                card.Children.Add(retry);
+            }
+            return FollowPanel(card);
+        }
+
+        private ComboBox AddWorkListeningChoice(Grid grid, string label, bool? value, Action<bool?> save)
+        {
+            string[] choices = { "跟随全局默认", "开启", "关闭" };
+            int saved = value == true ? 1 : value == false ? 2 : 0;
+            var picker = ModelChoice(grid, label, choices, choices[saved]);
+            picker.SelectionChanged += delegate {
+                int selected = picker.SelectedIndex;
+                if (selected < 0 || selected == saved) return;
+                try
+                {
+                    save(selected == 0 ? (bool?)null : selected == 1);
+                    saved = selected;
+                    ShowBanner(label + "已保存。", false);
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
+                        error is InvalidOperationException || error is ArgumentException)) throw;
+                    picker.SelectedIndex = saved;
+                    ShowBanner(error.Message, true);
+                }
+            };
+            return picker;
+        }
+
+        private UIElement BuildWorkBuddySettings(ModelSettings settings)
+        {
+            var body = new StackPanel();
+            body.Children.Add(FollowHeading("WorkBuddy 投递"));
+            var grid = NewModelGrid();
+            body.Children.Add(grid);
+            var models = new[] { "Hy4 Flash", "Hy4", "Hy4 Flash 免费版" };
+            var permissions = new[] { "允许完全访问", "默认权限" };
+            var model = ModelChoice(grid, "WorkBuddy 模型", models, models[Array.IndexOf(ModelSettings.WorkBuddyModels, settings.WorkBuddyModel)]);
+            var permission = ModelChoice(grid, "WorkBuddy 权限", permissions,
+                permissions[Array.IndexOf(ModelSettings.WorkBuddyPermissions, settings.WorkBuddyPermission)]);
+            var status = FollowCompact("", 11, "#475569");
+            body.Children.Add(status);
+            bool restoring = false;
+            SelectionChangedEventHandler save = delegate {
+                if (restoring || model.SelectedIndex < 0 || permission.SelectedIndex < 0) return;
+                try
+                {
+                    settings = ModelSettings.Update(_services.DataDirectory, current => {
+                        current.WorkBuddyModel = ModelSettings.WorkBuddyModels[model.SelectedIndex];
+                        current.WorkBuddyPermission = ModelSettings.WorkBuddyPermissions[permission.SelectedIndex];
+                    });
+                    status.Text = "已保存，下次投递生效。";
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException || error is ArgumentException ||
+                        error is InvalidOperationException)) throw;
+                    restoring = true;
+                    model.SelectedIndex = Array.IndexOf(ModelSettings.WorkBuddyModels, settings.WorkBuddyModel);
+                    permission.SelectedIndex = Array.IndexOf(ModelSettings.WorkBuddyPermissions, settings.WorkBuddyPermission);
+                    restoring = false;
+                    status.Text = "设置未保存，请重试。";
+                }
+            };
+            model.SelectionChanged += save;
+            permission.SelectionChanged += save;
+            return FollowPanel(body);
+        }
+
+        private UIElement BuildWorkBuddyInterfaceSettings()
+        {
+            var body = new StackPanel();
+            body.Children.Add(FollowHeading("WorkBuddy 运行时接口"));
+            body.Children.Add(FollowText("截图交接接口：定时调用显式提供本轮去重键与 Gemini 发送说明时，WorkBuddy 只确认收到，工作台负责登记上传。未提供时不改原投递方式。"));
+            body.Children.Add(FollowText("核验使用原请求编号与 Gemini 批次号。上传已登记、原对话收到截图、Gemini 回复已回显是不同状态。"));
+            body.Children.Add(FollowText("接口实现、凭据来源、兜底策略与最近一次预检均在此白盒展示。令牌值永不显示，只显示脱敏指纹。"));
+            var grid = NewModelGrid();
+            body.Children.Add(grid);
+            var source = ModelChoice(grid, "凭据接口", WorkBuddyRuntimeSettings.AuthSources, WorkBuddyRuntimeSettings.AuthSources[0]);
+            var transport = ModelChoice(grid, "传输接口", WorkBuddyRuntimeSettings.TransportModes, WorkBuddyRuntimeSettings.TransportModes[0]);
+            var fallback = ModelChoice(grid, "兜底接口", WorkBuddyRuntimeSettings.FallbackModes, WorkBuddyRuntimeSettings.FallbackModes[0]);
+            string defaultProfile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".workbuddy");
+            var authFile = SettingText(grid, "本机登录态文件", WorkBuddyRuntimeSettings.DefaultAuthFile);
+            var tokenVar = SettingText(grid, "令牌环境变量", "CODEBUDDY_AUTH_TOKEN");
+            var profile = SettingText(grid, "CLI 配置目录", defaultProfile);
+            var valid = SettingText(grid, "预检有效分钟", "15");
+            var retry = SettingText(grid, "预检重试分钟", "2");
+
+            var current = WorkBuddyRuntimeSettings.Read(_services.DataDirectory);
+            source.SelectedItem = current.AuthSource ?? WorkBuddyRuntimeSettings.AuthLocalFile;
+            transport.SelectedItem = current.EffectiveTransport;
+            fallback.SelectedItem = current.EffectiveFallback;
+            authFile.Text = current.EffectiveAuthFile;
+            tokenVar.Text = current.EffectiveTokenVariable;
+            profile.Text = current.EffectiveProfile;
+            valid.Text = current.ValidMinutes.ToString();
+            retry.Text = current.RetryMinutes.ToString();
+
+            var status = FollowCompact("", 11, "#475569");
+            var details = new StackPanel();
+            body.Children.Add(details);
+            body.Children.Add(status);
+            var refresh = MakeActionButton("刷新接口状态", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+            refresh.HorizontalAlignment = HorizontalAlignment.Left;
+            refresh.Margin = new Thickness(0, 8, 0, 0);
+            body.Children.Add(refresh);
+            var save = MakeActionButton("保存接口设置", "#FFFFFF", "#334155", "#CBD5E1");
+            save.HorizontalAlignment = HorizontalAlignment.Left;
+            save.Margin = new Thickness(0, 8, 0, 0);
+            body.Children.Add(save);
+
+            Action render = () => {
+                details.Children.Clear();
+                var snapshot = WorkBuddyRuntime.Describe(_services.DataDirectory);
+                details.Children.Add(FollowCompact(JsonCompact(snapshot), 11, "#475569"));
+                status.Text = "接口状态已刷新，令牌仅以指纹显示。";
+            };
+            refresh.Click += delegate { render(); };
+            save.Click += delegate {
+                int validMinutes, retryMinutes;
+                if (!Int32.TryParse(valid.Text, out validMinutes) || !Int32.TryParse(retry.Text, out retryMinutes))
+                {
+                    status.Text = "预检分钟必须是整数，设置未保存。";
+                    status.Foreground = Brushes.Firebrick;
+                    return;
+                }
+                string variable = tokenVar.Text.Trim();
+                if (!WorkBuddyRuntime.IsValidTokenVariable(variable))
+                {
+                    status.Text = "令牌变量名无效或占用系统保留变量，设置未保存。";
+                    status.Foreground = Brushes.Firebrick;
+                    return;
+                }
+                if (String.IsNullOrWhiteSpace(authFile.Text) || String.IsNullOrWhiteSpace(profile.Text))
+                {
+                    status.Text = "登录态文件与 CLI 配置目录不能为空，设置未保存。";
+                    status.Foreground = Brushes.Firebrick;
+                    return;
+                }
+                try
+                {
+                    WorkBuddyRuntimeSettings.Update(_services.DataDirectory, currentSettings => {
+                        currentSettings.AuthSource = (string)source.SelectedItem;
+                        currentSettings.TransportMode = (string)transport.SelectedItem;
+                        currentSettings.FallbackMode = (string)fallback.SelectedItem;
+                        currentSettings.AuthFilePath = authFile.Text.Trim();
+                        currentSettings.AuthTokenVariable = variable;
+                        currentSettings.CliProfile = profile.Text.Trim();
+                        currentSettings.ProbeValidMinutes = validMinutes;
+                        currentSettings.ProbeRetryMinutes = retryMinutes;
+                    });
+                    WorkBuddyRuntime.Record(_services.DataDirectory, "interfaces_ui_set", "WorkBuddy 接口设置已保存");
+                    status.Text = "已保存，下一次投递生效。";
+                    status.Foreground = Brushes.SeaGreen;
+                    render();
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
+                        error is ArgumentException || error is InvalidOperationException)) throw;
+                    status.Text = "设置未保存：" + error.Message;
+                    status.Foreground = Brushes.Firebrick;
+                }
+            };
+            render();
+            return FollowPanel(body);
+        }
+
+        private static TextBox SettingText(Grid grid, string label, string value)
+        {
+            int row = grid.RowDefinitions.Count;
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var caption = FollowText(label);
+            caption.VerticalAlignment = VerticalAlignment.Center;
+            var input = new TextBox { Text = value, Height = 29, Margin = new Thickness(0, 3, 0, 3) };
+            AutomationProperties.SetName(input, label);
+            Grid.SetRow(caption, row);
+            Grid.SetRow(input, row);
+            Grid.SetColumn(input, 1);
+            grid.Children.Add(caption);
+            grid.Children.Add(input);
+            return input;
+        }
+
+        private static string JsonCompact(object value)
+        {
+            if (value == null) return "";
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            return serializer.Serialize(value);
         }
 
         private static TabControl SettingsNavigation()
@@ -164,10 +564,25 @@ namespace DailyWorkDesk
             commandEditor.Children.Add(saveCommand);
             var cancelCommand = MakeActionButton("取消", "#FFFFFF", "#475569", "#CBD5E1");
             commandEditor.Children.Add(cancelCommand);
-            var identity = FollowText("", "#475569");
-            identity.Margin = new Thickness(0, 0, 0, 5);
-            AutomationProperties.SetName(identity, "AutoDL SSH 身份文件");
-            body.Children.Add(identity);
+            var identityHeading = FollowCompact("SSH 身份文件（私钥路径）", 11, "#475569");
+            body.Children.Add(identityHeading);
+            var identity = new TextBox { IsReadOnly = true, TextWrapping = TextWrapping.Wrap, Padding = new Thickness(6) };
+            AutomationProperties.SetName(identity, "AutoDL SSH 私钥路径");
+            var identityBody = new StackPanel();
+            identityBody.Children.Add(identity);
+            var identityActions = addRow(identityBody);
+            var copyIdentity = AddSettingsIcon(identityActions, "复制 SSH 私钥路径", CopyIcon);
+            var editIdentity = AddSettingsIcon(identityActions, "编辑 SSH 私钥路径", PencilIcon);
+            var identityEditor = new WrapPanel { Margin = new Thickness(0, 5, 0, 0), Visibility = Visibility.Collapsed };
+            identityBody.Children.Add(identityEditor);
+            var browseIdentity = MakeActionButton("选择私钥文件", "#FFFFFF", "#475569", "#CBD5E1");
+            var saveIdentity = MakeActionButton("保存私钥路径", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            var cancelIdentity = MakeActionButton("取消", "#FFFFFF", "#475569", "#CBD5E1");
+            foreach (var button in new[] { browseIdentity, saveIdentity, cancelIdentity })
+            {
+                button.Margin = new Thickness(0, 0, 6, 0);
+                identityEditor.Children.Add(button);
+            }
             var trust = FollowText("主机身份 · 严格校验 OpenSSH 信任记录，AutoDL 换实例时可复用已核验的主机指纹。", "#475569");
             trust.Margin = new Thickness(0, 0, 0, 6);
             body.Children.Add(trust);
@@ -201,6 +616,7 @@ namespace DailyWorkDesk
             Action resetCopy = delegate {
                 copyFeedback.Stop();
                 SetApiKeyIcon(copyCommand, CopyIcon);
+                SetApiKeyIcon(copyIdentity, CopyIcon);
                 SetApiKeyIcon(copyPassword, CopyIcon);
             };
             Action<Button> showCopied = button => {
@@ -211,6 +627,14 @@ namespace DailyWorkDesk
             copyFeedback.Tick += delegate { resetCopy(); };
 
             string current = null, editingInstance = null;
+            string identityPath = null, editingIdentityFor = null;
+            DateTime identityVersion = DateTime.MinValue;
+            Action closeIdentityEditor = delegate {
+                editingIdentityFor = null;
+                identity.IsReadOnly = true;
+                identityEditor.Visibility = Visibility.Collapsed;
+                identityActions.Visibility = Visibility.Visible;
+            };
             bool editingCommand = false;
             bool revealed = false;
             Action closeCommandEditor = delegate {
@@ -238,10 +662,11 @@ namespace DailyWorkDesk
                 if (next != current)
                 {
                     revealed = false;
-                    if (editingInstance != null || editingCommand)
+                    if (editingInstance != null || editingCommand || editingIdentityFor != null)
                     {
                         stopEdit();
                         closeCommandEditor();
+                        closeIdentityEditor();
                         note.Text = "实例已切换，请按当前实例重新编辑。";
                     }
                     current = next;
@@ -249,9 +674,12 @@ namespace DailyWorkDesk
                 status.Text = "SSH 登录指令 · " + (current == null ? "未配置" : source);
                 if (!editingCommand) command.Text = current ?? "未设置 SSH 指令";
                 copyCommand.IsEnabled = edit.IsEnabled = current != null;
-                string key = _services.UsesDemoData ? null : settings.IdentityFileFor(current);
-                identity.Text = key == null ? "SSH 身份文件 · 未配置可用的 AutoDL 专用文件"
-                    : "SSH 身份文件 · 优先使用 " + key;
+                identityPath = null;
+                try { if (!_services.UsesDemoData) identityPath = settings.IdentityFileFor(current); }
+                catch (Exception error) { if (!IsApiKeyStorageError(error)) throw; }
+                copyIdentity.IsEnabled = identityPath != null;
+                editIdentity.IsEnabled = !_services.UsesDemoData && current != null;
+                if (editingIdentityFor == null) identity.Text = identityPath ?? "未配置可用的私钥文件";
                 string stored = null;
                 try { stored = settings.ReadPassword(current); }
                 catch (Exception error)
@@ -265,6 +693,48 @@ namespace DailyWorkDesk
                 SetSettingsActionName(show, showing ? "隐藏密码" : "查看密码");
                 password.Text = stored == null ? "当前实例未保存密码" : revealed ? stored : "••••••••";
             };
+            copyIdentity.Click += async delegate {
+                refresh(null);
+                if (identityPath == null) return;
+                if (await QueueConversationClipboardWrite(identityPath))
+                {
+                    if (section.IsVisible) showCopied(copyIdentity);
+                    note.Text = "已复制私钥文件路径。";
+                }
+                else note.Text = "剪贴板正在使用，请稍后重试。";
+            };
+            editIdentity.Click += delegate {
+                closeCommandEditor();
+                stopEdit();
+                revealed = false;
+                refresh(null);
+                if (!editIdentity.IsEnabled) return;
+                identityVersion = settings.InstanceUpdatedAt;
+                editingIdentityFor = current;
+                identity.Text = identityPath ?? "";
+                identity.IsReadOnly = false;
+                identityEditor.Visibility = Visibility.Visible;
+                identityActions.Visibility = Visibility.Collapsed;
+                identity.Focus();
+                identity.SelectAll();
+            };
+            browseIdentity.Click += delegate {
+                var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择本机 SSH 私钥文件",
+                    Filter = "所有文件|*.*", CheckFileExists = true, Multiselect = false };
+                if (picker.ShowDialog() == true && editingIdentityFor != null) identity.Text = picker.FileName;
+            };
+            cancelIdentity.Click += delegate { closeIdentityEditor(); refresh(null); };
+            saveIdentity.Click += delegate {
+                if (editingIdentityFor == null) return;
+                try
+                {
+                    settings.SaveIdentityFile(editingIdentityFor, identityVersion, identity.Text);
+                    closeIdentityEditor();
+                    refresh("SSH 私钥路径已保存，下次连接生效。");
+                }
+                catch (InvalidDataException error) { note.Text = error.Message; }
+                catch (Exception error) { if (!IsApiKeyStorageError(error)) throw; note.Text = "无法保存 SSH 私钥路径，请重试。"; }
+            };
             copyCommand.Click += async delegate {
                 refresh(null);
                 if (current == null) return;
@@ -276,6 +746,7 @@ namespace DailyWorkDesk
                 else note.Text = "剪贴板正在使用，请稍后重试。";
             };
             editCommand.Click += delegate {
+                closeIdentityEditor();
                 stopEdit();
                 revealed = false;
                 refresh(null);
@@ -317,6 +788,7 @@ namespace DailyWorkDesk
                 catch (Exception error) { if (!IsApiKeyStorageError(error)) throw; refresh(null); }
             };
             edit.Click += delegate {
+                closeIdentityEditor();
                 closeCommandEditor();
                 revealed = false;
                 refresh(null);
@@ -359,6 +831,7 @@ namespace DailyWorkDesk
                 resetCopy();
                 revealed = false;
                 closeCommandEditor();
+                closeIdentityEditor();
                 stopEdit();
                 password.Text = "";
             };
@@ -373,16 +846,51 @@ namespace DailyWorkDesk
             return section;
         }
 
-        private UIElement BuildGeminiReconnectSetting(bool enabled)
+        private UIElement BuildGeminiReconnectSetting(ModelSettings settings)
         {
-            string details = "专用 Chrome 退出后自动恢复绑定原对话。卡住 " + ModelSettings.GeminiReconnectIntervalMinutes +
-                " 分钟或原页明确报错时重连。未送达的消息连续重连 " + ModelSettings.GeminiDailyBackupRetries +
-                " 次仍未成功时改用已连接的日常 Chrome，沿用同一原对话。已送达的回复最多重连 " +
-                ModelSettings.GeminiReconnectLimit + " 次。";
-            return BuildModelSwitch("Gemini 自动重连", details, enabled, (settings, value) => settings.GeminiAutoReconnect = value);
+            const string details = "持续无进展或原页明确报错时核对绑定原对话。恢复前检查原生回执、草稿和生成状态。保留已点击待核对的消息。";
+            var panel = BuildModelSwitch("Gemini 自动重连", details, settings.AutoReconnectGemini,
+                (current, value) => current.GeminiAutoReconnect = value);
+            var grid = NewModelGrid();
+            grid.Margin = new Thickness(0, 6, 0, 0);
+            var limits = Enumerable.Range(1, 8).Select(value => value.ToString()).ToArray();
+            var intervals = Enumerable.Range(ModelSettings.GeminiMinReconnectIntervalMinutes, 11 - ModelSettings.GeminiMinReconnectIntervalMinutes).Select(value => value.ToString()).ToArray();
+            var limit = ModelChoice(grid, "每轮自动重连上限（次）", limits, settings.GeminiRecoveryLimit.ToString());
+            var interval = ModelChoice(grid, "无进展检查与重连间隔（分钟）", intervals, settings.GeminiRecoveryInterval.ToString());
+            panel.Children.Add(grid);
+            var status = FollowCompact("", 11, "#475569");
+            panel.Children.Add(status);
+            bool restoring = false;
+            SelectionChangedEventHandler save = (sender, args) => {
+                if (restoring || limit.SelectedItem == null || interval.SelectedItem == null) return;
+                try
+                {
+                    settings = ModelSettings.Update(_services.DataDirectory, current => {
+                        if (ReferenceEquals(sender, limit)) current.GeminiRecoveryAttempts = limit.SelectedIndex + 1;
+                        else current.GeminiRecoveryDelayMinutes = interval.SelectedIndex + ModelSettings.GeminiMinReconnectIntervalMinutes;
+                    });
+                    status.Foreground = Brushes.SeaGreen;
+                    status.Text = "已保存，下次核对生效。";
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
+                        error is ArgumentException || error is InvalidOperationException)) throw;
+                    status.Foreground = Brushes.Firebrick;
+                    status.Text = "未能保存重连设置。";
+                }
+                restoring = true;
+                limit.SelectedIndex = settings.GeminiRecoveryLimit - 1;
+                interval.SelectedIndex = settings.GeminiRecoveryInterval - ModelSettings.GeminiMinReconnectIntervalMinutes;
+                restoring = false;
+            };
+            limit.SelectionChanged += save;
+            interval.SelectionChanged += save;
+            return panel;
         }
 
-        private Panel BuildModelSwitch(string name, string details, bool enabled, Action<ModelSettings, bool> change)
+        private Panel BuildModelSwitch(string name, string details, bool enabled, Action<ModelSettings, bool> change,
+            string savedMessage = null)
         {
             var section = new StackPanel();
             var row = new DockPanel();
@@ -412,12 +920,13 @@ namespace DailyWorkDesk
             toggle.Click += delegate {
                 try
                 {
-                    var current = ModelSettings.Read(_services.DataDirectory);
-                    change(current, toggle.IsChecked == true);
-                    current.Save(_services.DataDirectory);
-                    enabled = toggle.IsChecked == true;
+                    bool value = toggle.IsChecked == true;
+                    ModelSettings.Update(_services.DataDirectory, current => change(current, value));
+                    enabled = value;
                     updateDisplay();
-                    status.Visibility = Visibility.Collapsed;
+                    status.Text = savedMessage ?? "";
+                    status.Foreground = Brushes.SeaGreen;
+                    status.Visibility = savedMessage == null ? Visibility.Collapsed : Visibility.Visible;
                 }
                 catch (Exception error)
                 {
@@ -425,6 +934,7 @@ namespace DailyWorkDesk
                         error is InvalidOperationException || error is ArgumentException)) throw;
                     toggle.IsChecked = enabled;
                     status.Text = "未能保存设置。";
+                    status.Foreground = Brushes.Firebrick;
                     status.Visibility = Visibility.Visible;
                 }
             };
@@ -524,9 +1034,7 @@ namespace DailyWorkDesk
             save.Click += async delegate {
                 try
                 {
-                    var settings = ModelSettings.Read(_services.DataDirectory);
-                    update(settings);
-                    settings.Save(_services.DataDirectory);
+                    var settings = ModelSettings.Update(_services.DataDirectory, update);
                     status.Text = "已保存。";
                     if (!applyGemini || _services.UsesDemoData || settings.GeminiSelection() == null) return;
                     var composer = threadComposer.Frame != null && threadComposer.Frame.IsVisible
@@ -587,10 +1095,10 @@ namespace DailyWorkDesk
                 if (restoring || selected == null || selected == saved) return;
                 try
                 {
-                    var current = ModelSettings.Read(_services.DataDirectory);
-                    if (isGpt) current.Gpt = selected;
-                    else current.DeepSeek = selected;
-                    current.Save(_services.DataDirectory);
+                    ModelSettings.Update(_services.DataDirectory, current => {
+                        if (isGpt) current.Gpt = selected;
+                        else current.DeepSeek = selected;
+                    });
                     saved = selected;
                     error.Visibility = Visibility.Collapsed;
                 }

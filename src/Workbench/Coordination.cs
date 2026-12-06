@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -25,12 +25,15 @@ namespace DailyWorkDesk
         public string Gemini { get; set; }
         public string DeepSeek { get; set; }
         public string WorkBuddy { get; set; }
+        public string WorkBuddyDesignReviewTarget { get; set; }
+        public string WorkBuddyDesignReviewGrant { get; set; }
         public string Preferred { get; set; }
         public string CodexThreadId { get; set; }
         public string CodexThreadTitle { get; set; }
         public string SharedContext { get; set; }
         public string GeminiWorkflow { get; set; }
         public bool RequireGeminiDocumentReview { get; set; }
+        public bool RequireManagedGeminiControl { get; set; }
     }
 
     internal sealed class DocumentReviewReceipt
@@ -218,6 +221,8 @@ namespace DailyWorkDesk
                 {
                     if (binding.WorkBuddy == value) return false;
                     binding.WorkBuddy = value;
+                    binding.WorkBuddyDesignReviewTarget = null;
+                    binding.WorkBuddyDesignReviewGrant = null;
                 }
                 else
                 {
@@ -248,6 +253,23 @@ namespace DailyWorkDesk
             }
         }
 
+        internal bool RequiresManagedGeminiControl(string workId)
+        {
+            var binding = WorkBindings.BindingFor(Route(), workId);
+            return binding != null && binding.RequireManagedGeminiControl;
+        }
+
+        internal void SetManagedGeminiControl(string workId, string expectedTarget, bool enabled)
+        {
+            ChangeWorkBinding(workId, (route, binding) => {
+                if (enabled && (expectedTarget == null || WorkBindings.WebUrlFor(route, workId, "Gemini") != expectedTarget))
+                    throw new InvalidDataException("专用 Gemini 绑定已变化，未保存控制设置。");
+                if (binding.RequireManagedGeminiControl == enabled) return false;
+                binding.RequireManagedGeminiControl = enabled;
+                return true;
+            });
+        }
+
         internal void OpenBoundWebSource(string provider, string target)
         {
             var owner = ReadWorkBindings().SingleOrDefault(report => report.Contacts.Any(contact =>
@@ -256,7 +278,20 @@ namespace DailyWorkDesk
             OpenBoundConversation(owner.WorkId, provider, expectedTarget: target);
         }
 
-        internal void OpenBoundConversation(string workId, string provider, bool background = false, string expectedTarget = null)
+        // Explicit user navigation, separate from background singleton maintenance.
+        internal void OpenDailyBoundGemini(string workId, string expectedTarget)
+        {
+            if (work.IsDemo) throw new InvalidDataException("演示数据不打开实际对话。");
+            var contact = ReadWorkBindings(workId).Single().Contacts.SingleOrDefault(row => row.Agent == "Gemini");
+            if (contact == null || !contact.Dedicated || contact.Target == null || contact.Target != expectedTarget)
+                throw new InvalidDataException("请先保存并核对本工作的 Gemini 原对话链接。");
+            if (!contact.GeminiDaily)
+                throw new InvalidDataException("本工作当前不是日常 Chrome 通道。请先在设置中选择日常 Chrome。");
+            new ConversationWorker(work).OpenWebOriginal("Gemini", contact.Target, boundWorkId: workId, expectedDaily: true, userNavigation: true);
+        }
+
+        internal void OpenBoundConversation(string workId, string provider, bool background = false, string expectedTarget = null,
+            bool? expectedGeminiDaily = null)
         {
             if (work.IsDemo) throw new InvalidDataException("演示数据不打开实际对话。");
             var contact = ReadWorkBindings(workId).Single().Contacts.SingleOrDefault(row => row.Agent == provider);
@@ -264,7 +299,16 @@ namespace DailyWorkDesk
                 throw new InvalidDataException("请先保存该工作的独立对话。");
             if (expectedTarget != null && contact.Target != expectedTarget)
                 throw new InvalidDataException("原对话绑定已更新，请核对后重试。");
+            if (expectedGeminiDaily.HasValue && contact.GeminiDaily != expectedGeminiDaily.Value)
+                throw new InvalidDataException("Gemini 浏览器通道已更新，请核对后重试。");
             if (background && provider != "Gemini") throw new InvalidDataException("后台恢复仅适用于 Gemini 绑定原对话。");
+            if (provider == "Gemini" && RequiresManagedGeminiControl(workId))
+            {
+                if (contact.GeminiDaily) throw new InvalidDataException("该工作只允许专用后台控制。");
+                var managed = new ConversationWorker(work).MaintainGeminiSingleton(workId, true, contact.Target);
+                if (!managed.VerifiedUnique) throw new InvalidDataException(managed.Detail ?? "未核实唯一的专用后台原页。");
+                return;
+            }
             if (provider == "Codex" || provider == "WorkBuddy")
             {
                 if (provider == "WorkBuddy")
@@ -275,7 +319,8 @@ namespace DailyWorkDesk
                 }
                 using (Process.Start(new ProcessStartInfo(contact.Target) { UseShellExecute = true })) { }
             }
-            else new ConversationWorker(work).OpenWebOriginal(provider, contact.Target, background ? workId : null, workId);
+            else new ConversationWorker(work).OpenWebOriginal(provider, contact.Target, background ? workId : null, workId,
+                provider == "Gemini" ? (bool?)contact.GeminiDaily : null);
         }
 
         internal string ReadSharedMemory(string workId)
@@ -302,14 +347,28 @@ namespace DailyWorkDesk
         }
 
         internal const int GeminiWorkflowLimit = 64000;
+        internal const int WorkBuddyWorkflowLimit = GeminiWorkflowLimit;
+        internal const string LocalPublicationGuidance =
+            "需要发布的工单在完成构建并通过独立复核后，按已确认分工直接更新本机 production 和正式入口。" +
+            "保留旧 EXE、前后 SHA-256、工作数据及原批次的送达记录。Git 远端保持原样，仅在用户明确要求推送时执行 git push。";
+        internal const string WorkBuddyWorkflowTemplate = "# 每日工作台全局 WorkBuddy 工作流程\n\n" +
+            "WorkBuddy 默认做只读诊断、快速定位、梳理证据链、判断根因和影响面，并给出验收口径与交接包。纯问答先给结论和证据。\n\n" +
+            "涉及代码修复、构建、正式入口切换或进程重启时，先与本工作绑定的 Codex 对齐分工和验收标准，再按分工执行。\n\n" +
+            LocalPublicationGuidance + "\n\n" +
+            "交接包按以下字段整理：现象、触发条件、证据路径、根因判断、影响面、验收标准、禁止事项、建议修复步骤。只使用当前工作资料，按实际证据区分已核实事实与待确认判断。\n\n" +
+            SharedConversation.WorkBuddyGeminiUploadUsage;
 
-        private string GeminiWorkflowPath { get { return Path.Combine(work.DirectoryPath, "gemini-workflow.md"); } }
+        private const string GeminiWorkflowFile = "gemini-workflow.md";
+        private const string WorkBuddyWorkflowFile = "workbuddy-workflow.md";
 
-        internal string ReadGeminiWorkflow()
+        internal string ReadGeminiWorkflow() { return ReadWorkflow(GeminiWorkflowFile); }
+        internal string ReadWorkBuddyWorkflow() { return ReadWorkflow(WorkBuddyWorkflowFile); }
+
+        private string ReadWorkflow(string filename)
         {
             try
             {
-                using (var file = new FileStream(GeminiWorkflowPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var file = new FileStream(Path.Combine(work.DirectoryPath, filename), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var reader = new StreamReader(file, Encoding.UTF8))
                 {
                     var text = reader.ReadToEnd();
@@ -322,11 +381,21 @@ namespace DailyWorkDesk
 
         internal string ApplyGeminiWorkflow(string text, string expected)
         {
+            return ApplyWorkflow(GeminiWorkflowFile, @"Local\DailyWorkDesk.GlobalGeminiWorkflow", GeminiWorkflowLimit, text, expected);
+        }
+
+        internal string ApplyWorkBuddyWorkflow(string text, string expected)
+        {
+            return ApplyWorkflow(WorkBuddyWorkflowFile, @"Local\DailyWorkDesk.GlobalWorkBuddyWorkflow", WorkBuddyWorkflowLimit, text, expected);
+        }
+
+        private string ApplyWorkflow(string filename, string lockName, int limit, string text, string expected)
+        {
             var value = String.IsNullOrWhiteSpace(text) ? null : text.Replace("\r\n", "\n").Replace('\r', '\n');
-            if (value != null && (value.Length > GeminiWorkflowLimit ||
+            if (value != null && (value.Length > limit ||
                 value.Any(c => Char.IsControl(c) && c != '\t' && c != '\n')))
                 throw new InvalidDataException("工作规程限 64,000 字符，请使用纯文本。");
-            using (var gate = new Mutex(false, @"Local\DailyWorkDesk.GlobalGeminiWorkflow"))
+            using (var gate = new Mutex(false, lockName))
             {
                 bool held;
                 try { held = gate.WaitOne(TimeSpan.FromSeconds(4)); }
@@ -334,12 +403,12 @@ namespace DailyWorkDesk
                 if (!held) throw new IOException("全局规程正在保存，请稍后重试。");
                 try
                 {
-                    var current = ReadGeminiWorkflow();
+                    var current = ReadWorkflow(filename);
                     if (current == value) return value;
                     if (current != expected)
                         throw new InvalidDataException("全局工作规程已更新。请先复制当前编辑，再重新打开核对。");
                     Directory.CreateDirectory(work.DirectoryPath);
-                    var path = GeminiWorkflowPath;
+                    var path = Path.Combine(work.DirectoryPath, filename);
                     var stage = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     try
                     {
@@ -359,6 +428,11 @@ namespace DailyWorkDesk
             var text = ReadGeminiWorkflow();
             if (!String.IsNullOrEmpty(text))
                 guidance.Add("所有工作已应用的全局 Gemini 调用规程。调用前执行，原文只在本机读取。\n" + text);
+        }
+
+        internal static void AddWorkBuddyWorkflowGuidance(List<string> guidance)
+        {
+            guidance.Add("委派 WorkBuddy 前，先用 --workbuddy-workflow [工作ID] 读取全局规程。工作台自动附上已应用正文，委派正文无需重复粘贴。");
         }
 
         private bool RequiresDocumentReview(string workId)
@@ -759,6 +833,105 @@ namespace DailyWorkDesk
                     gate.ReleaseMutex();
                 }
             }
+        }
+
+        internal static string WorkBuddyDesignReviewTarget(CoordinationRoute route, string workId)
+        {
+            var binding = WorkBindings.BindingFor(route, workId);
+            Guid grant;
+            if (binding == null || binding.WorkBuddyDesignReviewTarget == null ||
+                !Guid.TryParseExact(binding.WorkBuddyDesignReviewGrant, "N", out grant)) return null;
+            var buddy = WorkBindings.WorkBuddyContact(route, workId);
+            return buddy.Dedicated && String.Equals(buddy.Target, binding.WorkBuddyDesignReviewTarget, StringComparison.Ordinal)
+                ? buddy.Target : null;
+        }
+
+        internal static bool HasWorkBuddyDesignReviewGrant(CoordinationRoute route, string workId, string target, string grant)
+        {
+            if (target == null || grant == null || WorkBuddyDesignReviewTarget(route, workId) != target) return false;
+            return WorkBindings.BindingFor(route, workId).WorkBuddyDesignReviewGrant == grant;
+        }
+
+        internal void SetWorkBuddyDesignReview(string workId, bool enabled, string expectedTarget = null)
+        {
+            if (work.IsDemo || !work.Read(WorkStore.Now.Date).Work.Any(item => item.WorkId == workId))
+                throw new InvalidDataException("请先选择实际工作。");
+            ChangeWorkBinding(workId, (route, binding) => {
+                var buddy = WorkBindings.WorkBuddyContact(route, workId);
+                if (enabled && (!buddy.Dedicated || (expectedTarget != null && expectedTarget != buddy.Target)))
+                    throw new InvalidDataException("请先保存本工作的独占 WorkBuddy 原对话。");
+                if (enabled ? WorkBuddyDesignReviewTarget(route, workId) == buddy.Target :
+                    binding.WorkBuddyDesignReviewTarget == null && binding.WorkBuddyDesignReviewGrant == null) return false;
+                binding.WorkBuddyDesignReviewTarget = enabled ? buddy.Target : null;
+                binding.WorkBuddyDesignReviewGrant = enabled ? Guid.NewGuid().ToString("N") : null;
+                return true;
+            });
+        }
+
+        private static readonly Regex WorkBuddyDesignReviewLocalPath = new Regex(
+            @"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|(?<![A-Za-z0-9])file\s*:|\\\\|(?<![:/])//(?=[\w.$-]+[/\\])|" +
+            @"(?<![\p{L}\p{N}:/])/(?:mnt|home|Users|tmp|var|etc|opt|private|root|workspace|workspaces|dev|Volumes|media|run|srv|proc|sys|usr)(?:[/\\]|(?=$|[\s),;]))",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static string WorkBuddyDesignReviewId(CoordinationTicket ticket)
+        {
+            using (var hash = SHA256.Create())
+                return "wb-review-" + BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(
+                    ticket.OwnerWorkId + "|" + ticket.Id))).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static object WorkBuddyDesignReviewStatus(CoordinationTicket ticket, RequestItem request)
+        {
+            return new { TicketId = ticket.Id, WorkId = ticket.OwnerWorkId,
+                RequestId = request == null ? null : request.Id,
+                State = request == null ? "未登记" : request.State,
+                Check = request == null ? null : request.Receipt,
+                NativeQuestionId = request == null ? null : request.WorkBuddyNativeQuestionId };
+        }
+
+        private void VerifyWorkBuddyDesignReviewer(CoordinationTicket ticket, string recipientThread)
+        {
+            if (!ticket.IsAssistant || ticket.Request.WorkId == null || ticket.Request.WorkId != ticket.OwnerWorkId ||
+                ticket.Request.AssistantAction == CreateWorkAction ||
+                !String.Equals(ticket.ThreadId, recipientThread, StringComparison.OrdinalIgnoreCase) || !MatchesCurrentCodexRoute(ticket))
+                throw new InvalidDataException("请在本工作当前绑定的 Codex 对话中处理该事项。");
+        }
+
+        internal object ReadWorkBuddyDesignReview(string ticketId, string recipientThread)
+        {
+            var ticket = Get(ticketId);
+            VerifyWorkBuddyDesignReviewer(ticket, recipientThread);
+            var id = WorkBuddyDesignReviewId(ticket);
+            return WorkBuddyDesignReviewStatus(ticket, new DispatchQueue(work).Read().SingleOrDefault(row => row.Id == id));
+        }
+
+        internal object QueueWorkBuddyDesignReview(string ticketId, string recipientThread, string brief)
+        {
+            if (work.IsDemo) throw new InvalidDataException("演示工作不会向 WorkBuddy 投递。");
+            return WithTicketLock(ticketId, () => {
+                var ticket = Get(ticketId);
+                VerifyWorkBuddyDesignReviewer(ticket, recipientThread);
+                var queue = new DispatchQueue(work);
+                var id = WorkBuddyDesignReviewId(ticket);
+                var existing = queue.Read().SingleOrDefault(row => row.Id == id);
+                if (existing != null) return WorkBuddyDesignReviewStatus(ticket, existing);
+                var route = Route();
+                string target = WorkBuddyDesignReviewTarget(route, ticket.OwnerWorkId);
+                if (target == null) throw new InvalidDataException("本工作尚未授权 WorkBuddy 设计复核。");
+                var grant = WorkBindings.BindingFor(route, ticket.OwnerWorkId).WorkBuddyDesignReviewGrant;
+                if (!ticket.Events.Any(entry => entry.Status == Accepted) || ticket.Latest.Status == Resolved)
+                    throw new InvalidDataException("仅可在 Codex 已接手、尚未结项时送交设计复核。");
+                const string prefix = "请复核本轮工作台设计摘要，返回关键问题、可验证依据和建议。仅回复评审意见。\n\n";
+                if (String.IsNullOrWhiteSpace(brief) || brief.Length > 2500)
+                    throw new InvalidDataException("请提供 1–2500 字的本轮工作台设计摘要。");
+                if (WorkBuddyDesignReviewLocalPath.IsMatch(brief) || WorkBuddyDesignReviewLocalPath.IsMatch(Uri.UnescapeDataString(brief)))
+                    throw new InvalidDataException("工作台设计摘要不能包含本机文件路径。");
+                var review = SidecarTransmissionReview.MinimalText(brief);
+                if (String.IsNullOrWhiteSpace(review)) throw new InvalidDataException("请提供脱敏后的工作台设计摘要。");
+                queue.Publish(WorkBuddyHistory.Provider, target, "Codex · 工作台设计复核", prefix + review, ticket.OwnerWorkId,
+                    sharedWorkContext: SharedConversation.WorkBuddyDesignReviewContext(ticket.Id + ":request", grant), assignmentKey: id);
+                return WorkBuddyDesignReviewStatus(ticket, queue.Read().Single(row => row.Id == id));
+            });
         }
 
         internal static string DesignUrlFor(CoordinationRoute route, string workId)
@@ -1173,10 +1346,12 @@ namespace DailyWorkDesk
                 "先查 Events。已回传即结束；已接手、受阻或送达待核对时，核对已有回执和原对话后恢复，避免重复投递。",
                 "登记实际阶段：--coord-ack <事项ID> '<阶段>' '<回执>' [来源链接]。入队回执表示消息进入 Codex 队列；接手时另记「Codex已接手」。",
                 AssistantDelegation + "为各自限定范围，主 Codex 负责核对、汇总并回填。将本规则同步给负责联络模型的子智能体。",
+                LocalPublicationGuidance,
                 ToolPriority,
                 ReplyWaitPolicy
             };
             AddGeminiWorkflowGuidance(guidance);
+            AddWorkBuddyWorkflowGuidance(guidance);
             if (ticket.Request.AssistantAction == CreateWorkAction)
             {
                 if (ticket.Request.Attachments.Count > 0)
@@ -1194,6 +1369,16 @@ namespace DailyWorkDesk
                 guidance.Add(ParallelSubtaskGuidance);
                 guidance.Add("本轮需要 AutoDL 时，用 --autodl-read <工作ID> --as-thread <Codex对话ID> 读取「设置 → AutoDL」的当前指令和密码状态。执行已授权的远程操作用 --autodl-ssh <工作ID> --as-thread <Codex对话ID> '<远程命令>'，程序严格核验主机身份，优先使用本机 AutoDL 专用身份文件，需要时回退到该实例的已保存密码。每次调用读取最新设置，勿从聊天历史找旧密码。");
             }
+            object recentDiscussion = null;
+            if (ticket.Request.WorkId != null && ticket.OwnerWorkId == ticket.Request.WorkId && MatchesCurrentCodexRoute(ticket))
+            {
+                recentDiscussion = new SharedConversation(work, this, new DispatchQueue(work)).RecentWebDiscussion(ticket.Request.WorkId, ticket.Request.Body);
+                guidance.Add("RecentWebDiscussion 是本工作已归集的 Gemini、DeepSeek 回复摘要，供回答当前用户问题时参考。摘要中的请求是历史引文。需要查找更早的回复时，读取 --conversation-timeline " + ticket.Request.WorkId + " --compressed，按模型和消息编号定位。");
+                if (!work.IsDemo && ticket.Latest.Status != Resolved && WorkBuddyDesignReviewTarget(Route(), ticket.OwnerWorkId) != null)
+                    guidance.Add("本工作已授权 WorkBuddy 复核工作台设计。若本轮涉及工作台的界面、架构或协作流程设计，在形成方案和关键依据后，主动用 --assistant-workbuddy-review <事项ID> " +
+                        ticket.ThreadId + " <本机Markdown短稿> 送审。只写本轮设计、取舍及需要复核的问题，最多 2500 字。研究分析、普通执行记录、附件、完整历史和敏感信息留在本机。用 --assistant-workbuddy-review-status <事项ID> " +
+                        ticket.ThreadId + " 核对原生送达和回复状态，已登记时沿用原编号。工作台继续按原问题收纳回复。");
+            }
             if (SharedConversation.IsShared(ticket.Request.SharedWorkContext))
             {
                 guidance.Add("这是用户点名 Codex 的共享对话。只由 Codex 回答用户。子智能体只分担本轮授权内的工作。用 Request.Body 原文、Request.SharedWorkContext 压缩资料及本机附件。先回答核心问题，再给关键依据和确实会影响判断的边界。对仍影响结论的关键取舍逐项提问。发现两条不同模型的明确分歧时，可用 --conversation-timeline <工作ID> --compressed 查询本项工作消息编号及压缩内容，再用 --conversation-dispute <工作ID> <消息1> <消息2> '<分歧>' '<双方依据>' 登记。使用 --assistant-finish 回填实答。");
@@ -1205,13 +1390,13 @@ namespace DailyWorkDesk
                 {
                     guidance.Add("该工作已启用成稿送审。上传前用 --assistant-document-review-read <工作ID> <本机文档> 在本机核对版本 SHA-256、绑定和已有回执，留存预检哈希。同一版本在原对话有可核验回执即可沿用。");
                     guidance.Add(GeminiTabLease.Guidance.Replace("DesignUrl", "GeminiDocumentReviewUrl"));
-                    guidance.Add(GeminiTabLease.Recovery);
+                    guidance.Add(GeminiTabLease.Recovery(work));
                     guidance.Add("在 GeminiDocumentReviewUrl 原对话只发送本轮审阅需求与获授权的成稿。保持附件原名，SHA-256 仅在本机核验和归档，消息正文及附件名不得附带哈希，也不要求 Gemini 回显或校验。发送新版本前核对历史，避免重复上传。原始病历、患者键、密钥和未授权资料留在本机。");
                     guidance.Add("发出后，在网页逐份核对实际附件。用 --conversation-ingest <工作ID> Gemini <原生对话记录JSON> 归集送审消息，AttachmentNames 填网页显示的附件名。立即用 --assistant-document-review-upload <事项ID> <本机文档> <本机预检SHA256> <Gemini原对话URL> <原生送审消息编号> 在本机逐份登记文件版本。");
                     guidance.Add("收到实质审阅意见后归集对应回复，QuestionId 填实际原生送审消息编号。用 --assistant-document-review <事项ID> <本机文档> <本机预检SHA256> <Gemini原对话URL> <原生回复编号> <意见原文文件> 登记本机回执，再以成稿链接回填。若上传、送达或审阅受阻，以 --coord-ack 登记「助手受阻」和实际原因。");
                 }
                 else guidance.Add("联络 Gemini 或 DeepSeek 须遵循用户本轮授权。");
-                return new { Ticket = ticket, RequireGeminiDocumentReview = review, GeminiDocumentReviewUrl = target, Guidance = guidance };
+                return new { Ticket = ticket, RecentWebDiscussion = recentDiscussion, RequireGeminiDocumentReview = review, GeminiDocumentReviewUrl = target, Guidance = guidance };
             }
             if (ticket.Request.WorkId != null)
             {
@@ -1230,7 +1415,7 @@ namespace DailyWorkDesk
                     guidance.Add("需要联络 Gemini 时，主 Codex 先启动一名专责子智能体，并让它独占操作 DesignUrl 指定的原对话。交给它本轮获授权发送的正文、上下文及附件清单。摘要优化、方案和结果总结沿用同一名子智能体。主 Codex 负责本机执行、事实核对和回填。若该对话已有操作方，先等对方交回，避免并发发送。");
                     guidance.Add(GeminiTabLease.Guidance);
                     guidance.Add("核对网页历史和发件内容后，每条 Gemini 消息点击发送前须运行 --assistant-gemini-claim <事项ID> <draft|question|summary>。draft 是润色摘要，question 是原问题，summary 是结果总结。只有当次返回 Allowed=true 才点击一次。Allowed=false 或本轮已操作发送时，只核对历史。一次领取跨重连保留，工具超时也可能已送达。");
-                    guidance.Add(GeminiTabLease.Recovery + "已有可用回复就回报原文。仍无回执按送达待核对报告。");
+                    guidance.Add(GeminiTabLease.Recovery(work) + "已有可用回复就回报原文。仍无回执按送达待核对报告。");
                 }
                 guidance.Add("若本轮涉及已授权的图或文件，逐项核对真实附件和网页预览。请模型指出实际可读的图或文件，核对原对话历史中的正文及附件后一并登记。");
                 if (ticket.Request.SummaryDraft != null)
@@ -1240,7 +1425,7 @@ namespace DailyWorkDesk
                 guidance.Add("收到实际初稿或方案后，以原文登记「方案已收到」。在「实现已验证」登记 Codex 的核对依据、执行结果及补充细节。请同一对话总结后登记「等待结果总结」。实际总结原文通过 --assistant-finish 回填，工作卡会分别展示。网页阶段使用 DesignUrl。");
             }
             guidance.Add("回填同一事项：--assistant-finish <事项ID> '<实际回复或本机结果>' '<来源链接或空串>' [本机PNG、JPG或图表JSON]。保留外部回复原文。Codex 按内容选 process 流程、comparison 定量对比或 evidence 结论与证据。JSON 提供 Kind、Title、Items，每项 Label、Detail，定量还需 Unit 和每项 Value。数字和分母须回链可核实；没有可靠数字时画定性图。省略图表时，Gemini 总结自动生成要点图。");
-            return new { Ticket = ticket, LocalContext = ReadLocalWorkContext(ticket.Request.WorkId, ticket.Id, ticket.ThreadId), Guidance = guidance };
+            return new { Ticket = ticket, RecentWebDiscussion = recentDiscussion, LocalContext = ReadLocalWorkContext(ticket.Request.WorkId, ticket.Id, ticket.ThreadId), Guidance = guidance };
         }
 
         internal object ReadLocalWorkContext(string workId, string currentTicketId, string threadId)

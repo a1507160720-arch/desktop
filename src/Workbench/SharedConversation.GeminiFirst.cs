@@ -51,6 +51,8 @@ namespace DailyWorkDesk
     {
         public bool Enabled { get; set; }
         public bool Sidecar { get; set; }
+        public bool? CodexDelegationListeningOverride { get; set; }
+        public bool? GeminiResearchDelegationOverride { get; set; }
         public string GeminiDelegationUrl { get; set; }
         public string SidecarAgent { get; set; }
         public string SidecarAgentBatch { get; set; }
@@ -79,6 +81,7 @@ namespace DailyWorkDesk
         public List<string> DotExecutionSources { get; set; }
         public List<string> BatchSources { get; set; }
         public List<string> PendingSidecarSources { get; set; }
+        public List<string> RecoveredUserDelegations { get; set; }
         public List<GeminiDispatchReview> DispatchReviews { get; set; }
         public List<string> CheckedIds { get; set; }
         public List<GeminiFirstQuestion> Questions { get; set; }
@@ -93,6 +96,7 @@ namespace DailyWorkDesk
             SeenIds = new List<string>(); BatchSources = new List<string>(); CheckedIds = new List<string>();
             DotExecutionSources = new List<string>();
             PendingSidecarSources = new List<string>();
+            RecoveredUserDelegations = new List<string>();
             DispatchReviews = new List<GeminiDispatchReview>();
             UserReports = new List<GeminiUserReport>();
             SidecarReplies = new List<GeminiSidecarReply>();
@@ -126,6 +130,7 @@ namespace DailyWorkDesk
         public bool Claimed { get; set; }
         public string ClaimedAt { get; set; }
         public string NativeId { get; set; }
+        public string ClickNativeId { get; set; }
         public bool DotSummaryQueued { get; set; }
         public string[] SourceIds { get; set; }
         public string AnchorId { get; set; }
@@ -134,10 +139,18 @@ namespace DailyWorkDesk
         public string[] DirectUploadPaths { get; set; }
         public string CodexQuestionId { get; set; }
         public string CodexThread { get; set; }
+        public string WorkBuddyUploadSourceId { get; set; }
+        public string WorkBuddyUploadThread { get; set; }
+        public string WorkBuddyUploadTarget { get; set; }
+        public string RegisteredUploadTarget { get; set; }
+        public string WorkBuddyUploadApproval { get; set; } // Retain the legacy field in archived batches.
+        public bool WorkBuddyReceiptFromSnapshot { get; set; }
+        internal bool RegisteredUpload { get { return CodexQuestionId != null || WorkBuddyUploadSourceId != null; } }
         public string[] UploadNames { get; set; }
         public string[] UploadHashes { get; set; }
         public string UploadAttempt { get; set; }
         public bool UploadNotClicked { get; set; }
+        public GeminiUploadDelivery Delivery { get; set; }
         public bool FromGeminiDelegation { get; set; }
         public List<GeminiSidecarLookup> Lookups { get; set; }
         public List<string> Files { get; set; }
@@ -155,7 +168,79 @@ namespace DailyWorkDesk
         private string GeminiFirstFile(string id) { return Path.Combine(WorkFolder(id), "gemini-first.json"); }
         internal GeminiFirstState GeminiFirstState(string id)
         {
-            return Read<GeminiFirstState>(GeminiFirstFile(id)) ?? new GeminiFirstState();
+            return ApplyGeminiListenerDefaults(id, ReadGeminiFirstState(id));
+        }
+
+        private GeminiFirstState ReadGeminiFirstState(string id)
+        {
+            var state = Read<GeminiFirstState>(GeminiFirstFile(id)) ?? new GeminiFirstState();
+            if ((state.LastStatus ?? "").StartsWith(ContextObserved, StringComparison.Ordinal))
+                state.LastStatus = VerifiedReceipt(state.LastStatus);
+            return state;
+        }
+
+        private static bool IndependentGeminiMonitor(GeminiFirstState state)
+        {
+            return !state.Sidecar && !String.IsNullOrEmpty(state.MonitorThread);
+        }
+
+        private GeminiFirstState ApplyGeminiListenerDefaults(string id, GeminiFirstState state)
+        {
+            if (IndependentGeminiMonitor(state)) return state;
+            if (state.Sidecar && !state.Enabled && state.LastStatus == "旁听已暂停" &&
+                !state.CodexDelegationListeningOverride.HasValue)
+                state.CodexDelegationListeningOverride = false;
+
+            var settings = ModelSettings.Read(store.DirectoryPath);
+            bool listen = state.CodexDelegationListeningOverride ?? settings.DefaultCodexDelegationListening;
+            if (!listen)
+            {
+                state.Enabled = false;
+                state.GeminiDelegationUrl = null;
+                return state;
+            }
+
+            var route = coordination.Route();
+            var binding = WorkBindings.Describe(route, Work(id));
+            var gemini = binding.Contacts.SingleOrDefault(c => c.Agent == "Gemini" && c.Dedicated && c.Target != null);
+            var executor = binding.Contacts.SingleOrDefault(c => c.Agent == "Codex" && c.Dedicated && c.Target != null);
+            var bound = WorkBindings.BindingFor(route, id);
+            if (gemini == null || executor == null || bound == null || String.IsNullOrEmpty(bound.CodexThreadId) ||
+                executor.Target != CodexUri + bound.CodexThreadId ||
+                (state.GeminiUrl != null && (state.GeminiUrl != gemini.Target || state.ExecutorThread != executor.Target)))
+            {
+                state.Enabled = false;
+                state.GeminiDelegationUrl = null;
+                if (state.GeminiUrl != null) state.ReadStatus = "绑定已变化，原监听记录保留";
+                return state;
+            }
+
+            if (!state.Sidecar || !state.Enabled)
+            {
+                state.LastStatus = "等待读取 Gemini 原对话的监听起点";
+                state.ReadStatus = null;
+                if (!state.SeenIds.Contains("@baseline-pending")) state.SeenIds.Add("@baseline-pending");
+            }
+            state.Sidecar = state.Enabled = true;
+            state.GeminiUrl = gemini.Target;
+            state.ExecutorThread = executor.Target;
+            state.GeminiDelegationUrl = (state.GeminiResearchDelegationOverride ?? settings.DefaultGeminiResearchDelegation)
+                ? state.GeminiUrl : null;
+            return state;
+        }
+
+        internal void RefreshGeminiListenerState(string id)
+        {
+            WithLock(id, () => {
+                var state = ReadGeminiFirstState(id);
+                var enabled = state.Enabled;
+                var research = state.GeminiDelegationUrl;
+                var listeningOverride = state.CodexDelegationListeningOverride;
+                ApplyGeminiListenerDefaults(id, state);
+                if (state.Enabled != enabled || state.GeminiDelegationUrl != research ||
+                    state.CodexDelegationListeningOverride != listeningOverride)
+                    Write(GeminiFirstFile(id), state);
+            });
         }
         internal object ReadGeminiFirstExecution(string id)
         {
@@ -230,13 +315,6 @@ namespace DailyWorkDesk
         private bool GeminiFirstRoutesIntact(string id, GeminiFirstState config)
         {
             var route = coordination.Route();
-            if (config.Sidecar)
-            {
-                var bound = WorkBindings.BindingFor(route, id);
-                return bound != null && !String.IsNullOrEmpty(bound.CodexThreadId) &&
-                    config.ExecutorThread == CodexUri + bound.CodexThreadId &&
-                    Binding(id).Contacts.Any(c => c.Agent == "Codex" && c.Dedicated && c.Target == config.ExecutorThread);
-            }
             if (route == null || config.MonitorThread == null || !config.MonitorThread.StartsWith(CodexUri, StringComparison.Ordinal))
                 return false;
             var monitor = config.MonitorThread.Substring(CodexUri.Length);
@@ -250,8 +328,9 @@ namespace DailyWorkDesk
         internal bool GeminiFirstMatches(string id, string target)
         {
             var rule = GeminiFirstState(id);
-            return rule.Enabled && rule.GeminiUrl == target && (rule.Sidecar || IsAuthorized(id, target)) && GeminiFirstRoutesIntact(id, rule) &&
-                Binding(id).Contacts.Any(c => c.Agent == "Gemini" && c.Dedicated && c.Target == target);
+            return rule.Enabled && rule.GeminiUrl == target && (rule.Sidecar ||
+                IsAuthorized(id, target) && GeminiFirstRoutesIntact(id, rule) &&
+                Binding(id).Contacts.Any(c => c.Agent == "Gemini" && c.Dedicated && c.Target == target));
         }
 
         internal void ConfigureGeminiFirst(string id, bool enabled, string monitorThread)
@@ -284,7 +363,7 @@ namespace DailyWorkDesk
                 }
             }
             WithLock(id, () => {
-                var state = GeminiFirstState(id);
+                var state = ReadGeminiFirstState(id);
                 if (enabled)
                 {
                     if (state.Enabled && !state.Sidecar && state.GeminiUrl == gemini.Target &&
@@ -306,62 +385,31 @@ namespace DailyWorkDesk
             });
         }
 
-        internal void ConfigureGeminiSidecar(string id, bool enabled)
+        internal void ConfigureGeminiSidecar(string id, bool? enabled)
         {
             WithLock(id, () => {
-                var state = GeminiFirstState(id);
-                if (!enabled)
-                {
-                    if (!state.Sidecar || !state.Enabled) return;
-                    state.Enabled = false;
-                    state.LastStatus = "旁听已暂停";
-                }
-                else
-                {
-                    var binding = Binding(id);
-                    var gemini = binding.Contacts.SingleOrDefault(c => c.Agent == "Gemini" && c.Dedicated);
-                    var executor = binding.Contacts.SingleOrDefault(c => c.Agent == "Codex" && c.Dedicated);
-                    var bound = WorkBindings.BindingFor(coordination.Route(), id);
-                    if (gemini == null || gemini.Target == null || executor == null || bound == null ||
-                        String.IsNullOrEmpty(bound.CodexThreadId) || executor.Target != CodexUri + bound.CodexThreadId)
-                        throw new InvalidDataException("请先绑定本工作的专属 Codex 和 Gemini 原对话。");
-                    if (state.GeminiUrl != null && (state.GeminiUrl != gemini.Target || state.ExecutorThread != executor.Target))
-                        throw new InvalidDataException("原对话绑定已变更，无法沿用已有旁听记录。");
-                    if (state.Sidecar && state.Enabled) return;
-                    state.Sidecar = true;
-                    state.Enabled = true;
-                    state.GeminiUrl = gemini.Target;
-                    state.ExecutorThread = executor.Target;
-                    state.ReadStatus = null;
-                    state.SeenIds.Clear();
-                    state.SeenIds.Add("@baseline-pending");
-                    state.LastStatus = "等待读取 Gemini 原对话的监听起点";
-                }
-                state.BatchId = null;
-                state.BatchStartedAt = null;
-                state.BatchDispatchId = null;
-                state.ReviewHoldReason = null;
-                state.BatchSources.Clear();
-                state.PendingSidecarSources.Clear();
+                var state = ReadGeminiFirstState(id);
+                if (IndependentGeminiMonitor(state)) return;
+                if (state.LastStatus == "旁听已暂停") state.LastStatus = "监听按当前设置运行";
+                state.CodexDelegationListeningOverride = enabled;
+                ApplyGeminiListenerDefaults(id, state);
+                if (enabled == true && !state.Enabled)
+                    throw new InvalidDataException("请核对本工作的专属 Codex 和 Gemini 原对话绑定。");
+                if (!state.Enabled && state.Sidecar)
+                    state.LastStatus = enabled == false ? "本工作暂停监听，历史和回执保留" : "由全局设置暂停，历史和回执保留";
                 Write(GeminiFirstFile(id), state);
             });
         }
 
-        internal void ConfigureGeminiDelegation(string id, bool enabled)
+        internal void ConfigureGeminiDelegation(string id, bool? enabled)
         {
             WithLock(id, () => {
-                var state = GeminiFirstState(id);
-                if (enabled && !CanReadGeminiDelegation(id, state))
-                    throw new InvalidDataException("请先开启本工作绑定 Gemini 原对话的旁听。");
-                state.GeminiDelegationUrl = enabled ? state.GeminiUrl : null;
+                var state = ReadGeminiFirstState(id);
+                if (IndependentGeminiMonitor(state)) return;
+                state.GeminiResearchDelegationOverride = enabled;
+                ApplyGeminiListenerDefaults(id, state);
                 Write(GeminiFirstFile(id), state);
             });
-        }
-
-        private bool CanReadGeminiDelegation(string id, GeminiFirstState state)
-        {
-            return state.Enabled && state.Sidecar && !String.IsNullOrEmpty(state.GeminiUrl) &&
-                GeminiFirstMatches(id, state.GeminiUrl);
         }
 
         internal static bool GeminiDelegationEnabled(GeminiFirstState state)
@@ -415,9 +463,7 @@ namespace DailyWorkDesk
 
         private GeminiSendPreparation ReadGeminiPreparation(string id)
         {
-            try { return Serializer().Deserialize<GeminiSendPreparation>(File.ReadAllText(GeminiPreparationFile(id))); }
-            catch (FileNotFoundException) { return null; }
-            catch (DirectoryNotFoundException) { return null; }
+            return Read<GeminiSendPreparation>(GeminiPreparationFile(id));
         }
 
         private string GeminiSendProgressFile(string id)
@@ -433,28 +479,36 @@ namespace DailyWorkDesk
         private static readonly Dictionary<string, string> GeminiProgressSteps = new Dictionary<string, string> {
             { "prepare", "检查原页与本轮草稿" }, { "menu-open", "打开上传菜单" },
             { "menu-item", "定位「上传文件」" }, { "picker", "点击上传项，等待文件选择事件" },
-            { "file", "将本地文件交给网页" }, { "drop", "将文件交给原页拖放区" },
+            { "picker-confirmed", "已核对网页文件选择器" }, { "picker-unconfirmed", "网页未出现文件选择器" },
+            { "picker-input-observed", "已核对上传菜单触发的文件输入" },
+            { "file", "将本地文件交给网页" }, { "file-selected", "网页文件输入已核对" },
+            { "drop", "尝试原页拖放" }, { "drop-dispatched", "网页拖放已触发，待预览确认" },
             { "preview", "等待附件预览核对" }, { "text", "核对全部预览并填写正文" },
+            { "attachment-settle", "等待附件稳定，未点击发送" },
             { "claim", "核对正文、附件与发送许可" }, { "click", "点击发送" },
             { "receipt", "等待原页送达回执" }
         };
 
         internal void ReportGeminiSendProgress(string id, string target, string kind, string key, string step,
-            int attachment, int attachments)
+            int attachment, int attachments, string attempt = null, string pageVisibility = null, string pageEpoch = null)
         {
             string label;
             if (!GeminiProgressSteps.TryGetValue(step, out label) || attachment < 0 ||
-                attachments < attachment || attachments > 200) return;
+                attachments < attachment || attachments > 200 || pageEpoch != null && attempt == null ||
+                (pageVisibility != null && (attempt == null || step != "receipt" ||
+                    pageVisibility != "hidden" && pageVisibility != "visible"))) return;
             WithLock(id, () => {
                 var prep = ReadGeminiPreparation(id);
                 if (prep == null || prep.Target != target || target != GeminiFirstBoundUrlForSettings(id) ||
                     !prep.Matches(kind, key)) return;
+                if (attempt != null && (kind != "reply" ||
+                    !RecordRegisteredGeminiUploadProgress(id, key, attempt, step, pageVisibility, pageEpoch))) return;
                 var history = GeminiSendProgressHistory(id);
                 var last = history.LastOrDefault(row => row.Id == key && row.Target == target);
-                if (last != null && (step == "prepare" || (last.Outcome == null && last.Step == label &&
+                if (last != null && last.AttemptId == attempt && (step == "prepare" || (last.Outcome == null && last.Step == label &&
                     last.Attachment == attachment && last.Attachments == attachments))) return;
                 history.Add(new GeminiSendProgress { Id = key, Target = target, Step = label, Attachment = attachment,
-                    Attachments = attachments, At = WorkStore.Now.ToString("o") });
+                    Attachments = attachments, At = WorkStore.Now.ToString("o"), AttemptId = attempt, PageEpoch = pageEpoch });
                 SaveGeminiSendProgress(id, history);
             });
         }
@@ -477,7 +531,7 @@ namespace DailyWorkDesk
             var last = history.LastOrDefault(row => row.Id == key && row.Target == target);
             if (last == null || last.Outcome == detail) return;
             history.Add(new GeminiSendProgress { Id = key, Target = target, Step = last.Step, Attachment = last.Attachment,
-                Attachments = last.Attachments, At = WorkStore.Now.ToString("o"), Outcome = detail });
+                Attachments = last.Attachments, At = WorkStore.Now.ToString("o"), Outcome = detail, AttemptId = last.AttemptId });
             SaveGeminiSendProgress(id, history);
         }
 
@@ -501,30 +555,34 @@ namespace DailyWorkDesk
                 CanSendGeminiSidecarReply(id, state, pending) ? preparation : null;
         }
 
-        internal bool BeginGeminiPreparation(string id, string target, string kind, string key)
+        internal bool BeginGeminiPreparation(string id, string target, string kind, string key, string attempt = null,
+            string pageEpoch = null)
         {
             bool allowed = false;
             WithLock(id, () => {
-                if (target == null || target != GeminiFirstBoundUrlForSettings(id)) return;
+                if (target == null || target != GeminiFirstBoundUrlForSettings(id) || pageEpoch != null && attempt == null) return;
                 var state = GeminiFirstState(id);
                 var requests = dispatch.Read();
                 var active = ActiveGeminiPreparation(id, target, state, requests);
                 if (active != null)
                 {
-                    allowed = active.Matches(kind, key);
+                    if (!active.Matches(kind, key)) return;
+                    allowed = attempt == null || kind == "reply" &&
+                        BeginRegisteredGeminiUploadAttempt(id, state, state.SidecarReplies.Single(r => r.BatchId == key), attempt, pageEpoch);
                     return;
                 }
                 var relay = new WebRelay(store, dispatch, coordination);
                 if (kind == "direct")
                 {
                     var item = requests.FirstOrDefault(row => row.Id == key && row.WorkId == id && row.Target == target);
-                    if (item == null || !relay.CanStartDirect(item, requests)) return;
+                    if (attempt != null || item == null || !relay.CanStartDirect(item, requests)) return;
                 }
                 else if (kind == "reply")
                 {
                     var pending = state.SidecarReplies.LastOrDefault(reply => CanSendGeminiSidecarReply(id, state, reply));
                     if (!state.Enabled || !state.Sidecar || state.GeminiUrl != target || pending == null ||
                         pending.BatchId != key || relay.UserSendHasPriority(id, target)) return;
+                    if (attempt != null && !BeginRegisteredGeminiUploadAttempt(id, state, pending, attempt, pageEpoch)) return;
                 }
                 else return;
                 Write(GeminiPreparationFile(id), new GeminiSendPreparation { Target = target, Kind = kind, Id = key });
@@ -537,7 +595,8 @@ namespace DailyWorkDesk
         {
             DateTimeOffset deadline;
             if (reply.Claimed || !TryGeminiSidecarDeadline(reply, out deadline) || deadline <= WorkStore.Now) return false;
-            if (reply.CodexQuestionId != null) return CodexGeminiUploadBindingMatches(id, reply);
+            if (reply.RegisteredUpload) return GeminiUploadRetryReady(reply, WorkStore.Now) &&
+                RegisteredGeminiUploadBindingMatches(id, reply, state.GeminiUrl);
             if (!reply.FromGeminiDelegation) return true;
             if (!GeminiDelegationEnabled(state) || reply.SourceIds == null || reply.SourceIds.Length == 0) return false;
             var source = Source(id, "Gemini");
@@ -545,8 +604,23 @@ namespace DailyWorkDesk
                 reply.SourceIds.All(key => source.Messages.Any(m => m.Id == key && EligibleGeminiResearchRequest(state, m) != null));
         }
 
+        // Passive observers yield the single bound tab to a registered upload that is ready to send.
+        internal bool HasEligibleGeminiSidecarUpload(string workId, string target)
+        {
+            var state = GeminiFirstState(workId);
+            return state.Enabled && state.Sidecar && GeminiFirstMatches(workId, target) &&
+                state.SidecarReplies.Any(reply => reply.RegisteredUpload && CanSendGeminiSidecarReply(workId, state, reply));
+        }
+
         internal static bool TryGeminiSidecarDeadline(GeminiSidecarReply reply, out DateTimeOffset deadline)
         {
+            var resume = reply.RegisteredUpload ? LatestGeminiUploadResume(reply) : null;
+            if (resume != null)
+            {
+                if (!TryBeijingTime(resume.AuthorizedAt, out deadline)) return false;
+                deadline = deadline.AddMinutes(5);
+                return true;
+            }
             if (!TryBeijingTime(reply.QueuedAt ?? reply.ClaimedAt, out deadline)) return false;
             deadline = deadline.Add(WebRelay.GeminiQueueLifetime);
             return true;
@@ -682,9 +756,24 @@ namespace DailyWorkDesk
                 ConversationMessage sent;
                 if (String.IsNullOrEmpty(receipt.NativeId) ||
                     !originals.TryGetValue(NativeId("Gemini", state.GeminiUrl, receipt.NativeId), out sent) ||
-                    sent.Author != "用户" || sent.Thread != state.GeminiUrl) continue;
+                    sent.Author != "用户" || sent.Thread != state.GeminiUrl || (receipt.RegisteredUploadTarget != null &&
+                        (receipt.RegisteredUploadTarget != state.GeminiUrl || !SidecarUploadReceiptMatches(receipt, sent)))) continue;
                 sent.SidecarTurn = true;
                 if (receipt.Files != null && SidecarAttachmentsMatch(receipt, sent)) AddDisplayFiles(sent, receipt.Files);
+                if (receipt.WorkBuddyUploadSourceId != null)
+                {
+                    ConversationMessage parent;
+                    if (receipt.WorkBuddyUploadTarget != state.GeminiUrl || !SidecarUploadReceiptMatches(receipt, sent)) continue;
+                    sent.DelegatedBy = WorkBuddyHistory.Provider;
+                    sent.Recipient = "Gemini";
+                    if (!originals.TryGetValue(receipt.WorkBuddyUploadSourceId, out parent) || parent.Author != "用户") continue;
+                    string workBuddyRoot = ResolveThreadRoot(parent, originals);
+                    if (sent.ThreadRootId != null && sent.ThreadRootId != workBuddyRoot) continue;
+                    sent.ThreadRootId = workBuddyRoot;
+                    sent.DelegationParentId = parent.Id;
+                    sent.SidecarAfter = new List<string> { parent.Id };
+                    continue;
+                }
                 if (receipt.CodexQuestionId != null)
                 {
                     ConversationMessage parent;
@@ -735,7 +824,8 @@ namespace DailyWorkDesk
             });
         }
 
-        internal string ClaimGeminiSidecarReply(string id, string batch, string anchor = null, string previewImageFlags = null, string uploadAttempt = null)
+        internal string ClaimGeminiSidecarReply(string id, string batch, string anchor = null, string previewImageFlags = null,
+            string uploadAttempt = null, string pageEpoch = null)
         {
             string text = null;
             WithLock(id, () => {
@@ -744,6 +834,10 @@ namespace DailyWorkDesk
                     throw new InvalidDataException("旁听或 Gemini 绑定已失效。");
                 var reply = state.SidecarReplies.SingleOrDefault(r => r.BatchId == batch);
                 if (reply == null || !CanSendGeminiSidecarReply(id, state, reply)) return;
+                if (uploadAttempt != null && reply.Delivery != null && reply.Delivery.LastProvenNotClickedAttemptId == uploadAttempt) return;
+                var prepared = reply.Delivery == null ? null : reply.Delivery.Attempts.LastOrDefault();
+                if (prepared != null && (prepared.Id != uploadAttempt || prepared.Outcome != null || prepared.PageEpoch != pageEpoch) ||
+                    pageEpoch != null && prepared == null) return;
                 var active = ActiveGeminiPreparation(id, state.GeminiUrl, state);
                 if (active != null ? !active.Matches("reply", batch) :
                     new WebRelay(store, dispatch, coordination).UserSendHasPriority(id, state.GeminiUrl)) return;
@@ -753,12 +847,20 @@ namespace DailyWorkDesk
                 reply.AnchorId = anchor == null
                     ? Source(id, "Gemini").Messages.Last(x => x.Author == "用户").Id
                     : NativeId("Gemini", state.GeminiUrl, FirstText(anchor, 300, "原页消息编号"));
-                if (reply.CodexQuestionId != null && !Regex.IsMatch(uploadAttempt ?? "", @"\A[0-9a-f]{32}\z"))
+                if (reply.RegisteredUpload && !Regex.IsMatch(uploadAttempt ?? "", @"\A[0-9a-f]{32}\z"))
                     throw new InvalidDataException("附件发送缺少本次尝试编号。");
+                if ((reply.WorkBuddyUploadSourceId != null || pageEpoch != null) && previewImageFlags == null)
+                    throw new InvalidDataException("缺少本轮原页附件预览。");
+                VerifyRegisteredGeminiUploadStaging(reply);
                 reply.UploadAttempt = uploadAttempt;
                 reply.Claimed = true;
                 reply.PreviewImageFlags = previewImageFlags;
                 reply.ClaimedAt = WorkStore.Now.ToString("o");
+                if (prepared != null)
+                {
+                    prepared.Phase = "claimed";
+                    reply.Delivery.State = "checking_receipt";
+                }
                 text = reply.Text;
                 state.LastStatus = "结果已领取，等待 Gemini 原对话回执";
                 Write(GeminiFirstFile(id), state);
@@ -774,7 +876,8 @@ namespace DailyWorkDesk
                 var state = GeminiFirstState(id);
                 var reply = state.SidecarReplies.SingleOrDefault(r => r.BatchId == batch);
                 if (!state.Sidecar || !GeminiFirstMatches(id, state.GeminiUrl) || reply == null ||
-                    !reply.Claimed || reply.NativeId != null || reply.CodexQuestionId != null || reply.UploadAttempt != attempt) return;
+                    !reply.Claimed || reply.NativeId != null || reply.ClickNativeId != null ||
+                    reply.RegisteredUpload || reply.UploadAttempt != attempt) return;
                 reply.Claimed = false;
                 reply.AnchorId = reply.UploadAttempt = reply.ClaimedAt = reply.PreviewImageFlags = null;
                 state.LastStatus = "已核对尚未点击发送，等待重新投递 Gemini";
@@ -782,6 +885,81 @@ namespace DailyWorkDesk
                 released = true;
             });
             return released;
+        }
+
+        internal static bool ValidGeminiClickReceipt(string attempt, string nativeId)
+        {
+            return Regex.IsMatch(attempt ?? "", @"\A[0-9a-f]{32}\z") && IsGeminiUserNativeId(nativeId);
+        }
+
+        internal static bool IsGeminiUserNativeId(string nativeId)
+        {
+            return Regex.IsMatch(nativeId ?? "", @"\A用户:[0-9A-Fa-f]{8,64}\z");
+        }
+
+        internal bool RecordSidecarClickReceipt(string id, string batch, string attempt, string nativeId, string pageEpoch = null)
+        {
+            if (!ValidGeminiClickReceipt(attempt, nativeId)) return false;
+            bool recorded = false;
+            WithLock(id, () => {
+                var state = GeminiFirstState(id);
+                var reply = state.SidecarReplies.SingleOrDefault(r => r.BatchId == batch);
+                if (!state.Sidecar || !GeminiFirstMatches(id, state.GeminiUrl) || reply == null ||
+                    !reply.Claimed || reply.UploadNotClicked || reply.UploadAttempt != attempt ||
+                    reply.AnchorId == NativeId("Gemini", state.GeminiUrl, nativeId) ||
+                    !RegisteredGeminiUploadBindingMatches(id, reply, state.GeminiUrl)) return;
+                var submitted = reply.Delivery == null ? null : reply.Delivery.Attempts.LastOrDefault();
+                if (reply.RegisteredUpload && submitted != null && (submitted.Id != attempt ||
+                    submitted.PageEpoch != null && submitted.PageEpoch != pageEpoch)) return;
+                if (reply.ClickNativeId != null) { recorded = reply.ClickNativeId == nativeId; return; }
+                if (reply.NativeId != null || state.SidecarReplies.Any(other => other != reply &&
+                    (other.ClickNativeId == nativeId || other.NativeId == nativeId))) return;
+                reply.ClickNativeId = nativeId;
+                Write(GeminiFirstFile(id), state);
+                recorded = true;
+            });
+            return recorded;
+        }
+
+        internal ConversationMessage ReadGeminiTurnAfterAnchor(string id, string target, string anchor, string nativeId)
+        {
+            if (anchor == null || !IsGeminiUserNativeId(nativeId) || GeminiFirstBoundUrlForSettings(id) != target)
+                return null;
+            var turns = DocumentReviewMessages(id, target);
+            int position = turns.FindIndex(row => row.Id == anchor && row.Author == "用户" && row.Source == target);
+            if (position < 0) return null;
+            var key = NativeId("Gemini", target, nativeId);
+            return turns.Skip(position + 1).SingleOrDefault(row => row.Id == key &&
+                row.Author == "用户" && row.Source == target && row.Thread == target);
+        }
+
+        internal bool ReconcileSidecarClickReceipt(string id, string batch, string nativeId)
+        {
+            bool confirmed = false;
+            WithLock(id, () => {
+                var state = GeminiFirstState(id);
+                var reply = state.SidecarReplies.SingleOrDefault(r => r.BatchId == batch);
+                if (!state.Sidecar || !GeminiFirstMatches(id, state.GeminiUrl) || reply == null ||
+                    !reply.Claimed || reply.UploadNotClicked ||
+                    !RegisteredGeminiUploadBindingMatches(id, reply, state.GeminiUrl)) return;
+                if (reply.NativeId != null) { confirmed = reply.NativeId == nativeId; return; }
+                if (reply.RegisteredUpload && reply.ClickNativeId != nativeId) return;
+                if ((reply.ClickNativeId != null && reply.ClickNativeId != nativeId) ||
+                    state.SidecarReplies.Any(other => other != reply &&
+                        (other.ClickNativeId == nativeId || other.NativeId == nativeId)) ||
+                    new WebRelay(store, dispatch, coordination).HasDirectReceipt(state.GeminiUrl, nativeId)) return;
+                var sent = ReadGeminiTurnAfterAnchor(id, state.GeminiUrl, reply.AnchorId, nativeId);
+                if (sent == null || !SidecarUploadReceiptMatches(reply, sent)) return;
+                reply.ClickNativeId = nativeId;
+                reply.NativeId = nativeId;
+                CompleteRegisteredGeminiUpload(reply, WorkStore.Now);
+                state.LastStatus = "Gemini 原对话已核实收到旁听结果";
+                Write(GeminiFirstFile(id), state);
+                confirmed = true;
+            });
+            if (confirmed && Regex.IsMatch(batch, @"\A[0-9a-f]{32}\z"))
+                CompleteRegisteredGeminiUploadAudit(id, GeminiFirstBoundUrlForSettings(id), batch);
+            return confirmed;
         }
 
         internal void ConfirmGeminiSidecarReply(string id, string batch, string userNativeId)
@@ -841,41 +1019,20 @@ namespace DailyWorkDesk
             return result;
         }
 
-        private void NotifyDotGeminiReceipts(string id, string gemini, string expectedCodex, List<DotGeminiReceipt> notices)
+        private void RecordDotGeminiReceipts(string id, string gemini, string expectedCodex, List<DotGeminiReceipt> notices)
         {
-            if (notices.Count == 0 || DotReceiptStart(id) == null || !GeminiFirstMatches(id, gemini) ||
-                DotCodexTarget(id) != expectedCodex) return;
-            var config = coordination.Route();
-            var route = coordination.CodexRouteFor(id);
-            if (config == null || route == null || !File.Exists(config.CodexExe) || CodexUri + route.ThreadId != expectedCodex) return;
-            string dir = Path.Combine(WorkFolder(id), "dot-gemini-notices");
-            Directory.CreateDirectory(dir);
-            foreach (var item in notices)
-            {
-                // At-most-once reservation comes before sending, including for uncertain queue returns.
-                string key = DotSummaryId(id, gemini, item.RowId + "|" + item.Answered).Substring(DotSummaryPrefix.Length);
-                string path = Path.Combine(dir, key + ".json");
-                try
+            WithLock(id, () => {
+                if (DotReceiptStart(id) == null || !GeminiFirstMatches(id, gemini) || DotCodexTarget(id) != expectedCodex) return;
+                string dir = Path.Combine(WorkFolder(id), "dot-gemini-notices");
+                foreach (var item in notices)
                 {
-                    using (var reservation = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-                    using (var writer = new StreamWriter(reservation))
-                        writer.Write("{\"state\":\"已领取，未确认投递\"}");
+                    string key = DotSummaryId(id, gemini, item.RowId + "|" + item.Answered).Substring(DotSummaryPrefix.Length);
+                    string path = Path.Combine(dir, key + ".json");
+                    if (File.Exists(path)) continue;
+                    Write(path, new { State = TimelineOnly, ExpectedTarget = expectedCodex,
+                        item.RecordedAt, item.Answered, item.BatchId, item.RowId });
                 }
-                catch (IOException) { if (File.Exists(path)) continue; throw; }
-                if (DotReceiptStart(id) == null || DotCodexTarget(id) != expectedCodex || !GeminiFirstMatches(id, gemini)) continue;
-                string status = item.Answered ? "Gemini 原对话已有本批答复，无需继续等待。" :
-                    "Gemini 原对话已收到本批回传，无需重发。";
-                string note = "Dot 状态通知 [" + key.Substring(0, 12) + "]：旁听批次 " + item.BatchId + "，" +
-                    item.RecordedAt + "，" + status + "仅供去重，不是新任务，不需回复。";
-                string receipt = null;
-                bool accepted = false;
-                try { accepted = coordination.GuideBoundCodex(route, Path.GetDirectoryName(store.DirectoryPath), note, out receipt); }
-                catch (IOException) { }
-                catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { }
-                Write(path, new { State = accepted ? receipt : "投递未确认，不自动重发",
-                    ExpectedTarget = expectedCodex, item.RecordedAt, item.Answered, Receipt = receipt });
-            }
+            });
         }
 
         internal static string BoundNoticeMarker(string text, string workId)
@@ -896,7 +1053,7 @@ namespace DailyWorkDesk
         {
             string dir = WorkFolder(id), dot = Path.Combine(dir, "dot-gemini-notices");
             if (!Directory.Exists(dir)) return;
-            FollowGeminiContextQueue(id, target, observed);
+            ObserveLegacyGeminiContext(id, target, observed);
             var paths = Directory.EnumerateFiles(dir, "listener-dispatch-*.json");
             if (Directory.Exists(dot)) paths = paths.Concat(Directory.EnumerateFiles(dot, "*.json"));
             foreach (var path in paths)
@@ -907,8 +1064,14 @@ namespace DailyWorkDesk
                 if (log == null) continue;
                 object value;
                 string receipt = log.TryGetValue("Receipt", out value) ? value as string : null;
+                if ((receipt ?? "").StartsWith(ContextObserved, StringComparison.Ordinal) && receipt != VerifiedReceipt(receipt))
+                {
+                    log["Receipt"] = VerifiedReceipt(receipt);
+                    if (Path.GetDirectoryName(path) == dot) log["State"] = log["Receipt"];
+                    Write(path, log);
+                }
                 if (String.IsNullOrEmpty(receipt) || !receipt.Contains("Queued message ") ||
-                    receipt.StartsWith("已在绑定 Codex 对话核实", StringComparison.Ordinal))
+                    receipt.StartsWith(ContextObserved, StringComparison.Ordinal))
                 { settledGuidance[path] = modified; continue; }
                 bool isDot = Path.GetDirectoryName(path) == dot;
                 string bound = isDot ? (string)log["ExpectedTarget"] : CodexUri + (string)log["ThreadId"];
@@ -919,9 +1082,10 @@ namespace DailyWorkDesk
                 if (!(isDot ? Regex.IsMatch(token, @"\A[a-f0-9]{12,64}\z") : Regex.IsMatch(token, @"\A[a-f0-9]{32}\z"))) continue;
                 string marker = isDot ? "Dot 状态通知 [" + token.Substring(0, 12) + "]" : "每日工作台 · Gemini 旁听 [" + token + "]";
                 string updated;
-                if (observed.Contains(marker)) updated = "已在绑定 Codex 对话核实 · " + receipt;
+                if (observed.Contains(marker)) updated = VerifiedReceipt(receipt);
                 else
                 {
+                    if (isDot) continue;
                     if (!(receipt.StartsWith(Coordination.QueuedAwaitingGuide, StringComparison.Ordinal) ||
                         receipt.StartsWith("Queued message ", StringComparison.Ordinal)) ||
                         !Coordination.IsCodexQueueReceipt(receipt, target.Substring(CodexUri.Length))) continue;
@@ -929,8 +1093,7 @@ namespace DailyWorkDesk
                     var route = coordination.CodexRouteFor(id);
                     if (route == null || CodexUri + route.ThreadId != bound || !state.Enabled ||
                         !GeminiFirstMatches(id, state.GeminiUrl) ||
-                        (isDot ? DotCodexTarget(id) != bound || DotReceiptStart(id) == null :
-                            state.BatchId != loggedBatch || (state.BatchDispatchId ?? state.BatchId) != token ||
+                        (state.BatchId != loggedBatch || (state.BatchDispatchId ?? state.BatchId) != token ||
                             (state.Sidecar ? state.ExecutorThread : state.MonitorThread) != bound)) continue;
                     var outcome = CodexDesktopSteer.TrySteer(route, marker, false);
                     if (outcome == DesktopSteerResult.Waiting) continue;
@@ -1104,11 +1267,90 @@ namespace DailyWorkDesk
         {
             if (EligibleGeminiResearchRequest(state, row) != null) return true;
             if (row.Author != "用户" || row.DelegatedBy != null || row.ListenerNotice) return false;
-            var directed = Regex.Match(row.Text ?? "",
-                @"(?im)^\s*(?:你说\s*)?(?:@\s*Codex|Codex\s*[，,:：]|(?:请|让|叫|交给|发给)\s*(?:本地\s*)?Codex)\s*(?<ask>[^\r\n]+)");
-            if (directed.Success)
-                return !Regex.IsMatch(directed.Groups["ask"].Value.Trim(), @"^(?:不要|先别|先不|暂缓|等待|等我|如果|假如|若|不必|不用|无需|无须|不得|不应|不可以|不能|切勿|请勿|暂不|暂停|停下|禁止)");
-            return Regex.IsMatch(row.Text ?? "", @"(?m)^\s*(?:你说\s*)?(?:请)?(?:检查|核对|查找|提取|复算|整理)(?:本机|本地)");
+            return ExplicitUserCodexTask(row.Text);
+        }
+
+        internal static bool ExplicitUserCodexTask(string text)
+        {
+            const string address = @"(?:(?:@[ \t]*|(?:请|让|叫|交给|发给)[ \t]*(?:本地[ \t]*)?)Codex(?![a-z0-9_])|Codex[ \t]*[，,:：])";
+            const string withheld = "不要|先别|先不|暂缓|等待|等我|如果|假如|若|除非|不必|不用|无需|无须|不得|不应|不可以|不能|切勿|请勿|暂不|暂停|停下|禁止";
+            string fence = null;
+            foreach (string raw in (text ?? "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("```", StringComparison.Ordinal) || line.StartsWith("~~~", StringComparison.Ordinal))
+                {
+                    if (fence == null) fence = line.Substring(0, 3);
+                    else if (line.StartsWith(fence, StringComparison.Ordinal)) fence = null;
+                    continue;
+                }
+                if (fence != null || line.StartsWith(">", StringComparison.Ordinal)) continue;
+                var directed = Regex.Match(line,
+                    @"\A(?:你说[ \t]*)?(?:(?<lead>(?:接下来|现在|下一步|这次|本轮|然后|另外|还有)[^，,。！？；;“”‘’「」『』""`]{0,72})[，,][ \t]*)?" +
+                    address + @"[ \t]*(?<ask>\S.*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                if (directed.Success &&
+                    !Regex.IsMatch(directed.Groups["lead"].Value, withheld + "|转述|引用|例如|复述|引述|示例|假设|演示") &&
+                    !Regex.IsMatch(directed.Groups["ask"].Value,
+                        @"\A[\s，,：:、]*(?:(?:麻烦|请|先)[ \t]*){0,2}(?:" + withheld + ")")) return true;
+            }
+            return false;
+        }
+
+        internal object ReadOrRecoverGeminiUserDelegation(string workId, string sourceId, bool recover)
+        {
+            if (!Regex.IsMatch(sourceId ?? "", @"\AGemini:[A-Za-z0-9+/]{43}=\z"))
+                throw new InvalidDataException("请提供一条归集原消息的完整编号。");
+            string batch = null, monitor = null;
+            object result = null;
+            WithLock(workId, () => {
+                var state = GeminiFirstState(workId);
+                var source = Source(workId, "Gemini");
+                var rows = source == null || source.Thread != state.GeminiUrl ? null : source.Messages;
+                var row = rows == null ? null : rows.SingleOrDefault(item => item.Id == sourceId &&
+                    item.Source == state.GeminiUrl && item.Author == "用户");
+                bool eligible = row != null && ExplicitSidecarTask(state, row);
+                bool verified = row != null && rows.Any(item => item.VerifiedGeminiReply && item.Author == "Gemini" &&
+                    item.Source == state.GeminiUrl && item.QuestionId == row.Id);
+                bool seen = row != null && state.SeenIds.Contains(row.Id);
+                bool already = state.RecoveredUserDelegations.Contains(sourceId) || state.CheckedIds.Contains(sourceId) ||
+                    state.BatchSources.Contains(sourceId) || state.PendingSidecarSources.Contains(sourceId) ||
+                    state.DotExecutionSources.Contains(sourceId) || state.UserReports.Any(report => report.SourceId == sourceId) ||
+                    state.SidecarReplies.Any(reply => (reply.SourceIds ?? new string[0]).Contains(sourceId) ||
+                        (reply.Lookups ?? new List<GeminiSidecarLookup>()).Any(lookup => lookup.SourceId == sourceId));
+                bool active = state.Enabled && state.Sidecar && GeminiFirstMatches(workId, state.GeminiUrl);
+                if (recover && !already)
+                {
+                    if (!active || !eligible || !verified || !seen || state.SeenIds.Contains("@baseline-pending"))
+                        throw new InvalidDataException("只有当前已绑定并监听、曾归集但未办理的明确用户委托可以恢复。");
+                    if (state.SidecarReplies.Any(reply => reply.NativeId != null &&
+                        NativeId("Gemini", state.GeminiUrl, reply.NativeId) == sourceId))
+                        throw new InvalidDataException("这是已发送的旁听回传，不能作为用户的补领任务。");
+                    if (Directory.EnumerateFiles(WorkFolder(workId), "listener-stalled-*.json").Any(path => {
+                        var previous = Read<Dictionary<string, object>>(path);
+                        object ids;
+                        var recorded = previous != null && previous.TryGetValue("BatchSources", out ids)
+                            ? ids as System.Collections.IEnumerable : null;
+                        return recorded != null && recorded.Cast<object>().Contains(sourceId);
+                    })) throw new InvalidDataException("原委托曾进入暂缓批次，请按原批次处理。");
+                    state.RecoveredUserDelegations.Add(sourceId);
+                    if (state.BatchId == null)
+                    {
+                        batch = state.BatchId = Guid.NewGuid().ToString("N");
+                        monitor = state.ExecutorThread;
+                        state.BatchStartedAt = WorkStore.Now.ToString("o");
+                        state.BatchDispatchId = null;
+                        state.BatchSources = new List<string> { sourceId };
+                    }
+                    else state.PendingSidecarSources.Add(sourceId);
+                    state.LastStatus = "已核对并补领指定 Gemini 原委托，等待 Codex 接手";
+                    Write(GeminiFirstFile(workId), state);
+                }
+                result = new { WorkId = workId, SourceId = sourceId, Found = row != null,
+                    Explicit = eligible, NativeEvidence = verified, AlreadySeen = seen,
+                    ListenerActive = active, AlreadyHandled = already, Scheduled = recover && !already, BatchId = state.BatchId };
+            });
+            if (batch != null && !store.IsDemo) NotifyGeminiFirstMonitor(workId, batch, monitor);
+            return result;
         }
 
         private void RecordPendingSidecar(string id, GeminiFirstState state, List<ConversationMessage> rows,
@@ -1156,6 +1398,8 @@ namespace DailyWorkDesk
             string monitor = null;
             string dotTarget = null, dotGemini = null;
             var newNotices = new List<DotGeminiReceipt>();
+            var completedUploads = new List<string>();
+            string uploadTarget = null;
             var dotFrom = DotReceiptStart(id);
             WithLock(id, () => {
                 var state = GeminiFirstState(id);
@@ -1174,39 +1418,37 @@ namespace DailyWorkDesk
                 var echoes = new HashSet<string>(StringComparer.Ordinal);
                 if (state.Sidecar)
                 {
+                    uploadTarget = state.GeminiUrl;
                     echoes.UnionWith(state.SidecarReplies.Where(r => r.NativeId != null)
                         .Select(r => NativeId("Gemini", state.GeminiUrl, r.NativeId)));
-                    var claimed = state.SidecarReplies.Where(r => r.Claimed && !r.UploadNotClicked)
-                        .OrderBy(r => r.ClaimedAt, StringComparer.Ordinal).ToList();
-                    for (int i = 0; i < claimed.Count; i++)
+                    var claimed = state.SidecarReplies.Where(r => r.Claimed && !r.UploadNotClicked).ToList();
+                    var awaitingReceipts = claimed.Where(r => r.NativeId == null && r.ClickNativeId != null &&
+                        RegisteredGeminiUploadBindingMatches(id, r, state.GeminiUrl)).ToList();
+                    var directReceipts = new HashSet<string>(awaitingReceipts.Count == 0 ? Enumerable.Empty<string>() :
+                        dispatch.Read().Where(item => item.WorkId == id && item.Destination == "Gemini" &&
+                            item.Target == state.GeminiUrl && item.GeminiQuestionReceipt != null)
+                        .Select(item => item.GeminiQuestionReceipt), StringComparer.Ordinal);
+                    foreach (var reply in awaitingReceipts)
                     {
-                        var reply = claimed[i];
-                        if (reply.NativeId != null) continue;
-                        int anchor = rows.FindIndex(x => x.Id == reply.AnchorId);
-                        if (reply.AnchorId != null && anchor < 0) continue;
-                        // The next claim sees all previous sends. Keep identical handoffs in disjoint windows.
-                        var window = rows.Skip(anchor + 1);
-                        if (i + 1 < claimed.Count && claimed[i + 1].AnchorId != null)
-                        {
-                            int end = rows.FindIndex(x => x.Id == claimed[i + 1].AnchorId);
-                            if (end < 0) continue;
-                            window = window.Take(Math.Max(0, end - anchor));
-                        }
-                        var matching = window.Where(x => x.Author == "用户" && !echoes.Contains(x.Id) &&
-                            SidecarRenderedText(x.Text) == SidecarRenderedText(reply.Text)).ToList();
-                        var candidates = matching.Where(x => SidecarAttachmentsMatch(reply, x)).ToList();
-                        echoes.UnionWith(matching.Select(x => x.Id));
-                        if (candidates.Count != 1) continue;
-                        var sent = candidates[0];
-                        reply.NativeId = native[sent.Id];
+                        var key = NativeId("Gemini", state.GeminiUrl, reply.ClickNativeId);
+                        if (!native.ContainsKey(key) || echoes.Contains(key) || directReceipts.Contains(reply.ClickNativeId)) continue;
+                        ConversationMessage sent;
+                        if (!known.TryGetValue(key, out sent) || sent.Author != "用户" ||
+                            !SidecarUploadReceiptMatches(reply, sent) ||
+                            (reply.RegisteredUpload &&
+                                ReadGeminiTurnAfterAnchor(id, state.GeminiUrl, reply.AnchorId, reply.ClickNativeId) == null)) continue;
+                        reply.NativeId = reply.ClickNativeId;
+                        CompleteRegisteredGeminiUpload(reply, WorkStore.Now);
+                        if (reply.RegisteredUpload) completedUploads.Add(reply.BatchId);
+                        echoes.Add(key);
                         state.LastStatus = "Gemini 原对话已核实收到旁听结果";
                     }
-                    foreach (var receipt in claimed.Where(reply => reply.NativeId != null && !reply.DotSummaryQueued))
+                    foreach (var receipt in claimed.Where(reply => reply.NativeId != null && !reply.DotSummaryQueued &&
+                        reply.WorkBuddyUploadSourceId == null))
                     {
                         string key = NativeId("Gemini", state.GeminiUrl, receipt.NativeId);
                         ConversationMessage sent;
                         if (!known.TryGetValue(key, out sent) || sent.Author != "用户" ||
-                            SidecarRenderedText(sent.Text) != SidecarRenderedText(receipt.Text) ||
                             sent.Text.Length > ReplyMarkdown.BodyLimit || !SidecarAttachmentsMatch(receipt, sent)) continue;
                         try
                         {
@@ -1233,7 +1475,8 @@ namespace DailyWorkDesk
                 if (state.SeenIds.Contains("@baseline-pending"))
                 {
                     if (rows.Count == 0) return;
-                    state.SeenIds = rows.Select(x => x.Id).Distinct(StringComparer.Ordinal).ToList();
+                    state.SeenIds = state.SeenIds.Where(x => x != "@baseline-pending")
+                        .Concat(rows.Select(x => x.Id)).Distinct(StringComparer.Ordinal).ToList();
                     state.LastStatus = "正在监听绑定原对话（从启用后新消息开始）";
                     Write(GeminiFirstFile(id), state);
                     return;
@@ -1269,6 +1512,10 @@ namespace DailyWorkDesk
                 }
                 if (state.Sidecar && state.BatchId == null)
                 {
+                    var noLongerEligible = state.PendingSidecarSources.Where(key => known.ContainsKey(key) &&
+                        !ExplicitSidecarTask(state, known[key])).ToList();
+                    state.PendingSidecarSources.RemoveAll(noLongerEligible.Contains);
+                    state.SeenIds.AddRange(noLongerEligible.Where(key => !state.SeenIds.Contains(key)));
                     var upcoming = state.PendingSidecarSources.Where(known.ContainsKey).Take(8).ToList();
                     if (upcoming.Count != 0)
                     {
@@ -1292,12 +1539,11 @@ namespace DailyWorkDesk
                         Write(GeminiFirstFile(id), state);
                         return;
                     }
-                    var remaining = rows.Skip(previous + 1).Where(x => !seen.Contains(x.Id)).ToList();
-                    var upcoming = remaining.Where(x => !echoes.Contains(x.Id) &&
-                        (!echoes.Contains(x.QuestionId) || EligibleGeminiResearchRequest(state, x) != null) &&
-                        !(state.Sidecar && IsUploadWaitAcknowledgment(x, state))).Take(8).ToList();
-                    if (upcoming.Count == 0) state.SeenIds.AddRange(remaining.Select(x => x.Id));
-                    else RouteDotExecutions(id, state, upcoming, rows, echoes, native);
+                    var remaining = rows.Skip(previous + 1).Where(x => !seen.Contains(x.Id)).Take(8).ToList();
+                    var upcoming = remaining.Where(x => !echoes.Contains(x.Id) && !echoes.Contains(x.QuestionId)).ToList();
+                    RouteDotExecutions(id, state, upcoming, rows, echoes, native);
+                    upcoming.RemoveAll(x => !ExplicitSidecarTask(state, x));
+                    state.SeenIds.AddRange(remaining.Where(x => !upcoming.Contains(x) && !state.SeenIds.Contains(x.Id)).Select(x => x.Id));
                     if (upcoming.Count > 0)
                     {
                         batch = Guid.NewGuid().ToString("N"); monitor = state.Sidecar ? state.ExecutorThread : state.MonitorThread;
@@ -1329,9 +1575,10 @@ namespace DailyWorkDesk
                 }
                 Write(GeminiFirstFile(id), state);
             });
+            foreach (string completedUpload in completedUploads) CompleteRegisteredGeminiUploadAudit(id, uploadTarget, completedUpload);
             if (newNotices.Count != 0)
                 System.Threading.Tasks.Task.Run(() => {
-                    try { NotifyDotGeminiReceipts(id, dotGemini, dotTarget, newNotices); }
+                    try { RecordDotGeminiReceipts(id, dotGemini, dotTarget, newNotices); }
                     catch (IOException ex) { Program.LogRuntimeFailure(ex); }
                     catch (UnauthorizedAccessException ex) { Program.LogRuntimeFailure(ex); }
                     catch (InvalidOperationException ex) { Program.LogRuntimeFailure(ex); }
@@ -1354,23 +1601,26 @@ namespace DailyWorkDesk
             });
         }
 
-        internal void ReportGeminiCommand(string id, string target, string status, string requestId)
+        internal void ReportGeminiCommand(string id, string target, string status, string requestId, bool registeredUpload = false,
+            DateTimeOffset? requestStartedAt = null, GeminiUploadObservation uploadObservation = null)
         {
             WithLock(id, () => {
                 var state = GeminiFirstState(id);
                 if (state.GeminiUrl != target && (requestId == null || GeminiFirstBoundUrlForSettings(id) != target)) return;
+                bool deliveryChanged = registeredUpload &&
+                    RecordRegisteredGeminiUploadOutcome(id, state, requestId, status, WorkStore.Now, requestStartedAt, uploadObservation);
                 if (state.DeliveryChecks == null) state.DeliveryChecks = new Dictionary<string, GeminiQueueCheck>();
                 GeminiQueueCheck previous;
                 bool changed = requestId != null && (!state.DeliveryChecks.TryGetValue(requestId, out previous) || previous.Detail != status);
                 if (changed)
                 {
-                    RecordGeminiAttachmentFailure(id, target, requestId, status);
+                    if (!registeredUpload) RecordGeminiAttachmentFailure(id, target, requestId, status);
                     state.DeliveryChecks[requestId] = new GeminiQueueCheck { Detail = status, At = WorkStore.Now.ToString("o") };
                     if (state.DeliveryChecks.Count > 100)
                         state.DeliveryChecks = state.DeliveryChecks.OrderByDescending(pair => pair.Value.At).Take(100)
                             .ToDictionary(pair => pair.Key, pair => pair.Value);
                 }
-                if (changed || (state.Enabled && state.Sidecar && (state.CommandStatus != status || state.CommandRequestId != requestId))) {
+                if (deliveryChanged || changed || (state.Enabled && state.Sidecar && (state.CommandStatus != status || state.CommandRequestId != requestId))) {
                     state.CommandRequestId = requestId;
                     state.CommandStatus = status;
                     Write(GeminiFirstFile(id), state);
@@ -1846,11 +2096,23 @@ namespace DailyWorkDesk
 
         private static bool SidecarAttachmentsMatch(GeminiSidecarReply reply, ConversationMessage row)
         {
-            var files = reply.Files ?? new List<string>();
-            string flags = reply.PreviewImageFlags;
+            var names = (reply.Files ?? new List<string>()).Select(Path.GetFileName).ToArray();
+            return GeminiReceiptAttachmentsMatch(names, reply.PreviewImageFlags, row);
+        }
+
+        private static bool SidecarUploadReceiptMatches(GeminiSidecarReply reply, ConversationMessage row)
+        {
+            if (!reply.RegisteredUpload) return SidecarAttachmentsMatch(reply, row);
+            return reply.Files != null && reply.Files.Count > 0 && row.VerifiedUploadUser &&
+                row.Author == "用户" && SidecarRenderedText(row.Text) == SidecarRenderedText(reply.Text) &&
+                SidecarAttachmentsMatch(reply, row);
+        }
+
+        internal static bool GeminiReceiptAttachmentsMatch(IList<string> files, string flags, ConversationMessage row)
+        {
             if (row.ImageCount != 0 && (flags == null || flags.Length != files.Count || flags.Count(c => c == '1') != row.ImageCount))
                 return false;
-            var names = files.Where((file, index) => row.ImageCount == 0 || flags[index] == '0').Select(Path.GetFileName).ToList();
+            var names = files.Where((file, index) => row.ImageCount == 0 || flags[index] == '0').ToList();
             var shown = row.AttachmentNames ?? new string[0];
             var comparer = StringComparer.OrdinalIgnoreCase;
             if (names.OrderBy(n => n, comparer).SequenceEqual(shown.OrderBy(n => n, comparer), comparer)) return true;

@@ -41,10 +41,11 @@ namespace DailyWorkDesk
         private Button[] _yellowNavBadges;
         private const int FileHistoryView = 4;
         private const int WorkAssistantView = 5;
+        private const int DotChatView = 6;
         private const string WorkSurfaceOutline = "#DCE5EF";
         private const double CardRadius = 12;
         private const double PanelRadius = 15;
-        private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "待处理", "文件记录", "工作助手" };
+        private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "待处理", "文件记录", "工作助手", "Dot" };
         private static readonly int[] SidebarViews = { 1, 3, FileHistoryView };
         private TextBlock _headerTitleText;
         private StackPanel _dateBarPanel;
@@ -58,7 +59,7 @@ namespace DailyWorkDesk
         private ContentControl _contentHost;
         private Border _handoffComposerHost;
 
-        public MainWindow(AppServices services)
+        public MainWindow(AppServices services, bool settingsOnly = false)
         {
             if (services == null) throw new ArgumentNullException("services");
             _services = services;
@@ -79,6 +80,18 @@ namespace DailyWorkDesk
             Background = CreateBrush("#F2F5F9");
             FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
             FontSize = 13;
+
+            if (settingsOnly)
+            {
+                Title = "工作台设置：Gemini 后台控制（只读诊断）";
+                MinWidth = 540;
+                MinHeight = 330;
+                Width = 880;
+                Height = 560;
+                Content = new ScrollViewer { Content = BuildGeminiDiagnosticsSetting(true),
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+                return;
+            }
 
             BuildShell();
             CommandBindings.Add(new CommandBinding(FocusSearchCommand, OnFocusSearchExecuted, OnFocusSearchCanExecute));
@@ -240,6 +253,7 @@ namespace DailyWorkDesk
                 row.Children.Add(badges);
             }
             navList.Children.Add(BuildWorkAssistantNavigation(navTemplate));
+            navList.Children.Add(BuildDotChatNavigation(navTemplate));
             dock.Children.Add(navList);
 
             side.Child = dock;
@@ -608,7 +622,7 @@ namespace DailyWorkDesk
             _currentView = viewIndex;
             _headerTitleText.Text = NavLabels[viewIndex];
             _dateBarPanel.Visibility = (viewIndex == 2) ? Visibility.Visible : Visibility.Collapsed;
-            _workControls.Visibility = viewIndex == 3 || viewIndex == FileHistoryView || viewIndex == WorkAssistantView
+            _workControls.Visibility = viewIndex == 3 || viewIndex == FileHistoryView || viewIndex == WorkAssistantView || viewIndex == DotChatView
                 ? Visibility.Collapsed : Visibility.Visible;
 
             int sidebarSelection = viewIndex == 3 && _followWorkId != null ? _followReturnView : viewIndex;
@@ -627,6 +641,7 @@ namespace DailyWorkDesk
             _workAssistantNavigation.Foreground = assistantActive ? Brushes.White : CreateBrush("#CBD5E1");
             _workAssistantNavigation.FontWeight = assistantActive ? FontWeights.SemiBold : FontWeights.Normal;
             AutomationProperties.SetItemStatus(_workAssistantNavigation, assistantActive ? "当前视图" : "");
+            SetDotChatSelected(sidebarSelection == DotChatView);
 
             if (viewIndex == 2)
             {
@@ -770,6 +785,11 @@ namespace DailyWorkDesk
             _refreshFeedbackSelection = null;
             CheckQueuedSharedDraft(primaryComposer);
             RefreshNavBadges();
+            if (_currentView == DotChatView)
+            {
+                ShowDotChat();
+                return;
+            }
             if (_currentView == WorkAssistantView)
             {
                 ShowWorkAssistantChat();

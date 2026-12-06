@@ -42,7 +42,7 @@
 
 ## Gemini 绑定与标签恢复
 
-界面同步至生产提交 `17c19a6`，包括看板、待处理、文件记录、对话与设置。恢复时按绑定网址识别同一对话，确认旧页关闭后才重开。具有草稿、附件或正在输出的页面会保留，工作台中的来源入口使用受管连接。
+工作台源码同步至生产构建 de54eca：对话历史的高度和宽度可调，并会记住上次的设置。公开版不附带生产数据、凭据或绑定。Dot 的 Slack 唤醒仅在配置专用 Webhook 后发 DWD-WAKE，可用 DAILY_WORK_DESK_SLACK_DOT_MEMBER 指定 Dot 成员 ID，不发送正文或附件。恢复时按绑定网址识别同一对话，确认旧页关闭后才重开。具有草稿、附件或正在输出的页面会保留，工作台中的来源入口使用受管连接。
 
 准备本机 Python 3.11 或更高版本、Node.js、Playwright MCP 和已登录的日常 Chrome。使用本机 TOML 中的 `[mcp_servers.playwright_gemini]` 配置。`command` 指向你的 Node.js 可执行文件，`args` 的首项为 Playwright MCP `cli.js` 的绝对路径。日常 Chrome 模式还需要 Playwright 浏览器连接扩展，首次连接时按浏览器提示授权。可使用 `DAILY_WORK_DESK_PYTHON` 指定本机 Python。
 

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 
 namespace DailyWorkDesk
 {
@@ -19,7 +20,6 @@ namespace DailyWorkDesk
         internal string State, WorkId;
         internal string DotCheckedAt;
         internal DotWorkbenchWork DotWork;
-        internal readonly Dictionary<string, bool[]> DotAvailability = new Dictionary<string, bool[]>(StringComparer.Ordinal);
         internal readonly List<ConversationMessage> Replies = new List<ConversationMessage>();
     }
 
@@ -192,7 +192,7 @@ namespace DailyWorkDesk
                         if (created > until.UtcDateTime) continue;
                         var hash = Fingerprint(path, from, until, ReferencesInput(input, path));
                         // The final reply still identifies a delivered file if it was edited after delivery.
-                        // The original version stays unavailable until a matching fingerprint exists.
+                        // A later edit must not be recorded as the bytes originally delivered.
                         if (hash != null || (index < 0 && created >= from.UtcDateTime))
                         {
                             var artifact = new CodexArtifact { Path = path, Sha256 = hash, NativeOutput = true };
@@ -243,6 +243,37 @@ namespace DailyWorkDesk
             string clause = before.Substring(end + 1);
             return DeliverAfter.IsMatch(after) || (DeliverBefore.IsMatch(clause) &&
                 (!Regex.IsMatch(clause, @"已在\s*$") || Regex.IsMatch(after, @"^\s*(?:补|更新|重写|整理|增加|添加|写|修订)")));
+        }
+
+        internal static Dictionary<string, string> ReadRelocatedPaths(string dataDirectory)
+        {
+            var config = System.IO.Path.Combine(dataDirectory, "document-link-relocations.json");
+            try
+            {
+                var settings = new FileInfo(config);
+                if (!settings.Exists || settings.Length > 65536) return null;
+                var values = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(config));
+                return values == null ? null : new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
+        internal static string OpenablePath(CodexArtifact artifact, string dataDirectory,
+            IDictionary<string, string> relocatedPaths = null)
+        {
+            if (artifact == null || String.IsNullOrWhiteSpace(artifact.Path)) return null;
+            var path = LocalDocument(artifact.Path, dataDirectory);
+            if (File.Exists(path)) return path;
+
+            string alternate;
+            if (relocatedPaths == null || File.Exists(artifact.Path) || !relocatedPaths.TryGetValue(artifact.Path, out alternate))
+                return null;
+            var relocated = LocalDocument(alternate, dataDirectory);
+            return File.Exists(relocated) && String.Equals(System.IO.Path.GetExtension(relocated),
+                System.IO.Path.GetExtension(artifact.Path), StringComparison.OrdinalIgnoreCase) ? relocated : null;
         }
 
         internal static bool Current(CodexArtifact artifact, string dataDirectory)

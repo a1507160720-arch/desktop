@@ -22,7 +22,7 @@ namespace DailyWorkDesk
         private string dotCheckedAt;
         private Dictionary<string, DotWorkbenchWork> dotWorks = new Dictionary<string, DotWorkbenchWork>(StringComparer.Ordinal);
 
-        internal AppServices(WorkStore store, bool shared = false)
+        internal AppServices(WorkStore store, bool shared = false, bool startPolling = true)
         {
             this.store = store;
             UsesSharedData = shared;
@@ -34,11 +34,25 @@ namespace DailyWorkDesk
             DeepSeek = new WebRelay(store, Dispatch, Coordination, "DeepSeek");
             Pins = new WorkPins(store.DirectoryPath);
             ReadReceipts = new WorkReadReceipts(store.DirectoryPath);
+            RelocatedDocuments = CodexArtifacts.ReadRelocatedPaths(store.DirectoryPath);
             revision = ReadRevision();
             date = Today;
             timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1.5) };
-            timer.Tick += OnTick;
-            timer.Start();
+            if (startPolling)
+            {
+                timer.Tick += OnTick;
+                timer.Start();
+            }
+        }
+
+        internal GeminiManagedControlReport ReadGeminiManagedControl(string workId, bool? enabled)
+        {
+            return new ConversationWorker(store).ManagedGeminiControl(workId, enabled);
+        }
+
+        internal GeminiSingletonResult MaintainGeminiSingleton(string workId, string target)
+        {
+            return new ConversationWorker(store).MaintainGeminiSingleton(workId, true, target);
         }
 
         public DateTime Today { get { return WorkStore.Now.Date; } }
@@ -53,8 +67,11 @@ namespace DailyWorkDesk
         internal WebRelay DeepSeek { get; private set; }
         internal WorkPins Pins { get; private set; }
         internal WorkReadReceipts ReadReceipts { get; private set; }
+        internal IDictionary<string, string> RelocatedDocuments { get; private set; }
         internal WebRelay Web(string provider) { return provider == "DeepSeek" ? DeepSeek : Gemini; }
         internal bool UsesMemberChrome { get { return !UsesDemoData && ConversationWorker.UsesMemberChrome(store); } }
+
+        internal string GeminiTabOperation(string target, bool daily) { return GeminiTabLease.Inspect(store, target, daily); }
 
         internal void ConnectMemberGemini(string workId)
         {
@@ -96,7 +113,7 @@ namespace DailyWorkDesk
 
         internal string BadgeRevision(DateTime today)
         {
-            return today.Ticks + "|" + store.Revision() + "|" + Dispatch.RequestRevision() + "|" + Coordination.Revision();
+            return today.Ticks + "|" + store.Revision() + "|" + Dispatch.RequestRevision() + "|" + Coordination.Revision() + "|" + PendingInbox.Revision(store.DirectoryPath) + "|" + pendingExpiryRevision;
         }
 
         internal void RefreshConversationActivity()
@@ -168,12 +185,12 @@ namespace DailyWorkDesk
             var projection = new CodexOutputProjection { WorkId = item.WorkId, State = snapshot.CodexState,
                 DotCheckedAt = checkedAt, DotWork = snapshot };
             if (snapshot.Documents == null) return projection;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var node in snapshot.Documents)
             {
                 if (node == null || String.IsNullOrEmpty(node.ReplyId) || node.Artifacts == null || node.Available == null ||
                     node.Artifacts.Length != node.Available.Length || node.Artifacts.Any(file => file == null || String.IsNullOrEmpty(file.Path)) ||
-                    projection.DotAvailability.ContainsKey(node.ReplyId)) continue;
-                projection.DotAvailability.Add(node.ReplyId, node.Available);
+                    !seen.Add(node.ReplyId)) continue;
                 projection.Replies.Add(new ConversationMessage { Id = node.ReplyId, RecordedAt = node.RecordedAt,
                     ObservedOnly = node.ObservedOnly, Text = node.Summary, CodexArtifacts = node.Artifacts,
                     ArtifactRequirement = node.Requirement, ArtifactStageEventId = node.StageEventId });
@@ -206,10 +223,26 @@ namespace DailyWorkDesk
             return replies.Any(keys => !keys.Any(read.Contains));
         }
 
+        private DateTimeOffset? nextPendingExpiry;
+        private long pendingExpiryRevision;
+
         internal HandoffCounts CountHandoffAlerts()
         {
-            var alerts = Dispatch.Read().Select(item => SidebarAlerts.Request(item.State))
-                .Concat(Coordination.Read().Select(item => SidebarAlerts.Coordination(item))).ToList();
+            var root = store.DirectoryPath;
+            var cutoff = PendingInbox.Read(root);
+            var now = DateTimeOffset.Now;
+            var minutes = PendingInbox.ExpiryMinutes(root);
+            var dismissed = PendingInbox.Dismissed(root);
+            var requests = Dispatch.Read().Where(item => PendingInbox.Visible(cutoff, now, minutes, dismissed,
+                PendingInbox.RowKey(item, null), item.CreatedAt)).ToList();
+            var verified = new HashSet<string>(Dispatch.VerifiedGeminiFeedback(requests.Where(r => r.State == "待验收")).Keys, StringComparer.Ordinal);
+            var pending = requests.Where(item => PendingInbox.RequestActionState(item, verified) != null).ToList();
+            var tickets = Coordination.Read().Where(item => SidebarAlerts.CoordinationHandoffState(item) != null &&
+                PendingInbox.Visible(cutoff, now, minutes, dismissed, PendingInbox.RowKey(item.Request, item), item.Events[0].RecordedAt)).ToList();
+            nextPendingExpiry = pending.Select(item => PendingInbox.Expiration(item.CreatedAt, minutes))
+                .Concat(tickets.Select(item => PendingInbox.Expiration(item.Events[0].RecordedAt, minutes)))
+                .Where(t => t.HasValue).OrderBy(t => t).FirstOrDefault();
+            var alerts = pending.Select(item => SidebarAlerts.Request(item.State)).Concat(tickets.Select(item => SidebarAlerts.Coordination(item)));
             return new HandoffCounts(alerts.Count(color => color == AlertColor.Red), alerts.Count(color => color == AlertColor.Yellow));
         }
 
@@ -235,7 +268,15 @@ namespace DailyWorkDesk
             return result;
         }
 
-        private void OnTick(object sender, EventArgs args) { CheckForChanges(fromPolling: true); }
+        private void OnTick(object sender, EventArgs args)
+        {
+            if (nextPendingExpiry.HasValue && DateTimeOffset.Now >= nextPendingExpiry.Value)
+            {
+                nextPendingExpiry = null;
+                pendingExpiryRevision++;
+            }
+            CheckForChanges(fromPolling: true);
+        }
 
         private void NotifyIfChanged() { CheckForChanges(fromPolling: false); }
 
@@ -253,7 +294,7 @@ namespace DailyWorkDesk
             if (changed != null) changed(this, new WorkbenchChangedEventArgs(fromPolling));
         }
 
-        private string ReadRevision() { return store.Revision() + "|" + Dispatch.Revision() + "|" + Coordination.Revision() + "|" + Coordination.WorkSetupRevision() + "|" + GeminiBinding.Revision() + "|" + Gemini.VisualRevision() + "|" + DeepSeek.VisualRevision() + "|" + Conversation.Revision() + "|" + Pins.Revision() + "|" + ReadReceipts.Revision() + "|" + ArtifactTitle.Revision(store.DirectoryPath) + "|" + DotWorkbench.Revision(store.DirectoryPath); }
+        private string ReadRevision() { return store.Revision() + "|" + Dispatch.Revision() + "|" + Coordination.Revision() + "|" + Coordination.WorkSetupRevision() + "|" + GeminiBinding.Revision() + "|" + Gemini.VisualRevision() + "|" + DeepSeek.VisualRevision() + "|" + Conversation.Revision() + "|" + Pins.Revision() + "|" + ReadReceipts.Revision() + "|" + ArtifactTitle.Revision(store.DirectoryPath) + "|" + DotWorkbench.Revision(store.DirectoryPath) + "|" + PendingInbox.Revision(store.DirectoryPath) + "|" + pendingExpiryRevision; }
 
         public void Dispose()
         {

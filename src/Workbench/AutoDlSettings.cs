@@ -26,8 +26,8 @@ namespace DailyWorkDesk
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             return new AutoDlSettings(
-                Path.Combine(local, "Packages", "OpenAI.Codex_2p2nqsd0c76g0", "LocalCache", "Local", "CLINES", "connection", "config.json"),
-                Path.Combine(local, "DailyWorkDesk", "autodl-password.dat"));
+                Path.Combine(local, "DailyWorkDeskPublic", "autodl", "config.json"),
+                Path.Combine(local, "DailyWorkDeskPublic", "autodl-password.dat"));
         }
 
         internal AutoDlSettings(string instanceFile, string passwordFile)
@@ -93,6 +93,32 @@ namespace DailyWorkDesk
             var instance = ReadInstance();
             var key = instance == null ? null : instance.key;
             return !String.IsNullOrEmpty(key) && Path.IsPathRooted(key) && File.Exists(key) ? key : null;
+        }
+
+        internal void SaveIdentityFile(string expectedCommand, DateTime expectedVersion, string input)
+        {
+            var path = (input ?? "").Trim();
+            if (!Regex.IsMatch(path, @"\A[A-Za-z]:[\\/]") || path.EndsWith(".pub", StringComparison.OrdinalIgnoreCase) ||
+                path.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || path.IndexOfAny(new[] { '\r', '\n', '"' }) >= 0)
+                throw new InvalidDataException("请选择本机 SSH 私钥文件（不是 .pub 公钥）。");
+            path = Path.GetFullPath(path);
+            if (!File.Exists(path)) throw new InvalidDataException("找不到该私钥文件，请核对路径。");
+            if (expectedCommand == null || ReadCommand() != expectedCommand || InstanceUpdatedAt != expectedVersion)
+                throw new InvalidDataException("AutoDL 配置已变化，请取消后重新编辑。");
+            var serializer = new JavaScriptSerializer();
+            var raw = File.ReadAllText(instanceFile);
+            var config = serializer.DeserializeObject(raw) as System.Collections.Generic.IDictionary<string, object>;
+            if (config == null) throw new InvalidDataException("AutoDL 实例配置格式无效。");
+            config["key"] = path;
+            var stage = instanceFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(stage, serializer.Serialize(config), new System.Text.UTF8Encoding(false));
+                if (File.ReadAllText(instanceFile) != raw || ReadCommand() != expectedCommand || InstanceUpdatedAt != expectedVersion)
+                    throw new InvalidDataException("AutoDL 配置已变化，请取消后重新编辑。");
+                File.Replace(stage, instanceFile, null);
+            }
+            finally { if (File.Exists(stage)) File.Delete(stage); }
         }
 
         private string ReadInstanceCommand()

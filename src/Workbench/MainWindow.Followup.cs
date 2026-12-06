@@ -379,13 +379,47 @@ namespace DailyWorkDesk
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
             AutomationProperties.SetName(overviewScroll, "工作概况");
             var overviewPanel = FollowPanel(overviewScroll);
-            root.SizeChanged += delegate {
-                bool compact = root.ActualHeight < 540;
-                overviewPanel.MaxHeight = compact ? 104 : Double.PositiveInfinity;
+            var viewport = RememberedConversationViewport();
+            var resizeHistory = new Thumb { Height = 8, Margin = new Thickness(0, 2, 0, 1),
+                Background = CreateBrush("#DCE5EF"), Cursor = Cursors.SizeNS,
+                ToolTip = "上下拖动，调整对话历史高度。松开后记住该尺寸。" };
+            AutomationProperties.SetName(resizeHistory, "调整对话历史高度");
+            var overviewWithGrip = new DockPanel();
+            DockPanel.SetDock(resizeHistory, Dock.Bottom);
+            overviewWithGrip.Children.Add(resizeHistory);
+            overviewWithGrip.Children.Add(overviewPanel);
+            Action fitOverview = delegate {
+                bool compact = root.ActualHeight > 0 && root.ActualHeight < 540;
+                overviewPanel.MaxHeight = viewport.OverviewHeight.HasValue && root.ActualHeight > 0
+                    ? ConversationViewport.FitOverview(viewport.OverviewHeight.Value, root.ActualHeight, compact)
+                    : compact ? 104 : Double.PositiveInfinity;
                 gauge.MaxHeight = compact ? 43 : Double.PositiveInfinity;
                 bindings.Margin = new Thickness(0, compact ? 4 : 9, 0, 0);
             };
-            root.Children.Add(overviewPanel);
+            double startHeight = 0, totalDrag = 0;
+            double? previousHeight = null;
+            resizeHistory.DragStarted += delegate {
+                previousHeight = viewport.OverviewHeight;
+                startHeight = overviewPanel.ActualHeight;
+                totalDrag = 0;
+            };
+            resizeHistory.DragDelta += (sender, e) => {
+                totalDrag += e.VerticalChange;
+                viewport.OverviewHeight = ConversationViewport.FitOverview(startHeight + totalDrag,
+                    root.ActualHeight, root.ActualHeight < 540);
+                overviewPanel.Height = viewport.OverviewHeight.Value;
+                fitOverview();
+            };
+            resizeHistory.DragCompleted += (sender, e) => {
+                if (e.Canceled) viewport.OverviewHeight = previousHeight;
+                overviewPanel.Height = viewport.OverviewHeight ?? Double.NaN;
+                fitOverview();
+                if (!e.Canceled) SaveConversationViewport();
+                ResumeConversationRefresh();
+            };
+            root.SizeChanged += delegate { fitOverview(); };
+            if (viewport.OverviewHeight.HasValue) overviewPanel.Height = viewport.OverviewHeight.Value;
+            root.Children.Add(overviewWithGrip);
 
             var timeline = BuildSharedTimeline(current);
             Grid.SetRow(timeline, 1);
