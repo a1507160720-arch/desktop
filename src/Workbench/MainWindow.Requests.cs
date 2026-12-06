@@ -107,10 +107,17 @@ namespace DailyWorkDesk
                 return page;
             }
 
-            var pending = requests.Select(request => new PendingHandoff {
+            var since = PendingInbox.Read(_services.DataDirectory);
+            var now = DateTimeOffset.Now;
+            var minutes = PendingInbox.ExpiryMinutes(_services.DataDirectory);
+            var dismissed = PendingInbox.Dismissed(_services.DataDirectory);
+            var geminiVerified = new HashSet<string>(_dispatch.VerifiedGeminiFeedback(requests.Where(r => r.State == "待验收")).Keys, StringComparer.Ordinal);
+            var pending = requests.Where(request => PendingInbox.Visible(since, now, minutes, dismissed, PendingInbox.RowKey(request, null), request.CreatedAt))
+                .Select(request => new PendingHandoff {
                     Request = request, WorkId = request.WorkId, UpdatedAt = request.UpdatedAt,
-                    State = SidebarAlerts.RequestHandoffState(request), Alert = SidebarAlerts.Request(request.State)
-                }).Concat(tickets.Select(ticket => new PendingHandoff {
+                    State = PendingInbox.RequestActionState(request, geminiVerified), Alert = SidebarAlerts.Request(request.State)
+                }).Concat(tickets.Where(ticket => PendingInbox.Visible(since, now, minutes, dismissed, PendingInbox.RowKey(ticket.Request, ticket), ticket.Events[0].RecordedAt))
+                    .Select(ticket => new PendingHandoff {
                     Request = ticket.Request, Ticket = ticket, WorkId = ticket.OriginWorkId,
                     UpdatedAt = ticket.Latest.RecordedAt, State = SidebarAlerts.CoordinationHandoffState(ticket),
                     Alert = SidebarAlerts.Coordination(ticket)
@@ -197,7 +204,7 @@ namespace DailyWorkDesk
         {
             var columns = new Grid { Margin = new Thickness(12, row == null ? 0 : 6, 10, row == null ? 5 : 6) };
             columns.ColumnDefinitions.Add(new ColumnDefinition());
-            foreach (var width in new[] { 98, 85, 113, 101 })
+            foreach (var width in new[] { 98, 85, 113, 187 })
                 columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width) });
             if (row == null)
             {
@@ -249,8 +256,23 @@ namespace DailyWorkDesk
             open.HorizontalAlignment = HorizontalAlignment.Left;
             open.VerticalAlignment = VerticalAlignment.Center;
             open.Click += delegate { OpenPendingHandoff(row); };
-            Grid.SetColumn(open, 4);
-            columns.Children.Add(open);
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            actions.Children.Add(open);
+            var dismiss = MakeActionButton("移出待办", "#FFFFFF", "#475569", "#CBD5E1");
+            dismiss.Margin = new Thickness(6, 0, 0, 0);
+            dismiss.ToolTip = "保留原消息及交接记录，不取消正在进行的投递。";
+            dismiss.Click += delegate {
+                try {
+                    PendingInbox.Dismiss(_services.DataDirectory, PendingInbox.RowKey(row.Request, row.Ticket));
+                    RefreshView();
+                    ShowBanner("已移出待办，原消息与交接历史保留。", true);
+                }
+                catch (IOException error) { ShowBanner(error.Message, false); }
+                catch (UnauthorizedAccessException error) { ShowBanner(error.Message, false); }
+            };
+            actions.Children.Add(dismiss);
+            Grid.SetColumn(actions, 4);
+            columns.Children.Add(actions);
             return new Border { Child = columns, Background = Brushes.White, BorderBrush = CreateBrush(WorkSurfaceOutline),
                 BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(CardRadius),
                 Margin = new Thickness(0, 0, 0, 6) };

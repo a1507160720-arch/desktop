@@ -146,7 +146,7 @@ namespace DailyWorkDesk
                 InitialText = "每日工作台独立对话 " + id + "。请回复「已就绪」。",
                 Guidance = "本条是用户在创建工作时授权的独立对话配置。四方均须在原生应用中把专属对话重命名为本工作 Title，按原链接重新打开并回读实际标题。只处理 Missing 列出的接手方。先执行 " + exe +
                     " --work-setup-claim " + id + " <Codex|Gemini|DeepSeek|WorkBuddy>。根据返回的稳定 Anchor 核对当前账号已有历史并复用已经创建且可唯一认领的对话。Allowed=false 时不要再次新建；可核实已有原生对话时直接补登原编号。RecoveryReview=true 且能从原生历史核实确未创建时，用 work-setup-block 登记实际依据，再领取；证据不足时保留待核对。" +
-                    " Codex 优先用桌面原生 create_thread 创建本机永久对话，标题用工作名，首条仅使用 InitialText 作可回查标记，保持空任务且不要求任何操作。 Gemini 沿用工作台设置的日常 Chrome 与 Coding Plan，用已登录的该模型新对话，DeepSeek 使用其已登录连接。WorkBuddy 在与新 Codex 对话相同的本机工作目录创建独立新对话，核对 Hy4 和当前权限，优先用原生入口或已授权的桌面操作。" +
+                    " Codex 优先用桌面原生 create_thread 创建本机永久对话，标题用工作名，首条仅使用 InitialText 作可回查标记，保持空任务且不要求任何操作。 Gemini 沿用工作台设置的日常 Chrome 与 Coding Plan，用已登录的该模型新对话，DeepSeek 使用其已登录连接。WorkBuddy 在与新 Codex 对话相同的本机工作目录创建独立新对话，使用工作台设置中选定的 WorkBuddy 模型和权限，优先用原生入口或已授权的桌面操作。" +
                     " 网页或 WorkBuddy 必须有首条消息才产生原生编号时，发送一次且只发 InitialText，不附工作材料；必须读回原生消息、链接或会话编号。保存使用 " + exe +
                     " --work-setup-bind " + id + " <接手方> <原生对话链接或编号> <已回读的原生标题>。配置失败或送达未知使用 " + exe + " --work-setup-block " + id +
                     " <接手方> '<简短实际原因>'；再次执行前先按锚点核对已有对话，结果未知时不可另开或盲重发。先完成 Codex 才领取 WorkBuddy，网页服务可并行，涉及同一个浏览器窗口时串行。"
@@ -243,11 +243,7 @@ namespace DailyWorkDesk
                     switch (provider)
                     {
                         case "Codex": row.CodexThreadId = value; row.CodexThreadTitle = item.Title; break;
-                        case "Gemini":
-                            if (!work.IsDemo)
-                                new SharedConversation(work, this, new DispatchQueue(work)).InitializeGeminiBrowserRoute(id, value);
-                            row.Gemini = value;
-                            break;
+                        case "Gemini": row.Gemini = value; break;
                         case "DeepSeek": row.DeepSeek = value; break;
                         case "WorkBuddy":
                             if (!work.IsDemo && !new WorkBuddyHistory(work).MatchesCodexFolder(id, value))

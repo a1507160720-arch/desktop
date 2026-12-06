@@ -95,7 +95,17 @@ namespace DailyWorkDesk
         internal static string WebUrlFor(CoordinationRoute route, string id, string provider)
         {
             var binding = BindingFor(route, id);
-            return binding == null ? null : NormalizeWebUrl(provider, provider == "Gemini" ? binding.Gemini : binding.DeepSeek);
+            if (binding == null) return null;
+            var target = NormalizeWebUrl(provider, provider == "Gemini" ? binding.Gemini : binding.DeepSeek);
+            if (provider != "Gemini" || target == null) return target;
+            return route.WorkRoutes.Any(pair => pair.Key != id && pair.Value != null &&
+                String.Equals(TryGeminiIdentity(pair.Value.Gemini), target, StringComparison.OrdinalIgnoreCase)) ? null : target;
+        }
+
+        private static string TryGeminiIdentity(string input)
+        {
+            try { return NormalizeWebUrl("Gemini", input); }
+            catch (InvalidDataException) { return null; }
         }
 
         internal static string NormalizeWebUrl(string provider, string value)
@@ -191,14 +201,15 @@ namespace DailyWorkDesk
             if (binding == null || String.IsNullOrWhiteSpace(provider == "Gemini" ? binding.Gemini : binding.DeepSeek)) return contact;
             try
             {
-                contact.Target = WebUrlFor(route, id, provider);
+                contact.Target = NormalizeWebUrl(provider, provider == "Gemini" ? binding.Gemini : binding.DeepSeek);
                 contact.Status = contact.Target == null ? "配置无效" : "已配置";
             }
             catch (InvalidDataException) { contact.Status = "配置无效"; }
             if (contact.Target != null)
             {
                 bool shared = route.WorkRoutes.Any(item => item.Key != id && item.Value != null &&
-                    String.Equals(contact.Target.TrimEnd('/'), ((provider == "Gemini" ? item.Value.Gemini : item.Value.DeepSeek) ?? "").Trim().TrimEnd('/'),
+                    String.Equals(contact.Target.TrimEnd('/'), (provider == "Gemini" ?
+                        TryGeminiIdentity(item.Value.Gemini) : (item.Value.DeepSeek ?? "").Trim().TrimEnd('/')),
                         StringComparison.OrdinalIgnoreCase));
                 contact.Dedicated = !shared;
                 if (shared) contact.Status = "与其他工作共用";

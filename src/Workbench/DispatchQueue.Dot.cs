@@ -12,6 +12,67 @@ namespace DailyWorkDesk
 {
     internal sealed partial class DispatchQueue
     {
+        internal const string DotChatWorkId = "workbench-dot-chat";
+        private const string DotChatRoot = "dot-direct-inbox";
+        private const string DotChatContext = SharedConversation.Envelope + "\n回复串：" + DotChatRoot;
+
+        private static bool IsDotChatEnvelope(string destination, string workId, string context)
+        {
+            return destination == DotDestination && workId == DotChatWorkId && context == DotChatContext;
+        }
+
+        internal static bool IsDotChatMessage(RequestItem item)
+        {
+            return item != null && IsDirectDotTask(item) &&
+                IsDotChatEnvelope(item.Destination, item.WorkId, item.SharedWorkContext);
+        }
+
+        internal RequestItem SendDotChat(string body, IList<RequestFileDraft> attachments)
+        {
+            if (work.IsDemo) throw new InvalidOperationException("演示版不向 Dot 投递。");
+            body = (body ?? "").Trim();
+            if ((body.Length == 0 && (attachments == null || attachments.Count == 0)) ||
+                body.Length > Coordination.AssistantBodyLimit)
+                throw new InvalidDataException("请输入文字或添加附件。");
+            return Publish(DotDestination, null, body.Length == 0 ? "发送附件" : SharedConversation.Abbreviate(body, 100),
+                body, DotChatWorkId, attachments, sharedWorkContext: DotChatContext);
+        }
+
+        internal object ReadDotChatInput(string id)
+        {
+            var request = DotTask(DotChatWorkId, id);
+            if (!IsDotChatMessage(request)) throw new InvalidDataException("该事项不属于内置 Dot 对话。");
+            return ReadDirectDotInput(request);
+        }
+
+        internal object ReadDotWorkInput(string workId, string id)
+        {
+            var request = DotTask(workId, id);
+            if (!IsWorkDotMessage(request)) throw new InvalidDataException("该事项不是发给此工作的 Dot 留言。");
+            return ReadDirectDotInput(request);
+        }
+
+        private object ReadDirectDotInput(RequestItem request)
+        {
+            return new { request.Id, request.WorkId, request.Body, request.State, request.CreatedAt,
+                Files = request.Attachments.Select(file => {
+                    if (!RequestAttachment.KeyPattern.IsMatch(file.StorageKey))
+                        throw new InvalidDataException("Dot 附件索引无效。");
+                    var path = Path.Combine(AttachmentFolder(request), Path.GetFileName(file.StorageKey));
+                    var info = new FileInfo(path);
+                    if (!info.Exists || info.Length != file.Bytes)
+                        throw new InvalidDataException("Dot 附件不存在或大小已变更。");
+                    return new { file.Name, file.Bytes, Path = path };
+                }).ToArray() };
+        }
+
+        private RequestItem NotifyAfterDirectDotEnqueue(RequestItem item, string assignmentKey)
+        {
+            if (!work.IsDemo && assignmentKey == null && IsDirectDotTask(item))
+                try { SlackDotWakeNotifier.Current.Notify(item.Id); } catch (Exception) { /* Saved requests never depend on notification. */ }
+            return item;
+        }
+
         private const string DotPrefix = "dot-task-";
         internal static string DotHash(string value)
         {
@@ -36,11 +97,20 @@ namespace DailyWorkDesk
             return Regex.IsMatch(id ?? "", @"\Awork-[0-9a-f]{32}\z");
         }
 
+        internal static bool IsWorkDotMessage(RequestItem item)
+        {
+            return item != null && item.Destination == DotDestination && IsDirectDotId(item.Id) &&
+                !String.IsNullOrWhiteSpace(item.WorkId) && item.WorkId != DotChatWorkId &&
+                String.IsNullOrEmpty(item.Target) &&
+                (String.IsNullOrEmpty(item.SharedWorkContext) ||
+                 SharedConversation.RecordedThreadRoot(item.SharedWorkContext) != null);
+        }
+
         private static bool IsDirectDotTask(RequestItem item)
         {
-            return item != null && item.Destination == DotDestination && item.WorkId != null &&
-                IsDirectDotId(item.Id) &&
-                SharedConversation.RecordedThreadRoot(item.SharedWorkContext) != null;
+            return IsWorkDotMessage(item) ||
+                (item != null && IsDirectDotId(item.Id) &&
+                 IsDotChatEnvelope(item.Destination, item.WorkId, item.SharedWorkContext));
         }
 
         private static bool IsDotTask(RequestItem item)
@@ -101,6 +171,13 @@ namespace DailyWorkDesk
             return GeminiUploadAuditBatch(task) != null;
         }
 
+        internal IEnumerable<string> IncompleteGeminiUploadAuditBatches(string workId)
+        {
+            return Read().Where(task => task.WorkId == workId &&
+                (task.State == Pending || task.State == "处理中" || task.State == "待验收"))
+                .Select(GeminiUploadAuditBatch).Where(batch => batch != null);
+        }
+
         internal void CompleteGeminiUploadAudit(string workId, string batch)
         {
             string id = DotExecutionId(workId, "gemini-upload." + batch);
@@ -114,9 +191,21 @@ namespace DailyWorkDesk
             });
         }
 
+        internal void ExpireUnsentGeminiUploadAudit(string workId, string batch)
+        {
+            string id = DotExecutionId(workId, "gemini-upload." + batch);
+            WithDotTaskLock(id, () => {
+                var task = Read().SingleOrDefault(r => r.Id == id && r.WorkId == workId && IsGeminiUploadAudit(r));
+                if (task == null || task.State == "完成" || task.State == "已取消") return false;
+                UpdateCore(id, "已取消", "附件投递超时，未获原页收件回执；原附件记录保留。");
+                return true;
+            });
+        }
+
         internal IEnumerable<object> PendingDotTasks(string workId)
         {
-            return Read().Where(r => IsDotTask(r) && r.State == Pending &&
+            var cutoff = PendingInbox.Read(work.DirectoryPath);
+            return Read().Where(r => IsDotTask(r) && r.State == Pending && PendingInbox.CanDispatch(cutoff, r) &&
                 (workId == null || workId == r.WorkId)).OrderBy(r => r.CreatedAt, StringComparer.Ordinal)
                 .Select(r => new { r.Id, r.WorkId, r.Title, r.CreatedAt, GeminiUploadBatch = GeminiUploadAuditBatch(r) });
         }
@@ -142,11 +231,13 @@ namespace DailyWorkDesk
             return WithDotTaskLock(id, () => {
                 var task = DotTask(workId, id);
                 if (IsGeminiUploadAudit(task))
-                    throw new InvalidDataException("此核对事项请按正文使用 --gemini-sidecar-upload-check。");
+                    throw new InvalidDataException("此核对事项请使用正文指定的附件回执核对命令。");
                 if (task.State == "已取消") throw new InvalidDataException("此 Dot 事项已取消。");
                 var history = requests.Events().Where(r => r.WorkId == id).ToList();
                 if (history.Any(r => r.EventId == claimId)) return task;
                 if (task.State != Pending) throw new InvalidDataException("此 Dot 事项已被领取。");
+                if (!PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), task))
+                    throw new InvalidDataException("此 Dot 事项早于待处理事项起点，已移出待领队列。");
                 var claim = history.Last();
                 claim.EventId = claimId;
                 claim.RecordedAt = WorkStore.Now.ToString("o", CultureInfo.InvariantCulture);
@@ -192,6 +283,32 @@ namespace DailyWorkDesk
             }
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
             return new Uri(dest).AbsoluteUri;
+        }
+
+        internal ImportResult RecordDotWorkProgress(string workId, string id, string token, string updateKey, string body)
+        {
+            if (!Regex.IsMatch(updateKey ?? "", @"\A[a-z0-9-]{1,64}\z") ||
+                String.IsNullOrWhiteSpace(body) || body.Length > 4000)
+                throw new InvalidDataException("请提供稳定的进度编号和有效的回复正文。");
+            var claimId = DotClaimId(id, token);
+            return WithDotTaskLock(id, () => {
+                var task = DotTask(workId, id);
+                if (!IsWorkDotMessage(task) || task.State != "处理中" ||
+                    !requests.Events().Any(r => r.WorkId == id && r.EventId == claimId))
+                    throw new InvalidDataException("仅当前领取者可以向同一工作原消息追加进度。");
+                var entry = new WorkEvent { EventId = "dot-progress-" + DotHash(id + "|" + updateKey),
+                    WorkId = workId, Project = DotDestination, Title = "Dot 工作进度", Status = "反馈",
+                    Source = "Dot 执行进度", Next = id, Note = body.Trim(),
+                    RecordedAt = WorkStore.Now.ToString("o", CultureInfo.InvariantCulture), Milestones = new List<string>() };
+                var prior = ReadFeedback(workId).SingleOrDefault(e => e.EventId == entry.EventId);
+                if (prior != null)
+                {
+                    if (prior.Next != id || prior.Note != entry.Note)
+                        throw new InvalidDataException("同一进度编号已记录不同内容。");
+                    return new ImportResult { Skipped = 1 };
+                }
+                return feedback.ImportEvent(entry, FeedbackValidator(true));
+            });
         }
 
         internal RequestItem FinishDotTask(string workId, string id, string token, string body, string path)

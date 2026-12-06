@@ -20,7 +20,7 @@ namespace DailyWorkDesk
             @"(?:gh[opusr]_|github_pat_|xox[baprs]-|sk[-_]|npm_)[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9])[A-Za-z0-9+/_.=-]{24,}(?![A-Za-z0-9])|" +
             @"https?://|codex://|[A-Za-z]:[\\/]|\\\\|@|\b[\w-]+\.(?:docx|xlsx|pdf|jsonl?|csv|txt|py|exe)\b",
             RegexOptions.IgnoreCase);
-        private static readonly Regex ResearchScope = new Regex(@"CLINES|临床|胰腺|肿瘤|医学|论文", RegexOptions.IgnoreCase);
+        private static readonly Regex ResearchScope = new Regex(@"临床|胰腺|肿瘤|医学|论文", RegexOptions.IgnoreCase);
         private static readonly Regex Outstanding = new Regex(@"仍(?:需|要|有|待|在)|尚未|未(?:完成|核验|验证|通过|交付|发送)|失败|中止|受阻|待(?:确认|验收|核对|验证)|等待|剩余|下一步", RegexOptions.IgnoreCase);
         private static readonly Regex ManualAcceptance = new Regex(@"(?:待|等候|等待|请|由|需要|须|必须|等).{0,12}(?:人工|用户|你|您|我).{0,10}(?:确认|复核|核对|验收|审批)|人工验收|手动确认", RegexOptions.IgnoreCase);
 

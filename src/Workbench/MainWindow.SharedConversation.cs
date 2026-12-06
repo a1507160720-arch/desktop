@@ -39,9 +39,29 @@ namespace DailyWorkDesk
         private Task<bool> _lastClipboardWrite = Task.FromResult(true);
         private HashSet<string> _expandedConversationAttachments = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> _expandedReplyBodies = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> _collapsedWorkBuddyReplies = new HashSet<string>(StringComparer.Ordinal);
         private Border threadComposerHost;
         private string _scrollToNewThreadReply;
         private double _threadPaneShare = 0.5, _threadEditorHeight = Double.NaN;
+        private ConversationViewport _conversationViewport;
+
+        private ConversationViewport RememberedConversationViewport()
+        {
+            if (_conversationViewport == null)
+            {
+                _conversationViewport = new ConversationViewport(_services.DataDirectory);
+                _threadPaneShare = _conversationViewport.WidthShare ?? 0.5;
+                _threadEditorHeight = _conversationViewport.EditorHeight ?? Double.NaN;
+            }
+            return _conversationViewport;
+        }
+
+        private void SaveConversationViewport()
+        {
+            try { RememberedConversationViewport().Save(); }
+            catch (IOException) { ShowBanner("未能保存对话布局。", true); }
+            catch (UnauthorizedAccessException) { ShowBanner("未能保存对话布局。", true); }
+        }
 
         private void PlacePrimaryComposer(Border host)
         {
@@ -90,7 +110,15 @@ namespace DailyWorkDesk
         private bool ShouldDeferServiceRefresh()
         {
             return !_lastClipboardWrite.IsCompleted || Stopwatch.GetTimestamp() - _lastWorkbenchInteraction < Stopwatch.Frequency / 4 ||
-                IsEditingConversation();
+                IsEditingConversation() || IsDraggingConversationViewport();
+        }
+
+        private static bool IsDraggingConversationViewport()
+        {
+            var thumb = Mouse.Captured as Thumb;
+            if (thumb == null) return false;
+            var action = AutomationProperties.GetName(thumb);
+            return action == "调整对话历史高度" || action == "调整对话栏宽度" || action == "调整输入框高度";
         }
 
         private async void ApplyPendingServiceRefresh(object sender, EventArgs e)
@@ -249,6 +277,7 @@ namespace DailyWorkDesk
                 _historyReplyModel = null;
                 _expandedConversationAttachments = new HashSet<string>(StringComparer.Ordinal);
                 _expandedReplyBodies.Clear();
+                _collapsedWorkBuddyReplies.Clear();
             }
 
             var projection = _preparedServiceConversation ?? ReadConversationProjection(work.WorkId);
@@ -351,9 +380,16 @@ namespace DailyWorkDesk
                 ResizeDirection = GridResizeDirection.Columns, ResizeBehavior = GridResizeBehavior.PreviousAndNext,
                 ToolTip = "拖动调整左右宽度", Visibility = Visibility.Collapsed };
             AutomationProperties.SetName(divider, "调整对话栏宽度");
-            divider.DragCompleted += delegate {
+            var rememberedViewport = RememberedConversationViewport();
+            divider.DragCompleted += (sender, e) => {
+                if (e.Canceled) return;
                 double available = questionColumn.ActualWidth + replyColumn.ActualWidth;
-                if (available > 0) _threadPaneShare = replyColumn.ActualWidth / available;
+                if (available > 0)
+                {
+                    _threadPaneShare = Math.Max(0.08, Math.Min(0.92, replyColumn.ActualWidth / available));
+                    rememberedViewport.WidthShare = _threadPaneShare;
+                    SaveConversationViewport();
+                }
             };
             Grid.SetColumn(divider, 1);
             columns.Children.Add(divider);
@@ -445,6 +481,12 @@ namespace DailyWorkDesk
                 _threadEditorHeight = threadComposer.Body.ActualHeight - e.VerticalChange;
                 adjustInputHeight();
             };
+            heightGrip.DragCompleted += (sender, e) => {
+                if (e.Canceled) return;
+                rememberedViewport.EditorHeight = Math.Max(0, Math.Min(290, threadComposer.Body.ActualHeight));
+                _threadEditorHeight = rememberedViewport.EditorHeight.Value;
+                SaveConversationViewport();
+            };
             sidebar.SizeChanged += delegate { adjustInputHeight(); };
             composer.Loaded += delegate {
                 adjustInputHeight();
@@ -511,6 +553,7 @@ namespace DailyWorkDesk
                 {
                     _expandedConversationAttachments = new HashSet<string>(StringComparer.Ordinal);
                     _expandedReplyBodies.Clear();
+                    _collapsedWorkBuddyReplies.Clear();
                 }
                 _conversationQuestionId = selected;
                 highlight();
@@ -537,7 +580,7 @@ namespace DailyWorkDesk
                     replyTitle.Text = thread.Question == null ? "独立回复" : "第 " + thread.Number +
                         (workBuddy ? " 条 · WorkBuddy" : thread.GeminiDiscussion ? " 条 · Gemini 讨论" : " 条 · 回复");
                     replyDetails.Text = (thread.Followups.Count == 0 ? "" : thread.Followups.Count + " 条追问 · ") +
-                        (thread.Replies.Count == 0 ? "暂无回复" : thread.Replies.Count + " 条回复");
+                        ConversationReplyCount(thread);
                     FillConversationReplies(thread, reference, replyContent);
                 }
                 if (threadComposerHost != null && (!replying || threadComposerHost != composer))
@@ -554,6 +597,9 @@ namespace DailyWorkDesk
                     string recipient = workBuddy ? WorkBuddyHistory.Provider :
                         recent != null && DispatchQueue.Destinations.Contains(recent.Author) ? recent.Author : thread.Question.Recipient;
                     ActivateHandoffDraft(threadComposer, work, thread.Question.Id, thread.GeminiDiscussion ? "Gemini" : recipient);
+                    threadComposer.HasCurrentMessageImage = thread.Question.Id.EndsWith(":request", StringComparison.Ordinal) &&
+                        thread.Question.Files != null && thread.Question.Files.Length == 1 &&
+                        String.Equals(Path.GetExtension(thread.Question.Files[0]), ".png", StringComparison.OrdinalIgnoreCase);
                     threadComposer.SentHistory = sentHistory;
                     if (threadComposerHost == null)
                     {
@@ -892,7 +938,8 @@ namespace DailyWorkDesk
             bool delegated = message.DelegatedBy != null;
             bool codexReturn = message.IsCodexGeminiReturn;
             if (codexReturn) line.Children.Add(ConversationIcon("Codex", 17));
-            if (delegated) line.Children.Add(BuildCodexDelegationBadge());
+            if (message.DelegatedBy == "Codex") line.Children.Add(BuildCodexDelegationBadge());
+            if (message.IsWorkBuddyGeminiUpload) line.Children.Add(ConversationIcon(WorkBuddyHistory.Provider, 17));
             var author = FollowCompact(turnLabel ?? (delegated ? "发给 Gemini" : "你 · 追问"), 12, "#1D4ED8");
             author.FontWeight = FontWeights.SemiBold;
             author.Margin = new Thickness(delegated ? 6 : 0, 0, 8, 0);
@@ -927,7 +974,9 @@ namespace DailyWorkDesk
                 if (message.ImageCount > 0) recorded.Add(message.ImageCount + " 张内嵌图片");
                 body.Children.Add(FollowText("Gemini 原页记录 · " + String.Join("、", recorded), "#475569"));
             }
-            if (!hasReply || message.DeliveryDetail == SharedConversation.GeminiReplyWithoutAttachmentReceipt)
+            if (message.WorkBuddyGenerating)
+                body.Children.Add(FollowCompact("WorkBuddy · 生成中", 11.5, "#1D4ED8"));
+            else if (!hasReply || message.DeliveryDetail == SharedConversation.GeminiReplyWithoutAttachmentReceipt)
             {
                 bool blocked = message.DeliveryState == Coordination.AssistantBlocked || message.DeliveryState == "受阻";
                 string state = blocked ? "受阻" : message.DeliveryState == Coordination.Unknown ? "投递待核对" :
@@ -972,7 +1021,8 @@ namespace DailyWorkDesk
             button.Margin = new Thickness(0, 0, 0, 7);
             var content = new StackPanel();
             var top = new WrapPanel();
-            var author = FollowCompact(message.ListenerNotice ? "工作台旁听" : message.SidecarTurn ? "Codex → Gemini" : thread.GeminiDiscussion ? "你 → Gemini" : "用户", 12, "#0F172A");
+            var author = FollowCompact(message.ListenerNotice ? "工作台旁听" : message.IsWorkBuddyGeminiUpload ? "WorkBuddy → Gemini" :
+                message.SidecarTurn ? "Codex → Gemini" : thread.GeminiDiscussion ? "你 → Gemini" : "用户", 12, "#0F172A");
             author.FontWeight = FontWeights.SemiBold;
             author.Margin = new Thickness(0, 0, 8, 0);
             top.Children.Add(author);
@@ -993,17 +1043,20 @@ namespace DailyWorkDesk
             if (models.Count == 0 && message.Recipient != null) models.Add(message.Recipient);
             foreach (var model in models)
                 footer.Children.Add(ConversationIcon(model, 16));
-            string count = thread.Replies.Count == 0 ? "暂无回复" : thread.Replies.Count + " 条回复";
+            string count = ConversationReplyCount(thread);
             if (delegated && geminiReplied) count += " · Gemini 已回复";
-            int userFollowups = thread.Followups.Count(messageRow => messageRow.DelegatedBy == null && !messageRow.SidecarTurn);
-            int returns = thread.Followups.Count(m => m.SidecarTurn);
+            int userFollowups = thread.Followups.Count(messageRow => messageRow.DelegatedBy == null &&
+                !messageRow.SidecarTurn && !messageRow.WorkBuddyDesignReview && messageRow.WorkBuddyAssignmentAuthor == null);
+            int returns = thread.Followups.Count(m => m.SidecarTurn && !m.IsWorkBuddyGeminiUpload);
             if (returns != 0) count += " · " + returns + " 次 Codex 回传";
+            int buddyUploads = thread.Followups.Count(m => m.IsWorkBuddyGeminiUpload);
+            if (buddyUploads != 0) count += " · " + buddyUploads + " 次 WorkBuddy 发附件";
             if (userFollowups != 0) count = userFollowups + " 条追问 · " + count;
             var link = FollowCompact(count, 12, thread.Replies.Count == 0 ? "#64748B" : "#1D4ED8");
             link.FontWeight = FontWeights.SemiBold;
             link.VerticalAlignment = VerticalAlignment.Center;
             footer.Children.Add(link);
-            if (delegated)
+            if (thread.Followups.Any(messageRow => messageRow.DelegatedBy == "Codex"))
             {
                 var badge = BuildCodexDelegationBadge();
                 badge.Margin = new Thickness(7, 0, 0, 0);
@@ -1021,8 +1074,9 @@ namespace DailyWorkDesk
                 var events = thread.DiscussionOrder();
                 if (events.Count != 0)
                 {
-                    var speakers = events.Select(m => m.SidecarTurn || m.DelegatedBy == "Codex" ? "Codex" :
-                        m.Author == "用户" ? "你" : m.Author).ToList();
+                    var speakers = events.Select(m => m.IsWorkBuddyGeminiUpload ? WorkBuddyHistory.Provider :
+                        m.SidecarTurn || m.DelegatedBy == "Codex" || m.WorkBuddyDesignReview ? "Codex" :
+                        m.WorkBuddyAssignmentAuthor == "用户" ? "你" : m.WorkBuddyAssignmentAuthor ?? (m.Author == "用户" ? "你" : m.Author)).ToList();
                     var flow = FollowCompact(String.Join(" → ", speakers.Count <= 5 ? speakers.ToArray() :
                         speakers.Take(2).Concat(new[] { "…" }).Concat(speakers.Skip(speakers.Count - 2)).ToArray()), 12, "#334155");
                     flow.ToolTip = String.Join(" → ", speakers);
@@ -1033,6 +1087,12 @@ namespace DailyWorkDesk
             AutomationProperties.SetName(button, "打开第 " + thread.Number + " 条问题 · " +
                 SharedConversation.Abbreviate(ConversationQuestionText(message), 76) + " · " + count + (delegated ? " · Codex 代发" : ""));
             return button;
+        }
+
+        private static string ConversationReplyCount(ConversationThread thread)
+        {
+            if (thread.Replies.Count == 0) return thread.WorkBuddyGenerating ? "WorkBuddy · 生成中" : "暂无回复";
+            return thread.Replies.Count + " 条回复" + (thread.WorkBuddyGenerating ? " · WorkBuddy 生成中" : "");
         }
 
         private static Viewbox ConversationIcon(string model, double size)
@@ -1057,9 +1117,10 @@ namespace DailyWorkDesk
             if (thread.Question != null)
             {
                 var quoted = reference(thread.Question);
-                if (thread.Question.IsCodexGeminiReturn)
+                if (thread.Question.IsCodexGeminiReturn || thread.Question.IsWorkBuddyGeminiUpload)
                 {
-                    target.Children.Add(AlignConversationBubble(BuildThreadQuestion(thread.Question, true, "Codex 回传给 Gemini"), true));
+                    string returnLabel = thread.Question.IsWorkBuddyGeminiUpload ? "WorkBuddy → Gemini · 发送附件" : "Codex 回传给 Gemini";
+                    target.Children.Add(AlignConversationBubble(BuildThreadQuestion(thread.Question, true, returnLabel), true));
                     if (quoted != null) target.Children.Add(BuildConversationReference(quoted));
                 }
                 else
@@ -1077,6 +1138,8 @@ namespace DailyWorkDesk
                     var questionPreview = ConversationSelectableText(ConversationQuestionText(thread.Question), "原问题正文");
                     questionPreview.Margin = new Thickness(0, 0, 0, 5);
                     question.Children.Add(questionPreview);
+                    if (thread.Question.WorkBuddyGenerating)
+                        question.Children.Add(FollowCompact("WorkBuddy · 生成中", 11.5, "#1D4ED8"));
                     AddConversationDisplayFiles(question, thread.Question.DisplayFiles, "已发给 Gemini");
                     if (thread.Question.Files != null && thread.Question.Files.Length > 0)
                         question.Children.Add(BuildConversationAttachments(thread.Question, () => BuildResultFiles(thread.Question.Files, 3, true)));
@@ -1088,7 +1151,7 @@ namespace DailyWorkDesk
             }
             if (thread.Replies.Count == 0 && thread.Followups.Count == 0)
             {
-                target.Children.Add(MakeEmptyTip("这条问题暂无模型回复。"));
+                if (!thread.WorkBuddyGenerating) target.Children.Add(MakeEmptyTip("这条问题暂无模型回复。"));
                 return;
             }
             Func<ConversationMessage, bool> matchesModel = reply => _conversationReplyFilter == "全部" || reply.Author == _conversationReplyFilter;
@@ -1108,12 +1171,16 @@ namespace DailyWorkDesk
                 string number = (i + 1).ToString("00") + " · ";
                 if (row.Author == "用户")
                 {
-                    string label = row.SidecarTurn ? "Codex 回传给 Gemini" :
+                    string label = row.WorkBuddyDesignReview ? "Codex → WorkBuddy · 设计复核" :
+                        row.WorkBuddyAssignmentAuthor != null ? (row.WorkBuddyAssignmentAuthor == "用户" ? "你" : row.WorkBuddyAssignmentAuthor) + " → WorkBuddy · 委派" :
+                        row.IsWorkBuddyGeminiUpload ? "WorkBuddy → Gemini · 发送附件" :
+                        row.SidecarTurn ? "Codex 回传给 Gemini" :
                         row.DelegatedBy == "Codex" ? "Codex → Gemini" :
                         row.Recipient == "Codex" || (row.Thread ?? "").StartsWith("codex://", StringComparison.OrdinalIgnoreCase)
                             ? "你 · 追问 Codex" : "你 · 追问";
                     var question = BuildThreadQuestion(row, answered.Contains(row.Id), number + label);
-                    target.Children.Add(AlignConversationBubble(question, row.IsCodexGeminiReturn));
+                    target.Children.Add(AlignConversationBubble(question, row.IsCodexGeminiReturn || row.IsWorkBuddyGeminiUpload || row.WorkBuddyDesignReview ||
+                        (row.WorkBuddyAssignmentAuthor != null && row.WorkBuddyAssignmentAuthor != "用户")));
                 }
                 else if (matchesModel(row))
                 {
@@ -1212,7 +1279,9 @@ namespace DailyWorkDesk
             if (!String.IsNullOrWhiteSpace(markdown))
                 replyBody = full ? (UIElement)ConversationMarkdownBody(markdown, message.Author, "回复正文", out renderBody, originalMarkdown) :
                     ConversationSelectableText(SharedConversation.Abbreviate(display.Text, 168), "回复正文");
-            var disclosure = full && replyBody != null ? BuildReplyBodyDisclosure(message.Id, replyBody, renderBody) : null;
+            bool workBuddy = message.Author == WorkBuddyHistory.Provider;
+            string disclosureKey = workBuddy && !String.IsNullOrEmpty(message.QuestionId) ? message.QuestionId : message.Id;
+            var disclosure = full && replyBody != null ? BuildReplyBodyDisclosure(disclosureKey, replyBody, renderBody, workBuddy) : null;
             body.Children.Add(full ? BuildConversationCardHeader(identity, message, disclosure) : (UIElement)identity);
             if (full && (message.Author == "Gemini" || message.Author == "Codex")) AddDotSummary(body, _conversationViewWork, message);
             if (replyBody != null) body.Children.Add(replyBody);
@@ -1341,7 +1410,7 @@ namespace DailyWorkDesk
             return button;
         }
 
-        private Button BuildReplyBodyDisclosure(string replyId, UIElement replyBody, Action renderBody)
+        private Button BuildReplyBodyDisclosure(string replyId, UIElement replyBody, Action renderBody, bool expandedByDefault = false)
         {
             var button = MakeActionButton("", "#FFFFFF", "#475569", "#CBD5E1");
             button.Width = 26;
@@ -1353,7 +1422,9 @@ namespace DailyWorkDesk
                 Fill = SystemParameters.HighContrast ? SystemColors.ControlTextBrush : button.Foreground,
                 IsHitTestVisible = false };
             button.Content = triangle;
-            bool collapsed = !_expandedReplyBodies.Contains(replyId);
+            var overrides = expandedByDefault ? _collapsedWorkBuddyReplies : _expandedReplyBodies;
+            bool collapsedByDefault = !expandedByDefault;
+            bool collapsed = overrides.Contains(replyId) ? !collapsedByDefault : collapsedByDefault;
             Action update = delegate {
                 if (!collapsed) renderBody();
                 replyBody.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
@@ -1367,8 +1438,8 @@ namespace DailyWorkDesk
                 collapsed = !collapsed;
                 if (replyId != null)
                 {
-                    if (collapsed) _expandedReplyBodies.Remove(replyId);
-                    else _expandedReplyBodies.Add(replyId);
+                    if (collapsed == collapsedByDefault) overrides.Remove(replyId);
+                    else overrides.Add(replyId);
                 }
                 update();
             };
@@ -1705,6 +1776,7 @@ namespace DailyWorkDesk
             {
                 var binding = _services.Conversation.Binding(work.WorkId);
                 var body = new StackPanel();
+                body.Children.Add(BuildWorkListeningSettings(work.WorkId));
                 var enable = MakeActionButton("启用本工作后台归集", "#EFF6FF", "#1D4ED8", "#CBD5E1");
                 enable.HorizontalAlignment = HorizontalAlignment.Left;
                 enable.Click += delegate {
@@ -1723,23 +1795,39 @@ namespace DailyWorkDesk
                 if (!_services.UsesDemoData && _services.Coordination.WebUrlFor(work.WorkId, "Gemini") != null)
                 {
                     var target = _services.Coordination.WebUrlFor(work.WorkId, "Gemini");
-                    bool preferDaily = _services.Conversation.PrefersDailyGemini(work.WorkId, target);
-                    var route = FollowText(preferDaily ? "本工作使用日常 Chrome。" : "本工作使用工作台默认的 Gemini 浏览器。");
-                    var toggleRoute = MakeActionButton(preferDaily ? "恢复默认浏览器" : "本工作改用日常 Chrome",
-                        "#EFF6FF", "#1D4ED8", "#CBD5E1");
-                    toggleRoute.HorizontalAlignment = HorizontalAlignment.Left;
-                    toggleRoute.Click += delegate {
+                    string[] browserChoices = { "跟随全局默认", "日常 Chrome", "专用 Chrome" };
+                    var routeChoice = _services.Conversation.GeminiBrowserRouteOverride(work.WorkId, target);
+                    int savedRoute = routeChoice == true ? 1 : routeChoice == false ? 2 : 0;
+                    var routeGrid = NewModelGrid();
+                    var browser = ModelChoice(routeGrid, "本工作使用的 Gemini 浏览器", browserChoices, browserChoices[savedRoute]);
+                    var route = FollowText("");
+                    Action showEffectiveBrowser = delegate {
+                        var actual = _services.Conversation.PrefersDailyGemini(work.WorkId, target) ? browserChoices[1] : browserChoices[2];
+                        route.Text = savedRoute == 0 ? "跟随全局默认 · " + actual : "本工作已指定 · " + actual;
+                    };
+                    showEffectiveBrowser();
+                    browser.SelectionChanged += async delegate {
+                        var selected = browser.SelectedIndex;
+                        if (selected < 0 || selected == savedRoute) return;
+                        browser.IsEnabled = false;
                         try
                         {
-                            _services.Conversation.SetGeminiBrowserRoute(work.WorkId, !preferDaily);
-                            preferDaily = !preferDaily;
-                            route.Text = preferDaily ? "本工作使用日常 Chrome。" : "本工作使用工作台默认的 Gemini 浏览器。";
-                            toggleRoute.Content = preferDaily ? "恢复默认浏览器" : "本工作改用日常 Chrome";
+                            if (_services.Coordination.WebUrlFor(work.WorkId, "Gemini") != target)
+                                throw new InvalidDataException("Gemini 绑定有变化，请重新打开归集设置。");
+                            await Task.Run(() => _services.Conversation.SetGeminiBrowserRoute(work.WorkId,
+                                selected == 0 ? (bool?)null : selected == 1));
+                            savedRoute = selected;
+                            showEffectiveBrowser();
                         }
-                        catch (Exception error) { ShowBanner(error.Message, true); }
+                        catch (Exception error)
+                        {
+                            browser.SelectedIndex = savedRoute;
+                            ShowBanner(error.Message, true);
+                        }
+                        finally { browser.IsEnabled = true; }
                     };
+                    body.Children.Add(routeGrid);
                     body.Children.Add(route);
-                    body.Children.Add(toggleRoute);
                     bool dailyBackup = !_services.UsesMemberChrome;
                     var connect = MakeActionButton(dailyBackup ? "连接日常 Chrome" : "连接 Gemini 浏览器", "#EFF6FF", "#1D4ED8", "#CBD5E1");
                     connect.HorizontalAlignment = HorizontalAlignment.Left;

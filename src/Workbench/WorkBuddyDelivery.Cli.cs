@@ -16,72 +16,299 @@ namespace DailyWorkDesk
     internal sealed partial class WorkBuddyDelivery
     {
         private const string ClaimPrefix = "WorkBuddy 领取编号 ";
+        private const string CliSendPrepared = "WorkBuddy 命令行准备发送 · ";
+        private const string CliSendStarted = "WorkBuddy 命令行开始发送 · ";
+        private const string CliOutcomeMarker = " · CLI 结束：";
+        private const string CliSuccessfulTerminal = " · CLI 已成功终止";
+        private const string CliReplyBaseline = " · 已见回复：";
+        private const string CliProbing = "正在核对 WorkBuddy CLI 可用性，正文尚未投递。";
         private static readonly Regex RequestIdPattern = new Regex(@"\A[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}\z");
-        private static readonly string[] ProcessEnvironment = { "Path", "SystemRoot", "windir", "SystemDrive",
-            "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH",
-            "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS", "COMSPEC", "PATHEXT", "ProgramFiles",
-            "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "PUBLIC", "LANG", "LC_ALL" };
 
         private DateTimeOffset verifiedUntil, probeAfter;
-        private string probeStatus;
+        private string probeStatus, verifiedOptions;
+        private readonly object probeLock = new object();
+        private bool probePending;
 
-        private bool Ready(string node, string cli, CancellationToken stop)
+        internal bool ProbePending { get { lock (probeLock) return probePending; } }
+        internal string ProbeStatus { get { lock (probeLock) return probeStatus; } }
+
+        // Cache identity includes model+permission AND the auth source+fingerprint. Changing
+        // credentials or switching providers invalidates the probe, so a stale "verified"
+        // result can never skip auth injection on the next real delivery.
+        private string ProbeStamp(WorkBuddyOptions options)
         {
-            var now = DateTimeOffset.UtcNow;
-            if (now < verifiedUntil) return true;
-            if (now < probeAfter) return false;
-            string folder = Path.Combine(work.DirectoryPath, "workbuddy-probe", "DailyWorkDesk.WorkBuddy." + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
-            CliReply proof;
-            string token = "DWD_WB_" + Guid.NewGuid().ToString("N");
+            string stamp = options.Stamp;
             try
             {
-                proof = Execute(node, cli, folder, null, NewRequestId(), "Reply with only " + token + ".", stop, TimeSpan.FromSeconds(75));
+                var runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+                var auth = WorkBuddyRuntime.AuthProvider(runtime).Resolve(runtime);
+                stamp += " · " + (auth.Source ?? "-") + " · " + (auth.Fingerprint ?? "-");
             }
-            finally
+            catch (IOException) { stamp += " · auth_unreadable"; }
+            catch (InvalidDataException) { stamp += " · auth_invalid"; }
+            catch (UnauthorizedAccessException) { stamp += " · auth_denied"; }
+            return stamp;
+        }
+
+        private bool Ready(string node, string cli, WorkBuddyOptions options, CancellationToken stop)
+        {
+            string stamp = ProbeStamp(options);
+            lock (probeLock)
             {
-                // Never remove outputs written by the native client or the user.
-                try { Directory.Delete(folder, false); } catch (IOException) { }
+                if (verifiedOptions != stamp)
+                {
+                    verifiedOptions = stamp;
+                    verifiedUntil = probeAfter = DateTimeOffset.MinValue;
+                }
+                var now = DateTimeOffset.UtcNow;
+                if (now < verifiedUntil) return true;
+                if (now < probeAfter || probePending) return false;
+                probePending = true;
+                probeStatus = CliProbing;
             }
-            if (proof.Success && (proof.Text ?? "").Trim() == token)
-            {
-                verifiedUntil = now.AddMinutes(15);
-                return true;
-            }
-            probeAfter = now.AddMinutes(2);
-            probeStatus = proof.NeedsLogin ? "等待 WorkBuddy 命令行登录。正文尚未发出。" :
-                "WorkBuddy CLI 预检未通过。正文尚未发出。";
+            StartProbe(node, cli, options, stop, stamp);
             return false;
         }
 
-        private void Submit(RequestItem item, string node, string cli, string folder, string path, string id, CancellationToken stop)
+        // The probe used to block the whole delivery loop for up to 75 seconds. It now runs on
+        // its own task; pending items keep their truthful "awaiting CLI check" receipt meanwhile.
+        private void StartProbe(string node, string cli, WorkBuddyOptions options, CancellationToken stop, string stamp)
+        {
+            try
+            {
+                Task.Factory.StartNew(() => {
+                    string folder = Path.Combine(work.DirectoryPath, "workbuddy-probe", "DailyWorkDesk.WorkBuddy." + Guid.NewGuid().ToString("N"));
+                    CliReply proof = null;
+                    string probeException = null;
+                    string token = "DWD_WB_" + Guid.NewGuid().ToString("N");
+                    try
+                    {
+                        Directory.CreateDirectory(folder);
+                        proof = Execute(node, cli, folder, null, NewRequestId(), "Reply with only " + token + ".", options, stop, TimeSpan.FromSeconds(75));
+                    }
+                    catch (Exception error)
+                    {
+                        // Any exception must surface as a white-box event. A null proof with no
+                        // exception detail makes CLI availability invisible and is not actionable.
+                        probeException = error.GetType().Name;
+                        WorkBuddyRuntime.Record(work.DirectoryPath, "probe_exception", probeException + ": " + error.Message);
+                        Program.LogRuntimeFailure(error);
+                    }
+                    finally
+                    {
+                        // Never remove outputs written by the native client or the user.
+                        try { Directory.Delete(folder, false); } catch (IOException) { }
+                        lock (probeLock)
+                        {
+                            probePending = false;
+                            // A newer stamp means settings changed mid-probe; discard this result
+                            // instead of caching it against the wrong configuration.
+                            if (verifiedOptions == stamp)
+                            {
+                                bool ok = proof != null && proof.Success && (proof.Text ?? "").Trim() == token;
+                                int valid = 15, retry = 2;
+                                try
+                                {
+                                    var runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+                                    valid = runtime.ValidMinutes;
+                                    retry = runtime.RetryMinutes;
+                                    if (ok) WorkBuddyRuntime.Record(work.DirectoryPath, "probe_ok",
+                                        "CLI 预检通过，凭据来源 " + WorkBuddyRuntime.AuthProvider(runtime).Resolve(runtime).Source);
+                                }
+                                catch (Exception error)
+                                {
+                                    // Never leave the loop stuck on "checking" when settings break.
+                                    ok = false;
+                                    WorkBuddyRuntime.Record(work.DirectoryPath, "probe_error", error.GetType().Name);
+                                }
+                                if (ok)
+                                {
+                                    verifiedUntil = DateTimeOffset.UtcNow.AddMinutes(valid);
+                                    probeStatus = null;
+                                }
+                                else
+                                {
+                                    if (proof != null && proof.NeedsLogin) verifiedUntil = DateTimeOffset.MinValue;
+                                    var now = DateTimeOffset.UtcNow;
+                                    probeAfter = now.AddMinutes(retry);
+                                    string failure = proof == null ? "预检未完成" :
+                                        proof.NeedsLogin ? "鉴权失败" : "预检未通过";
+                                    if (proof == null && probeException != null) failure += " · 异常 " + probeException;
+                                    if (proof != null) failure += " · " + (proof.Diagnostic ?? "");
+                                    WorkBuddyRuntime.Record(work.DirectoryPath, "probe_failed", failure);
+                                    probeStatus = proof == null ? "WorkBuddy CLI 预检未完成。正文尚未发出。" :
+                                        proof.NeedsLogin ? "等待 WorkBuddy 命令行登录。正文尚未发出。" :
+                                        "WorkBuddy CLI 预检未通过。正文尚未发出。";
+                                    if (proof == null && probeException != null) probeStatus += "异常 " + probeException + "。";
+                                    if (proof != null) probeStatus += proof.Diagnostic;
+                                }
+                            }
+                        }
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+            catch
+            {
+                lock (probeLock) probePending = false;
+                throw;
+            }
+        }
+
+        private void Submit(RequestItem item, string node, string cli, string folder, string path, string id,
+            WorkBuddyOptions options, CancellationToken stop)
         {
             var claimed = queue.Read().Single(entry => entry.Id == item.Id);
-            CliReply reply = Execute(node, cli, folder, WorkBindings.WorkBuddyId(item.Target), id, item.Body, stop, TimeSpan.FromMinutes(15));
-            string native = CheckNative(path, item.Target, folder, id);
+            bool trackSend = SharedConversation.IsWorkBuddyFlagAssignment(item);
+            if (trackSend && (claimed.WorkBuddyClaim != id ||
+                !queue.AdvanceWorkBuddy(claimed, "处理中", CliSendCheckpoint(id, false)))) return;
+            if (trackSend) claimed = queue.Read().Single(entry => entry.Id == item.Id);
+            string hold = AssignmentHold(claimed);
+            if (hold != null)
+            {
+                queue.AdvanceWorkBuddy(claimed, "受阻", hold + " 本次领取未发送。");
+                return;
+            }
+            string native = null;
+            Action reconcileReceipt = () => {
+                // Cross-conversation observation runs on every tick, even after this message
+                // already has its native receipt. Otherwise the early return below would stop
+                // promoting other conversations for the whole time this CLI stays blocked.
+                ObserveWaitingCli(item);
+                if (native != null) return;
+                try { native = CheckNative(path, item.Target, folder, id); }
+                catch (IOException) { return; }
+                if (native != null && queue.AdvanceWorkBuddy(claimed, "处理中", NativePrefix + native + DeliveredAwaitingReply))
+                    claimed = queue.Read().Single(entry => entry.Id == item.Id);
+            };
+            bool textOnly = IsAutomaticAssignment(item) &&
+                !new SharedConversation(work, new Coordination(work), queue).WorkBuddyAssignmentUsesExistingTools(item);
+            string body = AssignmentBody(item, textOnly);
+            var images = new List<Dictionary<string, object>>();
+            if (item.Attachments != null && item.Attachments.Count > 0)
+            {
+                string attachmentFolder = queue.AttachmentFolder(item);
+                var documents = new List<string>();
+                foreach (var attachment in item.Attachments)
+                {
+                    if (trackSend)
+                    {
+                        byte[] bytes;
+                        try { bytes = WorkBuddyAttachmentHandoff.ReadSelectedPng(queue, item, attachment); }
+                        catch (Exception ex)
+                        {
+                            if (!(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)) throw;
+                            queue.AdvanceWorkBuddy(claimed, "受阻", "本轮截图无法读取，本次未发送。");
+                            return;
+                        }
+                        images.Add(new Dictionary<string, object> {
+                            { "type", "image" }, { "source", new Dictionary<string, object> {
+                                { "type", "base64" }, { "media_type", "image/png" }, { "data", Convert.ToBase64String(bytes) } } } });
+                        continue;
+                    }
+                    string attachmentPath = RequestAttachment.KeyPattern.IsMatch(attachment.StorageKey) ?
+                        Path.Combine(attachmentFolder, Path.GetFileName(attachment.StorageKey)) : null;
+                    if (attachmentPath == null || !File.Exists(attachmentPath))
+                    {
+                        // Surface the missing file instead of silently dropping the attachment.
+                        body += "\n【附件未能随本条投递：" + attachment.Name + "（留存副本缺失）】";
+                        continue;
+                    }
+                    string mime = ImageMime(attachmentPath);
+                    // base64 inflates bytes by ~4/3 and the JSON serializer caps at 8 MB; keep headroom.
+                    if (mime == null || attachment.Bytes > 4500 * 1024)
+                    {
+                        documents.Add(attachment.Name + "：" + attachmentPath);
+                        continue;
+                    }
+                    try
+                    {
+                        images.Add(new Dictionary<string, object> {
+                            { "type", "image" },
+                            { "source", new Dictionary<string, object> {
+                                { "type", "base64" }, { "media_type", mime },
+                                { "data", Convert.ToBase64String(File.ReadAllBytes(attachmentPath)) } } }
+                        });
+                    }
+                    catch (IOException) { documents.Add(attachment.Name + "：" + attachmentPath); }
+                    catch (UnauthorizedAccessException) { documents.Add(attachment.Name + "：" + attachmentPath); }
+                }
+                if (documents.Count > 0)
+                    body += "\n\n--- 工作台附件（本机文件，请用 Read 工具读取）---\n" + String.Join("\n", documents);
+            }
+            string outbound;
+            if (!TryBuildOutbound(item, body, out outbound))
+            {
+                queue.AdvanceWorkBuddy(claimed, "受阻", IsAutomaticAssignment(item) ? AssignmentTooLong : WorkflowTooLong);
+                return;
+            }
+            if (!ReviewDeliveryAllowed(item))
+            {
+                queue.AdvanceWorkBuddy(claimed, "受阻", DesignReviewPermissionChanged);
+                return;
+            }
+            hold = AssignmentHold(claimed);
+            if (hold != null)
+            {
+                queue.AdvanceWorkBuddy(claimed, "受阻", hold + " 本次领取未发送。");
+                return;
+            }
+            Func<bool> beginSend = null;
+            if (trackSend)
+                beginSend = () => {
+                    if (!queue.AdvanceWorkBuddy(claimed, "处理中", CliSendCheckpoint(id, true)))
+                        return false;
+                    claimed = queue.Read().Single(entry => entry.Id == item.Id);
+                    return true;
+                };
+            CliReply reply = Execute(node, cli, folder, WorkBindings.WorkBuddyId(item.Target), id, outbound, options, stop,
+                TimeSpan.FromMinutes(15), reconcileReceipt, images, textOnly: textOnly, beginSend: beginSend);
+            reconcileReceipt();
             if (reply.NeedsLogin)
             {
-                verifiedUntil = DateTimeOffset.MinValue;
-                probeAfter = DateTimeOffset.MinValue;
+                lock (probeLock)
+                {
+                    verifiedUntil = DateTimeOffset.MinValue;
+                    probeAfter = DateTimeOffset.MinValue;
+                }
             }
 
-            var rows = native == null ? null : WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), folder);
-            bool answered = rows != null && rows.Any(row => row.QuestionId == native && row.Author == WorkBuddyHistory.Provider &&
-                (row.WorkBuddyEffectiveModel == Model || row.WorkBuddyEffectiveModel == "hy4"));
-            if (native != null && reply.Success && answered)
-                queue.AdvanceWorkBuddy(claimed, "待验收", NativePrefix + native + "，Hy4 回复已核对。");
-            else if (native != null && reply.Finished)
-                queue.AdvanceWorkBuddy(claimed, "受阻", NativePrefix + native +
-                    (reply.NeedsLogin ? "，命令行登录失效，本轮未完成。" : "，本轮执行失败，请查看原对话。"));
+            if (native == null)
+            {
+                queue.AdvanceWorkBuddy(claimed, "受阻", UnknownPrefix + "，请核查原对话。" + reply.Diagnostic);
+                return;
+            }
+            var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), folder);
+            // A visible model reply is the source of truth for delivery, not the CLI exit code.
+            // A timed-out or killed CLI may still have completed the turn on the original page.
+            if (HasModelReply(rows, native, options))
+                queue.AdvanceWorkBuddy(claimed, "待验收", NativePrefix + native + "，" + options.ModelLabel + " 回复已核对（原页回复为准）。");
             else
-                queue.AdvanceWorkBuddy(claimed, "受阻", UnknownPrefix + (native == null ?
-                    "，请核查原对话。" : "。 " + NativePrefix + native));
+            {
+                // A native receipt already proves the message reached the original conversation.
+                // CLI failures after that point are transport noise, not a delivery failure;
+                // keep the ticket observable so a late model reply can still be verified.
+                queue.AdvanceWorkBuddy(claimed, "处理中", NativePrefix + native + DeliveredAwaitingReply +
+                    " 命令行后续状态不改变已送达事实。" + reply.Diagnostic + CliReplyBaseline + ModelReplyBaseline(rows, native, options));
+            }
+        }
+
+        private static string ModelReplyBaseline(List<ConversationMessage> rows, string native, WorkBuddyOptions options)
+        {
+            var reply = rows == null ? null : rows.LastOrDefault(row => row.QuestionId == native &&
+                row.Author == WorkBuddyHistory.Provider && options.MatchesModel(row.WorkBuddyEffectiveModel));
+            // Only a digest of the native reply identity enters diagnostics, never model text.
+            return reply == null ? "none" : DispatchQueue.DotHash(reply.Id);
         }
 
         internal static string CheckNative(string path, string target, string folder, string requestId)
         {
             if (path == null || requestId == null || !File.Exists(path)) return null;
             var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(target), folder);
+            return NativeForRequest(rows, requestId);
+        }
+
+        private static string NativeForRequest(List<ConversationMessage> rows, string requestId)
+        {
             if (rows == null) return null;
             var ids = rows.Where(row => row.Author == "用户" && row.WorkBuddyRequestId == requestId)
                 .Select(row => row.Id).Distinct().Take(2).ToArray();
@@ -89,11 +316,36 @@ namespace DailyWorkDesk
             return ids.Length == 1 && Guid.TryParseExact(ids[0], "D", out value) ? value.ToString("D") : null;
         }
 
+        private static bool HasModelReply(List<ConversationMessage> rows, string native, WorkBuddyOptions options)
+        {
+            return rows != null && rows.Any(row => row.QuestionId == native && row.Author == WorkBuddyHistory.Provider &&
+                options.MatchesModel(row.WorkBuddyEffectiveModel));
+        }
+
+        internal static WorkBuddyOptions ClaimOptions(string receipt, string legacyPermission)
+        {
+            int bodyMarker = receipt.IndexOf(DesktopBodyHashPrefix, StringComparison.Ordinal);
+            if (bodyMarker >= 0) receipt = receipt.Substring(0, bodyMarker);
+            return WorkBuddyOptions.From(receipt.Split(new[] { " · " }, StringSplitOptions.None), legacyPermission);
+        }
+
         internal static string ClaimId(string receipt)
         {
             if (receipt == null || !receipt.StartsWith(ClaimPrefix, StringComparison.Ordinal)) return null;
-            string id = receipt.Substring(ClaimPrefix.Length);
+            string id = receipt.Substring(ClaimPrefix.Length).Split(new[] { " · " }, StringSplitOptions.None)[0];
             return ValidRequestId(id) ? id : null;
+        }
+
+        internal static string CliSendCheckpoint(string claim, bool attempted)
+        {
+            return (attempted ? CliSendStarted : CliSendPrepared) + claim;
+        }
+
+        internal static bool? ReadCliSendCheckpoint(string receipt, string claim)
+        {
+            if (claim == null) return null;
+            if (receipt == CliSendCheckpoint(claim, true)) return true;
+            return receipt == CliSendCheckpoint(claim, false) ? (bool?)false : null;
         }
 
         internal static bool ValidRequestId(string id)
@@ -139,16 +391,55 @@ namespace DailyWorkDesk
         internal sealed class CliReply
         {
             internal bool Configured, Finished, Succeeded, NeedsLogin;
+            internal int? ExitCode;
+            internal string Termination = "not_started";
+            internal bool StandardErrorSeen, ModelError, RateLimited, ConnectionError;
+            private readonly WorkBuddyOptions options;
+            internal CliReply(WorkBuddyOptions options) { this.options = options; }
             internal string Text;
-            internal bool Success { get { return Configured && Finished && Succeeded && !NeedsLogin; } }
+            internal bool Success { get { return Configured && Finished && Succeeded && !NeedsLogin &&
+                !ModelError && Termination == "exited" && ExitCode == 0; } }
+
+            internal string Diagnostic
+            {
+                get
+                {
+                    return CliOutcomeMarker + Termination +
+                        "，exit=" + (ExitCode.HasValue ? ExitCode.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "unknown") +
+                        "，result=" + (Finished ? Succeeded ? "success" : "error" : "missing") +
+                        "，configured=" + (Configured ? "yes" : "no") +
+                        "，diagnostic=" + (NeedsLogin ? "authentication" : RateLimited ? "rate_limit" :
+                        ConnectionError ? "connection" : ModelError ? "model_error" : StandardErrorSeen ? "stderr_present" : "none") +
+                        (Success ? CliSuccessfulTerminal : "");
+                }
+            }
+
+            internal void ObserveError(string text)
+            {
+                if (String.IsNullOrWhiteSpace(text)) return;
+                StandardErrorSeen = true;
+                ClassifyError(text);
+            }
+
+            private void ClassifyError(string text)
+            {
+                if (String.IsNullOrEmpty(text)) return;
+                NeedsLogin |= LoginRequired(text);
+                RateLimited |= text.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    text.IndexOf("rate_limit", StringComparison.OrdinalIgnoreCase) >= 0;
+                ConnectionError |= text.IndexOf("ECONNRESET", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    text.IndexOf("ECONNREFUSED", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    text.IndexOf("ETIMEDOUT", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
 
             internal void Observe(Dictionary<string, object> row, string session, string id)
             {
                 if (row == null || (session != null && TextValue(row, "session_id") != session)) return;
                 string type = TextValue(row, "type");
                 if (type == "system" && TextValue(row, "subtype") == "init")
-                    Configured = TextValue(row, "model") == Model && TextValue(row, "permissionMode") == "default";
-                if (TextValue(row, "_requestId") != id || (type != "assistant" && type != "result")) return;
+                    Configured = options.MatchesModel(TextValue(row, "model")) && options.MatchesPermission(TextValue(row, "permissionMode"));
+                if (TextValue(row, "_requestId") != id || (type != "assistant" && type != "result" && type != "error")) return;
+                ModelError |= type == "error" || Object.Equals(true, Field(row, "is_error")) || Field(row, "error") != null;
                 if (type == "result")
                 {
                     string result = TextValue(row, "result");
@@ -160,8 +451,8 @@ namespace DailyWorkDesk
                 var content = Field(message, "content") as System.Collections.IEnumerable;
                 if (content != null)
                     foreach (var part in content.OfType<Dictionary<string, object>>())
-                        NeedsLogin |= LoginRequired(TextValue(part, "text"));
-                NeedsLogin |= LoginRequired(Text);
+                        ClassifyError(TextValue(part, "text"));
+                ClassifyError(Text);
             }
 
             private static bool LoginRequired(string text)
@@ -171,38 +462,64 @@ namespace DailyWorkDesk
             }
         }
 
-        private CliReply Execute(string node, string cli, string folder, string session, string id, string body,
-            CancellationToken stop, TimeSpan timeout)
+        internal static string AssignmentBody(RequestItem item, bool textOnly = true)
         {
-            var result = new CliReply();
-            if (stop.IsCancellationRequested) return result;
+            if (!IsAutomaticAssignment(item)) return item.Body;
+            SidecarTransmissionReview.ValidateWorkBuddyDelegationText(item.Body);
+            return item.Body + "\n\n工作台上下文：任务来自当前工作绑定的共享对话。" + (textOnly ?
+                "请仅用已给出的文字做本工作相关的只读分析，回复发现或建议。需要补充材料时直接说明。" :
+                "请按用户明确交办的当前工作任务处理，只使用本工作所需资料。涉及资料是否可以发送时，沿用工作台的授权范围核对。");
+        }
+
+        private static string ImageMime(string path)
+        {
+            switch (Path.GetExtension(path).ToLowerInvariant())
+            {
+                case ".png": return "image/png";
+                case ".jpg":
+                case ".jpeg": return "image/jpeg";
+                case ".gif": return "image/gif";
+                case ".webp": return "image/webp";
+                case ".bmp": return "image/bmp";
+                default: return null;
+            }
+        }
+
+        private CliReply Execute(string node, string cli, string folder, string session, string id, string body,
+            WorkBuddyOptions options, CancellationToken stop, TimeSpan timeout, Action observeNative = null,
+            IList<Dictionary<string, object>> images = null, bool textOnly = false, Func<bool> beginSend = null)
+        {
+            var result = new CliReply(options);
+            if (stop.IsCancellationRequested) { result.Termination = "cancelled"; return result; }
             string scope = session == null ? "--no-session-persistence --tools \"\" --max-turns 1" : "--resume " + session;
+            if (textOnly) scope += " --tools \"\" --strict-mcp-config --no-plugin-management --max-turns 1" +
+                " --settings \"{\\\"disableAllHooks\\\":true}\"";
             var start = new ProcessStartInfo(node, "\"" + cli + "\" --print --input-format stream-json --output-format stream-json" +
-                " --verbose --model " + Model + " --permission-mode default " + scope) {
+                " --verbose --model " + options.Model + " --permission-mode " + options.CliPermission + " " + scope) {
                 WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
-            start.EnvironmentVariables.Clear();
-            foreach (string key in ProcessEnvironment)
-            {
-                string value = Environment.GetEnvironmentVariable(key);
-                if (value != null) start.EnvironmentVariables[key] = value;
-            }
-            start.EnvironmentVariables["DISABLE_AUTOUPDATER"] = "1";
-            start.EnvironmentVariables["CODEBUDDY_CONFIG_DIR"] = home;
-            start.EnvironmentVariables["WORKBUDDY_CONFIG_DIR"] = home;
+            // Runtime policy owns the entire child environment: inherited variables, duplicate
+            // case normalization, and auth injection all live in IWorkBuddyCliTransport.
+            WorkBuddyRuntimeSettings runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+            WorkBuddyAuthResult auth = WorkBuddyRuntime.AuthProvider(runtime).Resolve(runtime);
+            IWorkBuddyCliTransport transport = WorkBuddyRuntime.Transport(runtime);
+            transport.Prepare(start, runtime, work.DirectoryPath);
+            transport.Inject(start, auth, runtime);
+            var content = new List<object> { new { type = "text", text = body } };
+            if (images != null) foreach (var image in images) content.Add(image);
             var input = new Dictionary<string, object> {
                 { "type", "user" },
                 { "session_id", session ?? "" },
                 { "parent_tool_use_id", null },
-                { "message", new { role = "user", content = new[] { new { type = "text", text = body } } } },
+                { "message", new { role = "user", content = content.ToArray() } },
                 { "_meta", new Dictionary<string, string> { { "codebuddy.ai/conversationRequestId", id } } }
             };
             var json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
             using (var process = new Process { StartInfo = start })
             {
-                process.ErrorDataReceived += (sender, line) => { };
+                process.ErrorDataReceived += (sender, line) => result.ObserveError(line.Data);
                 process.OutputDataReceived += (sender, line) => {
                     string text = line.Data;
                     if (String.IsNullOrEmpty(text) || text.Length > json.MaxJsonLength || text[0] != '{') return;
@@ -214,30 +531,45 @@ namespace DailyWorkDesk
                 };
                 try
                 {
-                    if (!process.Start()) return result;
+                    if (!process.Start()) { result.Termination = "start_failed"; return result; }
                 }
-                catch (Win32Exception) { return result; }
-                bool interrupted = false;
+                catch (Win32Exception) { result.Termination = "start_failed"; return result; }
+                result.Termination = "running";
                 try
                 {
                     process.BeginErrorReadLine();
                     process.BeginOutputReadLine();
-                    var payload = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(input) + "\n");
+                    var payload = Encoding.UTF8.GetBytes(json.Serialize(input) + "\n");
+                    // Persist the send boundary before writing any part of the user message.
+                    if (stop.IsCancellationRequested || (beginSend != null && !beginSend()))
+                    {
+                        result.Termination = stop.IsCancellationRequested ? "cancelled" : "send_rejected";
+                        return result;
+                    }
                     process.StandardInput.BaseStream.Write(payload, 0, payload.Length);
                     process.StandardInput.Close();
                     var timer = Stopwatch.StartNew();
-                    while (!process.WaitForExit(200) && !stop.IsCancellationRequested && timer.Elapsed < timeout) { }
+                    long nextObservation = 0;
+                    while (!process.WaitForExit(200) && !stop.IsCancellationRequested && timer.Elapsed < timeout)
+                    {
+                        if (observeNative == null || timer.ElapsedMilliseconds < nextObservation) continue;
+                        nextObservation = timer.ElapsedMilliseconds + 2000;
+                        observeNative();
+                    }
+                    result.Termination = process.HasExited ? "exited" : stop.IsCancellationRequested ? "cancelled" : "time_limit";
                 }
-                catch (IOException) { }
+                catch (IOException) { result.Termination = "io_error"; }
                 finally
                 {
                     if (!process.HasExited)
                     {
                         try { process.Kill(); } catch (InvalidOperationException) { }
-                        interrupted = true;
                     }
-                    if (process.WaitForExit(2500)) process.WaitForExit();
-                    if (interrupted) result.Finished = false;
+                    if (process.WaitForExit(2500))
+                    {
+                        process.WaitForExit();
+                        result.ExitCode = process.ExitCode;
+                    }
                 }
                 return result;
             }

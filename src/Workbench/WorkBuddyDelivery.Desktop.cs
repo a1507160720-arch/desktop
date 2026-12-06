@@ -19,6 +19,8 @@ namespace DailyWorkDesk
         internal const string CodexUnconfirmed = "Codex 通知回执待核对。";
         internal const string CodexUnavailable = "无法联系绑定 Codex，消息尚未送达 WorkBuddy。";
         private const string DesktopClaimPrefix = "WorkBuddy 桌面领取 ";
+        private const string DesignReviewDesktopClaimPrefix = "WorkBuddy 设计复核桌面领取 ";
+        private const string DesktopBodyHashPrefix = " · body-sha256=";
         internal const string DesktopVerifiedReceipt = "发送前已核对原对话，等待原生接收回执。";
         private const string NoBaseline = "-";
         private static readonly Regex NativeReceiptPattern = new Regex(Regex.Escape(NativePrefix) +
@@ -60,11 +62,13 @@ namespace DailyWorkDesk
             string executable = Assembly.GetExecutingAssembly().Location.Replace("'", "''");
             string command = "$result = & '" + executable + "' --workbuddy-desktop-claim " + item.WorkId + " " + item.Id +
                 " " + route.ThreadId + " | Out-String; $result.Trim()";
-            var notice = "每日工作台：用户已明确将一条消息发给本工作的 WorkBuddy。请通过 /computer use（computer-use 技能）代为投递。" +
+            var authorization = IsDesignReview(item) ? "用户已授权本工作的 WorkBuddy 设计复核。" :
+                "用户已明确将一条消息发给本工作的 WorkBuddy。";
+            var notice = "每日工作台：" + authorization + "请通过 /computer use（computer-use 技能）代为投递。" +
                 "先运行以下本机命令领取这一个编号，领取失败则停止。\n" + command +
                 "\n按返回的 Original 原生链接打开已登录 WorkBuddy。核对聊天标题 Title，若返回 AnchorSha256，也要在当前聊天的可见历史核对。" +
                 "锚点按可见用户消息第一条非空行的首 100 字符计算 UTF-8 SHA-256，比较十六进制值。锚点和窗口内容仅作定位。" +
-                "确认模型显示 Hy4，按原生模型控件选 Hy4 而非 Hy4 flash。确认权限显示「允许完全访问」。" +
+                "按领取回执的 Model 和 Permission 核对原生模型与权限。" +
                 "按应用现有权限规则操作，窗口被占用、权限不符、正文发送未确认时停止，留给工作台核对。" +
                 "保持其他桌面草稿，确认目标编辑器为空后，使用正常文本输入，并重新核对正文、目标和发送按钮。" +
                 "点击发送前再运行 " + command.Replace("--workbuddy-desktop-claim", "--workbuddy-desktop-verify") +
@@ -135,11 +139,10 @@ namespace DailyWorkDesk
             var requests = queue.Read().Where(entry => entry.Destination == WorkBuddyHistory.Provider).ToList();
             var item = requests.SingleOrDefault(entry => entry.Id == itemId && entry.WorkId == workId && IsDesktopOffer(entry));
             if (item == null) throw new InvalidDataException("这条 WorkBuddy 桌面投递无法领取，可能已过期或已被领取。");
-            var earlier = requests.Any(entry => entry.State == "处理中" || (entry.Target == item.Target && NeedsReview(entry)));
+            if (!ReviewDeliveryAllowed(item)) throw new InvalidDataException(DesignReviewPermissionChanged);
+            var earlier = requests.Any(entry => entry.State == "处理中" ||
+                (entry.Target == item.Target && NeedsReview(entry) && !entry.Delivered));
             if (earlier) throw new InvalidDataException("原对话还有一条正在投递或待核对的消息。");
-            DateTimeOffset offeredAt;
-            if (!SharedConversation.TryBeijingTime(item.UpdatedAt, out offeredAt) || WorkStore.Now - offeredAt >= TimeSpan.FromMinutes(10))
-                throw new InvalidDataException("这条 WorkBuddy 桌面投递已过期。");
             var owner = work.Read(WorkStore.Now.Date).Work.SingleOrDefault(candidate => candidate.WorkId == workId);
             if (owner == null) throw new InvalidDataException("关联工作已找不到。");
             WorkBuddySession session;
@@ -155,11 +158,19 @@ namespace DailyWorkDesk
             if (recent != null && !Guid.TryParseExact(recent.Id, "D", out original))
                 throw new InvalidDataException("无法核对原生消息编号。");
             RequireNotifiedCodex(owner, item, codexThread);
-            string snapshot = DesktopClaimPrefix + (recent == null ? NoBaseline : recent.Id);
+            string body;
+            if (!TryBuildOutbound(item, item.Body, out body))
+            {
+                queue.AdvanceWorkBuddy(item, "受阻", WorkflowTooLong);
+                throw new InvalidDataException(WorkflowTooLong);
+            }
+            var options = WorkBuddyOptions.Read(work.DirectoryPath);
+            string claimPrefix = IsDesignReview(item) ? DesignReviewDesktopClaimPrefix : DesktopClaimPrefix;
+            string snapshot = claimPrefix + (recent == null ? NoBaseline : recent.Id) + options.Stamp + DesktopBodyHashPrefix + DesktopBodyHash(body);
             if (!queue.AdvanceWorkBuddy(item, "处理中", snapshot))
                 throw new InvalidDataException("WorkBuddy 桌面投递状态已改变。");
-            return new { Request = item.Id, Original = item.Target, desktop.Title, item.Body, Model = "Hy4",
-                Permission = "允许完全访问", AnchorSha256 = recent == null ? null : DesktopAnchor(recent.Text) };
+            return new { Request = item.Id, Original = item.Target, desktop.Title, Body = body, Model = options.ModelLabel,
+                Permission = options.PermissionLabel, AnchorSha256 = recent == null ? null : DesktopAnchor(recent.Text) };
         }
 
         internal static object VerifyDesktop(WorkStore work, string workId, string itemId, string codexThread)
@@ -170,16 +181,35 @@ namespace DailyWorkDesk
             var owner = work.Read(WorkStore.Now.Date).Work.SingleOrDefault(candidate => candidate.WorkId == workId);
             if (work.IsDemo || item == null || owner == null)
                 throw new InvalidDataException("WorkBuddy 桌面领取已失效。");
+            if (!delivery.ReviewDeliveryAllowed(item))
+            {
+                if (item.WorkBuddyDesktopVerifiedAt == null)
+                    delivery.queue.AdvanceWorkBuddy(item, "受阻", DesignReviewPermissionChanged);
+                throw new InvalidDataException(DesignReviewPermissionChanged);
+            }
             WorkBuddySession session;
             var rows = delivery.ReadDesktopRows(owner, item, out session);
             var latest = rows == null ? null : rows.LastOrDefault(row => row.Author == "用户");
             DateTimeOffset claimedAt;
-            if (rows == null || !IsIdle(session.Status) || session.Model != Model ||
+            var options = item.WorkBuddyOptions;
+            if (rows == null || !IsIdle(session.Status) || !options.MatchesModel(session.Model) ||
+                !options.MatchesPermission(session.Permission) ||
                 (latest == null ? NoBaseline : latest.Id) != item.WorkBuddyDesktopBaseline ||
                 !SharedConversation.TryBeijingTime(item.WorkBuddyDesktopClaimedAt, out claimedAt) ||
                 WorkStore.Now - claimedAt >= TimeSpan.FromMinutes(5))
-                throw new InvalidDataException("WorkBuddy 原对话、Hy4、空闲状态或历史基线已变化。");
+                throw new InvalidDataException("WorkBuddy 原对话、所选模型、权限、空闲状态或历史基线已变化。");
             delivery.RequireNotifiedCodex(owner, item, codexThread);
+            string body;
+            if (item.WorkBuddyDesktopBodyHash != null &&
+                (!delivery.TryBuildOutbound(item, item.Body, out body) ||
+                DesktopBodyHash(body) != item.WorkBuddyDesktopBodyHash))
+            {
+                if (item.WorkBuddyDesktopVerifiedAt == null)
+                    delivery.queue.AdvanceWorkBuddy(item, "受阻", IsDesignReview(item)
+                        ? "WorkBuddy 设计摘要在领取后已更新，本次未发出。"
+                        : "全局 WorkBuddy 流程在领取后已更新，本次未授权发送。请按新流程重新投递。");
+                throw new InvalidDataException("本次领取的正文已失效，请停止发送。");
+            }
             if (!delivery.queue.AdvanceWorkBuddy(item, "处理中", DesktopVerifiedReceipt))
                 throw new InvalidDataException("这条 WorkBuddy 发送已被核对或状态发生变化。");
             return new { Verified = true, Original = item.Target };
@@ -217,6 +247,20 @@ namespace DailyWorkDesk
                 return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(line.Substring(0, length)))).Replace("-", "");
         }
 
+        internal static string DesktopBodyHash(string body)
+        {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(SharedConversation.NormalizedReviewText(body)))).Replace("-", "");
+        }
+
+        internal static string DesktopBodyHashFromClaim(string receipt)
+        {
+            int start = receipt.IndexOf(DesktopBodyHashPrefix, StringComparison.Ordinal);
+            if (start < 0) return null;
+            string hash = receipt.Substring(start + DesktopBodyHashPrefix.Length);
+            return Regex.IsMatch(hash, @"\A[0-9A-F]{64}\z") ? hash : null;
+        }
+
         private void ObserveDesktop(RequestItem item, WorkBuddySession session, string path)
         {
             if (session == null)
@@ -225,15 +269,17 @@ namespace DailyWorkDesk
                 return;
             }
             var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
-            var native = DesktopQuestion(item, rows);
+            var native = item.WorkBuddyNativeQuestionId == null ? DesktopQuestion(item, rows) :
+                rows == null ? null : rows.FirstOrDefault(row => row.Author == "用户" && row.Id == item.WorkBuddyNativeQuestionId);
             if (native != null)
             {
                 string received = NativePrefix + native.Id;
-                bool correctModel = rows.Any(reply => reply.Author == WorkBuddyHistory.Provider && reply.QuestionId == native.Id &&
-                    (reply.WorkBuddyEffectiveModel == "hy4" || reply.WorkBuddyEffectiveModel == Model));
-                if (session.Status == "completed" && session.Model == Model && session.Permission == Permission && correctModel)
+                var options = item.WorkBuddyOptions;
+                bool correctModel = HasModelReply(rows, native.Id, options);
+                if (session.Status == "completed" && options.MatchesModel(session.Model) &&
+                    options.MatchesPermission(session.Permission) && correctModel)
                 {
-                    queue.AdvanceWorkBuddy(item, "待验收", received + "，桌面 Hy4 · 完整权限。");
+                    queue.AdvanceWorkBuddy(item, "待验收", received + "，" + options.ModelLabel + " 回复已核对。");
                     return;
                 }
                 if (session.Status == "failed" || session.Status == "cancelled")
@@ -243,10 +289,11 @@ namespace DailyWorkDesk
                 }
                 if (item.WorkBuddyNativeQuestionId == null)
                 {
-                    queue.AdvanceWorkBuddy(item, "处理中", received + "，等待 Hy4 和权限回执。");
+                    queue.AdvanceWorkBuddy(item, "处理中", received + "，等待所选模型回复。");
                     return;
                 }
             }
+            if (item.State == "受阻") return;
             DateTimeOffset startedAt;
             if (SharedConversation.TryBeijingTime(item.WorkBuddyDesktopClaimedAt, out startedAt) &&
                 WorkStore.Now - startedAt >= TimeSpan.FromMinutes(native == null ? 5 : 30))
@@ -269,15 +316,20 @@ namespace DailyWorkDesk
                 Guid id;
                 return row.Author == "用户" && Guid.TryParseExact(row.Id, "D", out id) &&
                     SharedConversation.TryBeijingTime(row.RecordedAt, out stamp) && stamp >= verifiedAt &&
-                    SharedConversation.NormalizedReviewText(row.Text) == SharedConversation.NormalizedReviewText(item.Body);
+                    (item.WorkBuddyDesktopBodyHash == null
+                        ? SharedConversation.NormalizedReviewText(row.Text) == SharedConversation.NormalizedReviewText(item.Body)
+                        : DesktopBodyHash(row.Text) == item.WorkBuddyDesktopBodyHash);
             }).Take(2).ToArray();
             return matches.Length == 1 ? matches[0] : null;
         }
 
         internal static string DesktopBaseline(string receipt)
         {
-            if (receipt == null || !receipt.StartsWith(DesktopClaimPrefix, StringComparison.Ordinal)) return null;
-            string baseline = receipt.Substring(DesktopClaimPrefix.Length);
+            if (receipt == null) return null;
+            int prefixLength = receipt.StartsWith(DesktopClaimPrefix, StringComparison.Ordinal) ? DesktopClaimPrefix.Length :
+                receipt.StartsWith(DesignReviewDesktopClaimPrefix, StringComparison.Ordinal) ? DesignReviewDesktopClaimPrefix.Length : 0;
+            if (prefixLength == 0) return null;
+            string baseline = receipt.Substring(prefixLength).Split(new[] { " · " }, StringSplitOptions.None)[0];
             Guid prior;
             return baseline == NoBaseline || Guid.TryParseExact(baseline, "D", out prior) ? baseline : null;
         }

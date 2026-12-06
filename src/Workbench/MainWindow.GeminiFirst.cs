@@ -56,7 +56,7 @@ namespace DailyWorkDesk
                     ? "本工作沿用独立 Codex 核查和方案审批。"
                     : "在绑定的 Gemini 原对话里可以请 Codex 回答问题、查找文件或上传指定文件。子智能体也会核查有证据的事实错误。"));
                 var actions = new WrapPanel();
-                if (!legacy || !state.Enabled)
+                if (!legacy)
                 {
                     bool listening = state.Sidecar && state.Enabled;
                     actions.Children.Add(GeminiFirstButton(listening ? "暂停监听" : "开启监听", delegate {

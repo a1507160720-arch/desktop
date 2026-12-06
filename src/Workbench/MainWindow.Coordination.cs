@@ -500,29 +500,54 @@ namespace DailyWorkDesk
 
         private UIElement BuildGeminiWorkflowEditor(bool expanded = false)
         {
-            var applied = _services.Coordination.ReadGeminiWorkflow();
+            return BuildGlobalWorkflowEditor("全局 Gemini 调用工作规程", "全局 Gemini 工作规程正文",
+                Coordination.GeminiWorkflowLimit, _services.Coordination.ReadGeminiWorkflow(),
+                _services.Coordination.ApplyGeminiWorkflow, expanded);
+        }
+
+        private UIElement BuildWorkBuddyWorkflowEditor()
+        {
+            return BuildGlobalWorkflowEditor("全局 WorkBuddy 工作流程", "全局 WorkBuddy 工作流程正文",
+                Coordination.WorkBuddyWorkflowLimit, _services.Coordination.ReadWorkBuddyWorkflow(),
+                _services.Coordination.ApplyWorkBuddyWorkflow, true, Coordination.WorkBuddyWorkflowTemplate);
+        }
+
+        private UIElement BuildGlobalWorkflowEditor(string title, string editorName, int limit, string applied,
+            Func<string, string, string> apply, bool expanded, string template = null)
+        {
             var panel = new StackPanel { Margin = new Thickness(4, 6, 4, 8) };
             var editor = new TextBox { Text = applied ?? "", Height = 210, AcceptsReturn = true,
-                MaxLength = Coordination.GeminiWorkflowLimit, TextWrapping = TextWrapping.Wrap,
+                MaxLength = limit, TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(7) };
-            AutomationProperties.SetName(editor, "全局 Gemini 工作规程正文");
+            AutomationProperties.SetName(editor, editorName);
             panel.Children.Add(editor);
             var save = MakeActionButton("保存并应用", "#2563EB", "#FFFFFF", "#1D4ED8");
             save.HorizontalAlignment = HorizontalAlignment.Left;
             save.Margin = new Thickness(0, 6, 0, 2);
-            panel.Children.Add(save);
+            if (template == null) panel.Children.Add(save);
+            else
+            {
+                var actions = new WrapPanel();
+                actions.Children.Add(save);
+                var loadTemplate = MakeActionButton("填入默认模板", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+                loadTemplate.Margin = new Thickness(8, 6, 0, 2);
+                loadTemplate.ToolTip = "用默认模板替换编辑区内容，保存后应用。";
+                loadTemplate.Click += delegate { editor.Text = template; };
+                actions.Children.Add(loadTemplate);
+                panel.Children.Add(actions);
+            }
             var status = FollowText(applied == null ? "尚未设置全局工作规程。" : "所有已有工作和新建工作共用此规程。", "#475569");
             panel.Children.Add(status);
             editor.TextChanged += delegate { status.Text = "编辑待应用。"; };
             save.Click += delegate {
                 try
                 {
-                    applied = _services.Coordination.ApplyGeminiWorkflow(editor.Text, applied);
+                    applied = apply(editor.Text, applied);
                     status.Text = applied == null ? "已清除全局工作规程。" : "已应用到所有工作（包括今后新建的工作）。";
                 }
                 catch (Exception error) { status.Text = error.Message; }
             };
-            return new Expander { Header = "全局 Gemini 调用工作规程", IsExpanded = expanded, Content = panel, Margin = new Thickness(0, 5, 0, 6) };
+            return new Expander { Header = title, IsExpanded = expanded, Content = panel, Margin = new Thickness(0, 5, 0, 6) };
         }
 
         private UIElement BuildWorkBindingRow(string workId, WorkContact contact, Action<WorkContact> updateState)
@@ -539,9 +564,16 @@ namespace DailyWorkDesk
             body.Children.Add(heading);
             body.Children.Add(FollowCompact("原对话链接或会话编号", 11.5, "#475569"));
             var controls = new WrapPanel { Margin = new Thickness(0, 7, 0, 0) };
-            var open = MakeActionButton("打开对话", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            var open = MakeActionButton(provider == "Gemini" ? "核对或恢复原对话" : "打开对话", "#EFF6FF", "#1D4ED8", "#BFDBFE");
             var save = MakeActionButton("保存绑定", "#2563EB", "#FFFFFF", "#2563EB");
-            foreach (var button in new[] { save, open })
+            var dailyOpen = provider == "Gemini" ? MakeActionButton("打开原对话", "#FFFFFF", "#1D4ED8", "#BFDBFE") : null;
+            if (dailyOpen != null)
+            {
+                dailyOpen.Margin = new Thickness(0, 0, 7, 4);
+                AutomationProperties.SetName(dailyOpen, "在日常 Chrome 打开 Gemini 原对话");
+                dailyOpen.ToolTip = "打开本工作已保存的 Gemini 原页，不发送消息。";
+            }
+            foreach (var button in new[] { save, open, dailyOpen }.Where(row => row != null))
             {
                 button.Margin = new Thickness(0, 0, 7, 4);
                 controls.Children.Add(button);
@@ -561,7 +593,7 @@ namespace DailyWorkDesk
             {
                 refresh = AddGeminiBindingMonitor(body, workId, () => contact);
                 var advanced = new StackPanel { Margin = new Thickness(9, 5, 0, 0) };
-                var browserChoice = new ComboBox { ItemsSource = new[] { "专用 Chrome", "日常 Chrome" },
+                var browserChoice = new ComboBox { ItemsSource = new[] { "跟随全局默认", "日常 Chrome", "专用 Chrome" },
                     Width = 150, Margin = new Thickness(0, 4, 0, 4) };
                 AutomationProperties.SetName(browserChoice, "Gemini 浏览器");
                 var applyBrowser = MakeActionButton("应用浏览器", "#EFF6FF", "#1D4ED8", "#BFDBFE");
@@ -618,13 +650,15 @@ namespace DailyWorkDesk
                 };
                 enableBrowserControls = enabled => browserRow.IsEnabled = enabled && !_services.UsesDemoData && contact.Dedicated;
                 updateBrowserControls = binding => {
-                    browserChoice.SelectedIndex = binding.GeminiDaily ? 1 : 0;
+                    var route = _services.Conversation.GeminiBrowserRouteOverride(workId, binding.Target);
+                    browserChoice.SelectedIndex = route == true ? 1 : route == false ? 2 : 0;
                     automatic.Visibility = binding.GeminiDaily && !_services.UsesDemoData ? Visibility.Visible : Visibility.Collapsed;
                     enableBrowserControls(true);
                 };
                 applyBrowser.Click += async delegate {
-                    bool daily = browserChoice.SelectedIndex == 1;
-                    if (daily == contact.GeminiDaily) return;
+                    if (browserChoice.SelectedIndex < 0) return;
+                    bool? daily = browserChoice.SelectedIndex == 0 ? (bool?)null : browserChoice.SelectedIndex == 1;
+                    if (daily == _services.Conversation.GeminiBrowserRouteOverride(workId, contact.Target)) return;
                     enableBrowserControls(false);
                     open.IsEnabled = save.IsEnabled = false;
                     try
@@ -632,8 +666,9 @@ namespace DailyWorkDesk
                         if (input.Text.Trim() != contact.Target)
                             throw new InvalidDataException("请先保存链接，再切换浏览器。");
                         await Task.Run(() => _services.Conversation.SetGeminiBrowserRoute(workId, daily));
-                        contact.GeminiDaily = daily;
-                        status.Text = daily ? "已切换到日常 Chrome。" : "已切换到专用 Chrome。";
+                        contact.GeminiDaily = _services.Conversation.PrefersDailyGemini(workId, contact.Target);
+                        status.Text = "已保存 · " + (contact.GeminiDaily ? "日常 Chrome" : "专用 Chrome") +
+                            (daily.HasValue ? "" : "（跟随全局默认）");
                         refresh();
                     }
                     catch (Exception error) { status.Text = error.Message; }
@@ -655,6 +690,7 @@ namespace DailyWorkDesk
                 chip.ToolTip = binding.Title;
                 input.Text = binding.Status == "默认联络" ? "" : binding.Target ?? "";
                 open.IsEnabled = binding.Dedicated && !_services.UsesDemoData;
+                if (dailyOpen != null) dailyOpen.IsEnabled = open.IsEnabled && binding.Target != null;
                 status.Text = provider == "WorkBuddy" ? "本机原对话" :
                     provider == "Gemini" ? "当前通道 · " + (binding.GeminiDaily ? "日常 Chrome" : "专用 Chrome") : "";
                 updateBrowserControls(binding);
@@ -662,6 +698,28 @@ namespace DailyWorkDesk
             render(contact);
             if (provider == WorkBuddyHistory.Provider)
             {
+                var designReview = new CheckBox { Content = "主动送交 WorkBuddy 设计复核",
+                    ToolTip = "Codex 可将这个工作中的工作台设计短稿发到本页绑定的原对话。", Margin = new Thickness(0, 7, 0, 3) };
+                body.Children.Add(designReview);
+                updateBrowserControls = binding => {
+                    designReview.IsEnabled = binding.Dedicated && !_services.UsesDemoData;
+                    designReview.IsChecked = designReview.IsEnabled &&
+                        Coordination.WorkBuddyDesignReviewTarget(_services.Coordination.Route(), workId) == binding.Target;
+                };
+                updateBrowserControls(contact);
+                designReview.Click += delegate {
+                    bool enabled = designReview.IsChecked == true;
+                    try
+                    {
+                        _services.Coordination.SetWorkBuddyDesignReview(workId, enabled, contact.Target);
+                        status.Text = enabled ? "已允许 Codex 送交本工作的设计短稿。" : "已关闭设计复核。";
+                    }
+                    catch (Exception error)
+                    {
+                        updateBrowserControls(contact);
+                        status.Text = error.Message;
+                    }
+                };
                 var verify = MakeActionButton("核查原对话", "#FFFFFF", "#334155", "#CBD5E1");
                 verify.Margin = new Thickness(0, 0, 7, 4);
                 controls.Children.Add(verify);
@@ -690,8 +748,31 @@ namespace DailyWorkDesk
                 }
                 catch (Exception error) { status.Text = error.Message; }
             };
+            if (dailyOpen != null) dailyOpen.Click += async delegate {
+                dailyOpen.IsEnabled = open.IsEnabled = save.IsEnabled = false;
+                enableBrowserControls(false);
+                try
+                {
+                    var bound = read();
+                    if (!bound.Dedicated || bound.Target == null || input.Text.Trim() != bound.Target)
+                        throw new InvalidDataException("请先保存本工作的 Gemini 原对话链接。");
+                    status.Text = "正在日常 Chrome 打开原对话。";
+                    await Task.Run(() => _services.Coordination.OpenDailyBoundGemini(workId, bound.Target));
+                    status.Text = "已在日常 Chrome 显示 Gemini 原对话。";
+                }
+                catch (Exception error) { status.Text = error.Message; }
+                finally
+                {
+                    open.IsEnabled = contact.Dedicated && !_services.UsesDemoData;
+                    dailyOpen.IsEnabled = open.IsEnabled && contact.Target != null;
+                    save.IsEnabled = true;
+                    enableBrowserControls(true);
+                    refresh();
+                }
+            };
             open.Click += async delegate {
                 open.IsEnabled = false;
+                if (dailyOpen != null) dailyOpen.IsEnabled = false;
                 save.IsEnabled = false;
                 enableBrowserControls(false);
                 try
@@ -701,11 +782,21 @@ namespace DailyWorkDesk
                         throw new InvalidDataException("请先保存该工作的独立对话。");
                     if (input.Text.Trim() != bound.Target)
                         throw new InvalidDataException("请先保存链接，再打开对话。");
-                    await Task.Run(() => _services.Coordination.OpenBoundConversation(workId, provider));
-                    status.Text = bound.GeminiDaily ? "已请求日常 Chrome 打开绑定对话。" : "已打开对话。";
+                    if (provider == "Gemini")
+                    {
+                        status.Text = "正在核对绑定原页数量，优先后台。";
+                        var result = await Task.Run(() => _services.MaintainGeminiSingleton(workId, bound.Target));
+                        status.Text = result.VerifiedUnique ? "已核实唯一的 Gemini 原页。工作台控制连接请看下方状态。"
+                            : result.Detail ?? "未核实唯一原页，保留待核对状态。";
+                    }
+                    else
+                    {
+                        await Task.Run(() => _services.Coordination.OpenBoundConversation(workId, provider, expectedTarget: bound.Target));
+                        status.Text = "已打开对话。";
+                    }
                 }
                 catch (Exception error) { status.Text = error.Message; }
-                finally { open.IsEnabled = true; save.IsEnabled = true; enableBrowserControls(true); refresh(); }
+                finally { open.IsEnabled = true; if (dailyOpen != null) dailyOpen.IsEnabled = contact.Dedicated && contact.Target != null && !_services.UsesDemoData; save.IsEnabled = true; enableBrowserControls(true); refresh(); }
             };
             return body;
         }
@@ -827,9 +918,14 @@ namespace DailyWorkDesk
             bool sameSidecar = sidecar.Enabled && sidecar.GeminiUrl == target;
             bool currentSource = source != null && source.Thread == target && (!daily || source.DailyBackup);
             string collected = currentSource ? source.State : null;
-            string connection = sameSidecar ? sidecar.ReadStatus : null;
+            var health = daily && currentSource ? source.DailyTabHealth : null;
+            string connection = health != null && health.Target == target
+                ? (health.State == "ready" ? "已接管独立组内唯一原页" : health.State) +
+                    " · " + FormatConversationClock(health.CheckedAt, false)
+                : sameSidecar ? sidecar.ReadStatus : null;
             var lines = new List<KeyValuePair<string, string>> {
                 GeminiStatusEntry("原页连接", connection ?? collected ?? "等待工作台检查原对话"),
+                GeminiStatusEntry("标签操作权", _services.GeminiTabOperation(target, daily)),
                 GeminiStatusEntry("归集状态", (collected ?? "当前连接暂无归集记录") +
                     (currentSource && source.ObservedAt != null ? " · " + FormatConversationClock(source.ObservedAt, false) : ""))
             };

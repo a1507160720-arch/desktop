@@ -10,16 +10,67 @@ namespace DailyWorkDesk
     internal sealed partial class WorkBuddyDelivery
     {
         internal const int BodyLimit = 4000;
-        internal const string Model = "hy4std";
-        internal const string Permission = "fullAccess";
+        internal const int ContextLimit = 64000;
+        internal const string LegacyWorkflowTooLong = "WorkBuddy 正文、上下文、附件说明与全局流程合计超过 4,000 字符，消息未发出。请缩短任务或全局流程后重试。";
+        private const string WorkflowTooLong = "WorkBuddy 用户正文限 4,000 字符，附加上下文及附件说明限 64,000 字符，全局流程另限 64,000 字符。当前内容超限，消息未发出，正文与规程均未截断。";
+        private const string AssignmentTooLong = "WorkBuddy 委派正文限 4,000 字符，附加范围说明另限 64,000 字符。当前内容超限，消息未发出。";
         private const string NativePrefix = "WorkBuddy 原对话已接收 ";
+        internal const string DeliveredAwaitingReply = "，消息已送达，等待模型回复。";
         private const string UnknownPrefix = "WorkBuddy 投递结果待核对";
+        private const string DesignReviewPermissionChanged = "WorkBuddy 设计复核授权或绑定已变化，本轮未发出。";
+        private const string AssignmentPaused = "本工作已暂停 WorkBuddy 监听，自动委派等待重新开启。";
+        private const string AssignmentScopeChanged = "WorkBuddy 自动委派的原消息或绑定待核对，尚未发送。";
+        private const string SameConversationWait = "等待同一原对话的前一条消息完成。";
 
         private readonly WorkStore work;
         private readonly DispatchQueue queue;
         private readonly WorkBuddyHistory history;
         private readonly string home;
+        private readonly Dictionary<string, string> reviewedHistory = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly HashSet<string> activeTargets = new HashSet<string>(StringComparer.Ordinal);
+        private readonly object activeLock = new object();
         private string emptyRevision;
+
+        internal static bool IsDesignReviewId(string id)
+        {
+            return id != null && id.StartsWith("wb-review-", StringComparison.Ordinal);
+        }
+
+        internal static bool IsDesignReview(RequestItem item)
+        {
+            return item != null && item.Destination == WorkBuddyHistory.Provider && IsDesignReviewId(item.Id);
+        }
+
+        internal static bool IsAutomaticAssignment(RequestItem item)
+        {
+            return item != null && item.Destination == WorkBuddyHistory.Provider &&
+                (item.Id ?? "").StartsWith("wb-assignment-", StringComparison.Ordinal);
+        }
+
+        private string AssignmentHold(RequestItem item)
+        {
+            if (!IsAutomaticAssignment(item)) return null;
+            var conversation = new SharedConversation(work, new Coordination(work), queue);
+            if (!conversation.WorkBuddyListeningEnabled(item.WorkId)) return AssignmentPaused;
+            if (SharedConversation.IsWorkBuddyFlagAssignment(item) && !conversation.WorkBuddyFlagDeliveryAllowed(item))
+                return AssignmentScopeChanged;
+            try
+            {
+                if (!SharedConversation.IsWorkBuddyFlagAssignment(item) && item.Attachments != null && item.Attachments.Count != 0)
+                    return "此类自动委派没有经核对的附件授权，未发送。";
+                SidecarTransmissionReview.ValidateWorkBuddyDelegationText(item.Body);
+                return null;
+            }
+            catch (InvalidDataException) { return "自动委派包含不能投递的资料类型，本轮正文未发出。"; }
+        }
+
+        private bool ReviewDeliveryAllowed(RequestItem item)
+        {
+            return !IsDesignReview(item) ||
+                ((item.Attachments == null || item.Attachments.Count == 0) &&
+                Coordination.HasWorkBuddyDesignReviewGrant(new Coordination(work).Route(), item.WorkId, item.Target,
+                    SharedConversation.WorkBuddyDesignReviewGrant(item.SharedWorkContext)));
+        }
 
         private WorkBuddyDelivery(WorkStore work)
         {
@@ -27,6 +78,26 @@ namespace DailyWorkDesk
             queue = new DispatchQueue(work);
             history = new WorkBuddyHistory(work);
             home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".workbuddy");
+        }
+
+        internal static bool TryAppendWorkflow(string body, string workflow, out string outbound)
+        {
+            outbound = String.IsNullOrEmpty(workflow) ? body : body +
+                "\n\n--- 全局 WorkBuddy 工作流程（适用于所有 WorkBuddy 任务）---\n" + workflow;
+            return (body ?? "").Length <= BodyLimit + ContextLimit &&
+                (workflow ?? "").Length <= Coordination.WorkBuddyWorkflowLimit;
+        }
+
+        private bool TryBuildOutbound(RequestItem item, string body, out string outbound)
+        {
+            bool bodyFits = (item.Body ?? "").Length <= BodyLimit &&
+                (body ?? "").Length - (item.Body ?? "").Length <= ContextLimit;
+            if (IsAutomaticAssignment(item))
+            {
+                outbound = body;
+                return bodyFits;
+            }
+            return TryAppendWorkflow(body, IsDesignReview(item) ? null : new Coordination(work).ReadWorkBuddyWorkflow(), out outbound) && bodyFits;
         }
 
         internal static Task Listen(WorkStore work, CancellationToken stop)
@@ -58,49 +129,113 @@ namespace DailyWorkDesk
             }
         }
 
+        private List<RequestItem> CurrentRequests(DateTimeOffset? cutoff)
+        {
+            return queue.Read().Where(item => item.Destination == WorkBuddyHistory.Provider &&
+                PendingInbox.CanDispatch(cutoff, item)).ToList();
+        }
+
         private void Pass(CancellationToken stop)
         {
-            string revision = queue.RequestRevision();
+            var cutoff = PendingInbox.Read(work.DirectoryPath);
+            string revision = queue.RequestRevision() + "|" + cutoff;
             if (revision == emptyRevision) return;
-            var requests = queue.Read().Where(item => item.Destination == WorkBuddyHistory.Provider).ToList();
-            var pending = requests.Where(item => item.State == "待转交").OrderBy(item => item.CreatedAt, StringComparer.Ordinal).ToList();
-            var running = requests.Where(item => item.State == "处理中").ToList();
-            if (pending.Count == 0 && running.Count == 0)
-            {
-                emptyRevision = revision;
-                return;
-            }
+            var requests = CurrentRequests(cutoff);
             var activeWorks = work.Read(WorkStore.Now.Date).Work.ToDictionary(item => item.WorkId);
-            foreach (var item in running)
+            foreach (var item in requests.Where(CanRecoverWorkflowBlock))
             {
                 if (stop.IsCancellationRequested) return;
                 WorkEvent owner;
+                string path;
+                if (!activeWorks.TryGetValue(item.WorkId, out owner)) continue;
+                var session = history.OpenDeliverySession(owner, item.Target, out path);
+                if (session == null || !IsIdle(session.Status) || AssignmentHold(item) != null || !ReviewDeliveryAllowed(item)) continue;
+                var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
+                RecoverWorkflowBlock(queue, item, rows);
+            }
+            requests = CurrentRequests(cutoff);
+            var pending = requests.Where(item => item.State == "待转交").OrderBy(item => item.CreatedAt, StringComparer.Ordinal).ToList();
+            var running = requests.Where(item => item.State == "处理中").ToList();
+            var reviewing = requests.Where(item => item.State == "受阻" &&
+                (item.Delivered || (NeedsReview(item) && item.WorkBuddyClaim != null))).ToList();
+            if (pending.Count == 0 && running.Count == 0 && reviewing.Count == 0)
+            {
+                if (!requests.Any(CanRecoverWorkflowBlock)) emptyRevision = revision;
+                return;
+            }
+            // Independent per-conversation delivery check runs on every pass, not only while
+            // a CLI is executing. A delivered message with a visible reply advances even when
+            // its own session is busy and no other CLI is currently running.
+            ObserveDeliveredEverywhere(null);
+            foreach (var item in running.Concat(reviewing))
+            {
+                if (stop.IsCancellationRequested) return;
+                // A live background CLI owns this conversation's state until it finishes.
+                // Observation here is only for interrupted/desktop claims, not for our worker.
+                bool workerOwned;
+                lock (activeLock) workerOwned = activeTargets.Contains(item.Target);
+                if (workerOwned && item.State == "处理中" && item.WorkBuddyClaim != null) continue;
+                WorkEvent owner;
                 string path = null;
                 var session = activeWorks.TryGetValue(item.WorkId, out owner) ? history.OpenDeliverySession(owner, item.Target, out path) : null;
-                if (item.WorkBuddyClaim == null) ObserveDesktop(item, session, path);
-                else
+                string review = null;
+                if (item.State == "受阻")
                 {
-                    var native = session == null ? null : CheckNative(path, item.Target, session.Directory, item.WorkBuddyClaim);
-                    queue.AdvanceWorkBuddy(item, "受阻", UnknownPrefix + (native == null ? "，进程已重启，请核查原对话。" : "。 " + NativePrefix + native));
+                    if (session == null || !IsIdle(session.Status)) continue;
+                    var file = new FileInfo(path);
+                    if (!file.Exists) continue;
+                    review = item.UpdatedAt + "|" + path + "|" + file.LastWriteTimeUtc.Ticks + "|" + file.Length;
+                    string prior;
+                    if (reviewedHistory.TryGetValue(item.Id, out prior) && prior == review) continue;
                 }
+                if (item.WorkBuddyClaim == null)
+                    ObserveDesktop(item, session, path);
+                else
+                    ObserveInterruptedCli(item, session, path);
+                if (review != null) reviewedHistory[item.Id] = review;
             }
 
-            var blocked = new HashSet<string>(requests.Where(item => item.State == "处理中" || NeedsReview(item)).Select(item => item.Target));
-            bool desktopInUse = running.Count != 0 || pending.Any(IsDesktopOffer);
+            requests = CurrentRequests(cutoff);
+            var blocked = new HashSet<string>(requests.Where(item => item.State == "处理中" || (NeedsReview(item) && !item.Delivered))
+                .Select(item => item.Target));
+            // A CLI owns one bound conversation. Other conversations keep their own delivery slot.
+            lock (activeLock) foreach (var target in activeTargets) blocked.Add(target);
+            var reserved = new HashSet<string>(StringComparer.Ordinal);
+            // The desktop gate exists only while the offer policy still permits claiming.
+            // With a retired policy, stale offers cannot gate other conversations.
+            var offerPolicy = WorkBuddyRuntime.DesktopOffer(WorkBuddyRuntimeSettings.Read(work.DirectoryPath));
+            bool desktopInUse = offerPolicy.CanClaim &&
+                (requests.Any(IsDesktopOffer) || requests.Any(item => item.State == "处理中" && item.WorkBuddyClaim == null));
             foreach (var item in pending)
             {
                 if (stop.IsCancellationRequested) return;
-                if (IsDesktopOffer(item))
+                string hold = AssignmentHold(item);
+                if (hold != null)
                 {
-                    DateTimeOffset offeredAt;
-                    if (SharedConversation.TryBeijingTime(item.UpdatedAt, out offeredAt) &&
-                        WorkStore.Now - offeredAt >= TimeSpan.FromMinutes(10))
-                        queue.AdvanceWorkBuddy(item, "受阻", "绑定 Codex 尚未接手，消息未送达 WorkBuddy。");
+                    if (hold == AssignmentPaused || hold == AssignmentScopeChanged) Wait(item, hold);
+                    else queue.AdvanceWorkBuddy(item, "受阻", hold);
                     continue;
                 }
-                if (blocked.Contains(item.Target))
+                if (!ReviewDeliveryAllowed(item))
                 {
-                    Wait(item, "等待同一原对话的前一项投递。");
+                    queue.AdvanceWorkBuddy(item, "受阻", DesignReviewPermissionChanged);
+                    continue;
+                }
+                if (IsDesktopOffer(item))
+                {
+                    // The policy owns whether a desktop offer may be claimed. CanClaim=false
+                    // means the offer is retired and must be resolved by its Apply path.
+                    var itemOfferPolicy = WorkBuddyRuntime.DesktopOffer(WorkBuddyRuntimeSettings.Read(work.DirectoryPath));
+                    if (!itemOfferPolicy.CanClaim)
+                    {
+                        itemOfferPolicy.Apply(item, queue, "桌面接手票不再转交已停用的 Codex。");
+                        WorkBuddyRuntime.Record(work.DirectoryPath, "desktop_offer", item.Id + " · " + itemOfferPolicy.Name);
+                    }
+                    continue;
+                }
+                if (reserved.Contains(item.Target) || blocked.Contains(item.Target))
+                {
+                    Wait(item, SameConversationWait);
                     continue;
                 }
                 if (desktopInUse)
@@ -122,25 +257,154 @@ namespace DailyWorkDesk
                     Wait(item, "等待绑定的 WorkBuddy 原对话空闲。");
                     continue;
                 }
+                WorkBuddyOptions options = WorkBuddyOptions.Read(work.DirectoryPath);
+                WorkBuddyRuntimeSettings runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
                 string node, cli;
-                if (!FindCli(home, out node, out cli) || !Ready(node, cli, stop))
+                if (!FindCli(home, out node, out cli) || !Ready(node, cli, options, stop))
                 {
                     if (stop.IsCancellationRequested) return;
-                    if (item.Id.StartsWith("wb-assignment-", StringComparison.Ordinal))
-                    {
-                        Wait(item, probeStatus ?? "等待 WorkBuddy CLI 可用，正文尚未投递。");
-                        blocked.Add(item.Target);
-                        continue;
-                    }
-                    OfferDesktop(item, owner, session.Directory);
-                    return;
+                    // CLI unavailability is transient (cold start, in-flight probe, brief auth
+                    // hiccup). A ticket must stay in 待转交 and retry on the next pass; turning
+                    // it into a terminal 受阻 here would drop messages that recover seconds later.
+                    // The fallback policy is reserved for retired delivery paths (desktop offer).
+                    Wait(item, ProbeStatus ?? "等待 WorkBuddy CLI 可用，正文尚未投递。");
+                    if (IsAutomaticAssignment(item)) blocked.Add(item.Target);
+                    WorkBuddyRuntime.Record(work.DirectoryPath, "cli_wait", item.Id + " · " + ProbeStatus);
+                    continue;
                 }
                 var current = history.OpenDeliverySession(owner, item.Target, out path);
-                if (current == null || !IsIdle(current.Status) || stop.IsCancellationRequested) return;
+                if (stop.IsCancellationRequested) return;
+                if (current == null || !IsIdle(current.Status)) continue;
+                if (!ReviewDeliveryAllowed(item))
+                {
+                    queue.AdvanceWorkBuddy(item, "受阻", DesignReviewPermissionChanged);
+                    continue;
+                }
                 var claim = NewRequestId();
-                if (queue.AdvanceWorkBuddy(item, "处理中", ClaimPrefix + claim))
-                    Submit(item, node, cli, current.Directory, path, claim, stop);
+                if (!PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), item)) continue;
+                if (!queue.AdvanceWorkBuddy(item, "处理中", ClaimPrefix + claim + options.Stamp)) continue;
+                StartDelivery(item, node, cli, current.Directory, path, claim, options, stop);
+                reserved.Add(item.Target);
+            }
+        }
+
+        // One background worker per bound conversation. Pass only claims the next FIFO item;
+        // the CLI runs off the 2-second loop so other conversations are never held hostage by
+        // one long-running session. The claim is persisted before the worker starts.
+        private void StartDelivery(RequestItem item, string node, string cli, string folder, string path, string id,
+            WorkBuddyOptions options, CancellationToken stop)
+        {
+            lock (activeLock) activeTargets.Add(item.Target);
+            try
+            {
+                Task.Factory.StartNew(() => {
+                    try { Submit(item, node, cli, folder, path, id, options, stop); }
+                    catch (IOException error) { Program.LogRuntimeFailure(error); }
+                    catch (InvalidDataException error) { Program.LogRuntimeFailure(error); }
+                    catch (UnauthorizedAccessException error) { Program.LogRuntimeFailure(error); }
+                    catch (ArgumentException error) { Program.LogRuntimeFailure(error); }
+                    catch (InvalidOperationException error) { Program.LogRuntimeFailure(error); }
+                    catch (System.ComponentModel.Win32Exception error) { Program.LogRuntimeFailure(error); }
+                    finally { lock (activeLock) activeTargets.Remove(item.Target); }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+            catch
+            {
+                lock (activeLock) activeTargets.Remove(item.Target);
+                throw;
+            }
+        }
+
+        private void ObserveInterruptedCli(RequestItem item, WorkBuddySession session, string path)
+        {
+            if (session == null)
+            {
+                if (item.State == "处理中")
+                    queue.AdvanceWorkBuddy(item, "受阻", UnknownPrefix + "，绑定原对话暂不可读。");
                 return;
+            }
+            if (!IsIdle(session.Status)) return;
+            var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
+            var native = NativeForRequest(rows, item.WorkBuddyClaim);
+            if (native == null)
+            {
+                if (item.State == "处理中")
+                    queue.AdvanceWorkBuddy(item, "受阻", UnknownPrefix + "，请核查原对话。");
+                return;
+            }
+            var options = item.WorkBuddyOptions;
+            string receipt = NativePrefix + native;
+            bool explicitOutcome = (item.Receipt ?? "").Contains(CliOutcomeMarker);
+            string baseline = CliReplyBaseline + ModelReplyBaseline(rows, native, options);
+            // A failed or interrupted CLI may already have written progress. A later completed
+            // turn must contain a different reply to replace its recorded terminal outcome.
+            var lastQuestion = rows == null ? null : rows.LastOrDefault(row => row.Author == "用户");
+            bool finalReply = session.Status == "completed" && HasModelReply(rows, native, options) &&
+                lastQuestion != null && lastQuestion.Id == native &&
+                (!explicitOutcome || item.Receipt.Contains(CliSuccessfulTerminal) || (item.Receipt.Contains(CliReplyBaseline) &&
+                    !item.Receipt.EndsWith(baseline, StringComparison.Ordinal)));
+            if (finalReply)
+                queue.AdvanceWorkBuddy(item, "待验收", receipt + "，" + options.ModelLabel + " 回复已归集。");
+            else if (explicitOutcome)
+            {
+                if (!item.Delivered)
+                    queue.AdvanceWorkBuddy(item, "受阻", receipt + "，已补核对原生接收回执。" +
+                        item.Receipt.Substring(item.Receipt.IndexOf(CliOutcomeMarker, StringComparison.Ordinal)) +
+                        (item.Receipt.Contains(CliReplyBaseline) ? "" : baseline));
+            }
+            else if (item.State == "处理中" || NeedsReview(item))
+                queue.AdvanceWorkBuddy(item, "受阻", receipt + "，本轮没有核对到所选模型的完成回复。" +
+                    CliOutcomeMarker + "observation_interrupted" + baseline);
+        }
+
+        private void ObserveWaitingCli(RequestItem active)
+        {
+            try
+            {
+                foreach (var item in CurrentRequests(PendingInbox.Read(work.DirectoryPath)).Where(entry =>
+                    entry.Id != active.Id && entry.State == "待转交" && entry.WorkBuddyClaim == null &&
+                    !entry.Delivered && !IsDesktopOffer(entry)))
+                {
+                    if (item.Target != active.Target) continue;
+                    string hold = AssignmentHold(item);
+                    if (hold != null || !ReviewDeliveryAllowed(item)) continue;
+                    Wait(item, SameConversationWait);
+                }
+                // A busy CLI in one conversation must never rewrite another conversation's
+                // status. Other conversations keep their own truthful state, and any message
+                // already delivered with a visible model reply is promoted independently.
+                ObserveDeliveredEverywhere(active.Id);
+            }
+            catch (IOException error) { Program.LogRuntimeFailure(error); }
+            catch (InvalidDataException error) { Program.LogRuntimeFailure(error); }
+            catch (UnauthorizedAccessException error) { Program.LogRuntimeFailure(error); }
+            catch (InvalidOperationException error) { Program.LogRuntimeFailure(error); }
+        }
+
+        // Runs inside the CLI's native-receipt observation tick, so a single long-running
+        // conversation cannot hold other conversations' delivered state hostage to its own
+        // 15-minute timeout or to its session being non-idle. Only messages with a verified
+        // native receipt and a visible model reply are promoted; nothing is re-sent here.
+        internal void ObserveDeliveredEverywhere(string excludeId)
+        {
+            // Read-only reconciliation can finish an older in-flight request in history. Starting,
+            // recovering or reserving the outbound queue is limited by CurrentRequests instead.
+            var requests = queue.Read().Where(item => item.Destination == WorkBuddyHistory.Provider &&
+                item.State == "处理中" && item.WorkBuddyNativeQuestionId != null && item.Id != excludeId).ToList();
+            if (requests.Count == 0) return;
+            var activeWorks = work.Read(WorkStore.Now.Date).Work.ToDictionary(item => item.WorkId);
+            foreach (var item in requests)
+            {
+                WorkEvent owner;
+                string path;
+                if (!activeWorks.TryGetValue(item.WorkId, out owner)) continue;
+                var session = history.OpenDeliverySession(owner, item.Target, out path);
+                if (session == null || path == null) continue;
+                var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
+                var options = item.WorkBuddyOptions ?? WorkBuddyOptions.Read(work.DirectoryPath);
+                if (!HasModelReply(rows, item.WorkBuddyNativeQuestionId, options)) continue;
+                queue.AdvanceWorkBuddy(item, "待验收", NativePrefix + item.WorkBuddyNativeQuestionId +
+                    "，" + options.ModelLabel + " 回复已核对（跨对话独立复核）。");
             }
         }
 

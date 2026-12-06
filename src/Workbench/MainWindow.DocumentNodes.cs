@@ -29,12 +29,9 @@ namespace DailyWorkDesk
                 var label = FollowCompact("最新文档", 11.5, "#64748B");
                 label.Margin = new Thickness(0, 5, 8, 0);
                 files.Children.Add(label);
-                bool[] available;
-                projection.DotAvailability.TryGetValue(newest.Id, out available);
                 for (int i = 0; i < Math.Min(2, newest.CodexArtifacts.Length); i++)
                 {
-                    var file = BuildArtifactFileButton(newest.CodexArtifacts[i], verifyOnClick: true,
-                        observedAvailable: available != null ? (bool?)available[i] : null);
+                    var file = BuildArtifactFileButton(newest.CodexArtifacts[i]);
                     file.MaxWidth = 300;
                     file.Margin = new Thickness(0, 0, 6, 4);
                     files.Children.Add(file);
@@ -202,10 +199,8 @@ namespace DailyWorkDesk
             AutomationProperties.SetName(summary, "节点回复摘要");
             row.Children.Add(summary);
             var tilePanel = new StackPanel();
-            bool[] availability = null;
-            if (node.Id != null) projection.DotAvailability.TryGetValue(node.Id, out availability);
-            for (int i = 0; i < node.CodexArtifacts.Length; i++)
-                tilePanel.Children.Add(BuildArtifactFileButton(node.CodexArtifacts[i], observedAvailable: availability == null ? (bool?)null : availability[i]));
+            foreach (var artifact in node.CodexArtifacts)
+                tilePanel.Children.Add(BuildArtifactFileButton(artifact));
             row.Children.Add(tilePanel);
             var footer = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
             var detail = MakeActionButton("查看原回复", "#FFFFFF", "#1D4ED8", "#CBD5E1");
@@ -220,30 +215,31 @@ namespace DailyWorkDesk
             return panel;
         }
 
-        private Button BuildArtifactFileButton(CodexArtifact captured, bool verifyOnClick = false, bool? observedAvailable = null)
+        private Button BuildArtifactFileButton(CodexArtifact captured)
         {
             string name = FilePath.GetFileName(captured.Path);
-            bool current = observedAvailable.HasValue ? observedAvailable.Value && File.Exists(captured.Path) :
-                verifyOnClick ? File.Exists(captured.Path) : CodexArtifacts.Current(captured, _services.DataDirectory);
+            string displayed = CodexArtifacts.OpenablePath(captured, _services.DataDirectory, _services.RelocatedDocuments);
+            bool available = displayed != null;
             var item = MakeActionButton("", "#FFFFFF", "#1D4ED8", "#D2DFF0");
             item.Height = Double.NaN;
             item.Padding = new Thickness(8, 4, 8, 4);
-            item.Content = BuildDocumentFileLabel(name, current);
+            item.Content = BuildDocumentFileLabel(name, available);
             item.Margin = new Thickness(0, 0, 0, 4);
             item.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            item.IsEnabled = current;
-            item.ToolTip = current ? captured.Path : "文件已移走、被覆盖，或不能读取原版本。";
+            item.IsEnabled = available;
+            item.ToolTip = available ? displayed : "本机文件暂不可用。";
             ToolTipService.SetShowOnDisabled(item, true);
-            AutomationProperties.SetName(item, current ? "打开返回文件 " + name : "原版本不可用 " + name);
+            AutomationProperties.SetName(item, (available ? "打开返回文件 " : "文件不可用 ") + name);
             item.Click += delegate {
-                if (CodexArtifacts.Current(captured, _services.DataDirectory)) UseWorkLink(captured.Path, true);
+                string path = CodexArtifacts.OpenablePath(captured, _services.DataDirectory, _services.RelocatedDocuments);
+                if (path != null) UseWorkLink(new Uri(path).AbsoluteUri, true);
                 else
                 {
                     item.IsEnabled = false;
                     item.Content = BuildDocumentFileLabel(name, false);
-                    item.ToolTip = "文件已移走、被覆盖，或不能读取原版本。";
-                    AutomationProperties.SetName(item, "原版本不可用 " + name);
-                    ShowBanner("文件已移走、被覆盖，或不能读取原版本。", true);
+                    item.ToolTip = "本机文件暂不可用。";
+                    AutomationProperties.SetName(item, "文件不可用 " + name);
+                    ShowBanner("本机文件暂不可用。", true);
                 }
             };
             return item;
@@ -302,7 +298,7 @@ namespace DailyWorkDesk
             return button;
         }
         private static UIElement BuildDocumentFileLabel(string name, bool available, FrameworkElement preview = null,
-            bool webLink = false, bool fullWidth = false, string unavailable = "原版本不可用")
+            bool webLink = false, bool fullWidth = false, string unavailable = "文件不可用")
         {
             var extension = webLink ? ".html" : FilePath.GetExtension(name).ToLowerInvariant();
             string color, pale, emblem, kind;

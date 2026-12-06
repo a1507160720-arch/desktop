@@ -455,7 +455,7 @@ namespace DailyWorkDesk
                 if (assignmentKey != null)
                 {
                     if (!requestLog || draft.WorkId != null || draft.Project != WorkBuddyHistory.Provider ||
-                        !Regex.IsMatch(assignmentKey, @"\Awb-assignment-[0-9a-f]{64}\z")) throw new InvalidDataException("无效的委派编号。");
+                        !Regex.IsMatch(assignmentKey, @"\Awb-(?:assignment|review)-[0-9a-f]{64}\z")) throw new InvalidDataException("无效的委派编号。");
                     var existing = rows.FirstOrDefault(row => row.WorkId == assignmentKey);
                     if (existing != null) return existing;
                     record["work_id"] = assignmentKey;

@@ -14,7 +14,7 @@ using System.Web.Script.Serialization;
 
 namespace DailyWorkDesk
 {
-    internal sealed class ConversationWorker
+    internal sealed partial class ConversationWorker
     {
         private readonly WorkStore work;
         private readonly SharedConversation chat;
@@ -23,17 +23,20 @@ namespace DailyWorkDesk
         private readonly Dictionary<string, string> subagentNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> revisions = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, DateTime> browserRetry = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime> expiredReceiptByBinding = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime> expiredReceiptByRequest = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue, RecursionLimit = 65 };
         private readonly ConcurrentDictionary<string, HashSet<string>> nativeNotices = new ConcurrentDictionary<string, HashSet<string>>();
         private readonly string codex;
         private Process browserReader;
         private string browserReaderKey;
-        private Task geminiNotification = Task.FromResult(0);
+        private readonly Dictionary<string, Task> geminiNotifications = new Dictionary<string, Task>(StringComparer.Ordinal);
         private DateTime nextGeminiRestore;
         private const string ConfigVariable = "DAILY_WORK_DESK_MCP_CONFIG";
         internal const string BrowserProfileVariable = "DAILY_WORK_DESK_BACKGROUND_PROFILE";
         private const string StartupName = "DailyWorkDeskPublicSharedConversation";
         private const string WorkerArgument = "--conversation-worker";
+        private const int GeminiObservationConcurrency = 3;
 
         internal ConversationWorker(WorkStore work)
         {
@@ -157,6 +160,9 @@ namespace DailyWorkDesk
                                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                         var buddy = WorkBuddyHistory.Listen(work, stop.Token);
                         var buddyDelivery = WorkBuddyDelivery.Listen(work, stop.Token);
+                        var buddyReview = work.IsDemo ? Task.FromResult(0) :
+                            Task.Factory.StartNew(() => PollWorkBuddyDispatch(stop.Token), CancellationToken.None,
+                                TaskCreationOptions.LongRunning, TaskScheduler.Default);
                         var guidance = work.IsDemo ? Task.FromResult(0) : Task.Factory.StartNew(() => {
                             var routing = new Coordination(work);
                             while (!stop.IsCancellationRequested)
@@ -185,6 +191,7 @@ namespace DailyWorkDesk
                             gemini.GetAwaiter().GetResult();
                             buddy.GetAwaiter().GetResult();
                             buddyDelivery.GetAwaiter().GetResult();
+                            buddyReview.GetAwaiter().GetResult();
                             guidance.GetAwaiter().GetResult();
                             dot.GetAwaiter().GetResult();
                         }
@@ -196,6 +203,29 @@ namespace DailyWorkDesk
                     StopBrowserReader();
                     gate.ReleaseMutex();
                 }
+            }
+        }
+
+        private void PollWorkBuddyDispatch(CancellationToken stop)
+        {
+            string previous = null;
+            while (!stop.IsCancellationRequested)
+            {
+                TryCollect(() => {
+                    var active = work.Read(WorkStore.Now.Date).Work.Select(item => item.WorkId)
+                        .OrderBy(id => id, StringComparer.Ordinal).ToList();
+                    foreach (var id in active.Where(id => StringComparer.Ordinal.Compare(id, previous) > 0)
+                        .Concat(active.Where(id => StringComparer.Ordinal.Compare(id, previous) <= 0)))
+                    {
+                        if (stop.IsCancellationRequested) return;
+                        bool processed = false;
+                        TryCollect(() => { processed = chat.ProcessWorkBuddyDispatch(id); });
+                        if (!processed) continue;
+                        previous = id;
+                        break;
+                    }
+                });
+                stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(4));
             }
         }
 
@@ -247,37 +277,52 @@ namespace DailyWorkDesk
         private sealed class GeminiReplyPoll
         {
             internal ConversationWorker Worker;
+            internal string WorkId;
             internal Task Reading = Task.FromResult(0);
         }
 
         private void PollGeminiReplies(CancellationToken stop)
         {
-            var polls = new Dictionary<string, GeminiReplyPoll>(StringComparer.Ordinal);
+            var polls = Enumerable.Range(0, GeminiObservationConcurrency)
+                .Select(_ => new GeminiReplyPoll { Worker = new ConversationWorker(work) }).ToArray();
+            int cursor = 0;
             try
             {
                 while (!stop.IsCancellationRequested)
                 {
                     TryCollect(() => {
-                        var active = new HashSet<string>(StringComparer.Ordinal);
-                        var works = UsesMemberChrome(work) ? Enumerable.Empty<WorkEvent>() : work.Read(WorkStore.Now.Date).Work;
-                        foreach (var item in works)
+                        if (UsesMemberChrome(work))
+                        {
+                            foreach (var poll in polls.Where(p => p.Reading.IsCompleted)) poll.Worker.StopBrowserReader();
+                            return;
+                        }
+                        var active = new List<KeyValuePair<string, string>>();
+                        foreach (var item in work.Read(WorkStore.Now.Date).Work.OrderBy(x => x.WorkId, StringComparer.Ordinal))
                             TryCollect(() => {
                                 var id = item.WorkId;
                                 var target = chat.GeminiFirstBoundUrlForSettings(id);
-                                if (!CanObserveGeminiOriginal(id, target)) return;
-                                active.Add(id);
-                                GeminiReplyPoll poll;
-                                if (!polls.TryGetValue(id, out poll))
-                                    polls.Add(id, poll = new GeminiReplyPoll { Worker = new ConversationWorker(work) });
-                                if (poll.Reading.IsCompleted)
-                                    poll.Reading = Task.Run(() => TryCollect(() => poll.Worker.ReadGeminiReplies(id, target)));
+                                if (target != null) active.Add(new KeyValuePair<string, string>(id, target));
                             });
-                        foreach (var id in polls.Keys.Except(active).ToList())
+                        if (active.Count == 0)
                         {
-                            var poll = polls[id];
-                            if (!poll.Reading.IsCompleted) continue;
-                            poll.Worker.StopBrowserReader();
-                            polls.Remove(id);
+                            foreach (var poll in polls.Where(p => p.Reading.IsCompleted)) poll.Worker.StopBrowserReader();
+                            return;
+                        }
+                        var running = new HashSet<string>(polls.Where(p => !p.Reading.IsCompleted).Select(p => p.WorkId), StringComparer.Ordinal);
+                        foreach (var poll in polls.Where(p => p.Reading.IsCompleted))
+                        {
+                            for (int attempts = 0; attempts < active.Count; ++attempts)
+                            {
+                                cursor %= active.Count;
+                                var next = active[cursor++];
+                                if (!running.Add(next.Key)) continue;
+                                poll.WorkId = next.Key;
+                                poll.Reading = Task.Run(() => TryCollect(() => {
+                                    poll.Worker.chat.RefreshGeminiListenerState(next.Key);
+                                    poll.Worker.ReadGeminiReplies(next.Key, next.Value);
+                                }));
+                                break;
+                            }
                         }
                     });
                     stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(4));
@@ -285,7 +330,7 @@ namespace DailyWorkDesk
             }
             finally
             {
-                foreach (var poll in polls.Values)
+                foreach (var poll in polls)
                 {
                     try { poll.Reading.GetAwaiter().GetResult(); }
                     finally { poll.Worker.StopBrowserReader(); }
@@ -317,6 +362,8 @@ namespace DailyWorkDesk
                 try
                 {
                     routes = chat.Binding(item.WorkId).Contacts.Where(c => chat.CanCollect(item.WorkId, c)).ToList();
+                    if (includeBrowser && !work.IsDemo && routes.Any(c => c.Agent == "Gemini" && c.Dedicated))
+                        chat.RefreshGeminiListenerState(item.WorkId);
                     geminiFirst = includeBrowser && !work.IsDemo && routes.Any(c => c.Agent == "Gemini") &&
                         chat.GeminiFirstEnabled(item.WorkId);
                 }
@@ -335,13 +382,25 @@ namespace DailyWorkDesk
                         {
                             var requests = directQueue.Where(r => r.WorkId == workId && r.Target == target).ToList();
                             var newest = requests.FirstOrDefault(r => directSends.Contains(r.Id));
-                            foreach (var request in requests.Where(r => !directSends.Contains(r.Id) || r == newest))
+                            var oldReceipt = requests.Where(WebRelay.IsExpiredDirectReceiptOnly).OrderBy(r => {
+                                DateTime checkedAt;
+                                return expiredReceiptByRequest.TryGetValue(r.Id, out checkedAt) ? checkedAt : DateTime.MinValue;
+                            }).FirstOrDefault();
+                            foreach (var request in requests.Where(r => (!directSends.Contains(r.Id) || r == newest) &&
+                                (!WebRelay.IsExpiredDirectReceiptOnly(r) || r == oldReceipt)))
                                 directJobs[request.Id] = () => ReadGeminiOriginal(workId, target, request, collectGemini);
                         }
                         // Receipt checks and sidecar delivery are separate jobs. The send priority is
                         // checked again before the sidecar claims the original page.
                         if (!includeBrowser) continue;
-                        if (geminiFirst) browserJobs.Add(() => ReadGeminiOriginal(workId, target, null, collectGemini));
+                        if (geminiFirst)
+                        {
+                            // The independent observer still collects replies. Avoid giving the
+                            // command/sidecar poll the same tab ahead of an eligible direct send.
+                            if (!route.Dedicated || !directQueue.Any(r => r.WorkId == workId &&
+                                r.Target == target && directSends.Contains(r.Id)))
+                                browserJobs.Add(() => ReadGeminiOriginal(workId, target, null, collectGemini));
+                        }
                         else if (collectGemini || !route.Dedicated) TryCollect(() => chat.UseGeminiReceipts(workId, target));
                     }
                     else if (includeBrowser && agent != "Codex" && agent != WorkBuddyHistory.Provider && !work.IsDemo)
@@ -560,7 +619,7 @@ namespace DailyWorkDesk
                 {
                     var gemini = report.Contacts.SingleOrDefault(c => c.Agent == "Gemini" && c.Dedicated && c.Target != null);
                     if (gemini == null) continue;
-                    if (!gemini.GeminiDaily) gemini.TabOperation = GeminiTabLease.Inspect(work, gemini.Target);
+                    gemini.TabOperation = GeminiTabLease.Inspect(work, gemini.Target, gemini.GeminiDaily);
                     var source = chat.Source(report.WorkId, "Gemini");
                     if (source == null || source.Thread != gemini.Target) continue;
                     if (gemini.GeminiDaily && !source.DailyBackup) continue;
@@ -645,7 +704,7 @@ namespace DailyWorkDesk
             return String.Equals(DailyChromeProfile(), profile.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string DailyChromeProfile()
+        internal static string DailyChromeProfile()
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Google", "Chrome", "User Data");
@@ -670,12 +729,48 @@ namespace DailyWorkDesk
                 .Select(m => m.Id).ToArray();
         }
 
+        private bool HasPendingDirectGeminiSend(string workId, string target)
+        {
+            var relay = new WebRelay(work, new DispatchQueue(work), new Coordination(work));
+            return relay.ReadDirectQueue().Any(item => item.WorkId == workId && item.Target == target &&
+                relay.CanPrepareDirect(item));
+        }
+
         private void ReadGeminiReplies(string workId, string target)
         {
             if (!CanObserveGeminiOriginal(workId, target)) return;
+            // A passive observer must not take the only bound tab while a registered upload is ready to send.
+            if (chat.HasEligibleGeminiSidecarUpload(workId, target)) return;
             var profile = BrowserProfile("Gemini");
             if (!String.IsNullOrWhiteSpace(profile) && IsDefaultChrome(profile)) return;
             var daily = chat.PrefersDailyGemini(workId, target);
+            if (!daily)
+            {
+                TryCollect(() => MaintainSelectedGeminiInBackground(workId, target));
+                ReadObservedGeminiReplies(workId, target, profile, false);
+                return;
+            }
+            // A separately scheduled observer must yield to an eligible direct send
+            // just as the command/sidecar sweep does; receipts and expired items do not block reads.
+            if (HasPendingDirectGeminiSend(workId, target)) return;
+            string owner = Guid.NewGuid().ToString("D");
+            if (!GeminiTabLease.Run(work, target, owner, false, processScoped: true,
+                purpose: GeminiTabLease.BackgroundRead, daily: true, background: true).Allowed)
+            {
+                if (CanReadGeminiOriginal(workId, target))
+                    chat.ReportGeminiFirstRead(workId, target, GeminiTabLease.Waiting + "，后台将重试");
+                return;
+            }
+            try
+            {
+                if (chat.PrefersDailyGemini(workId, target) && !HasPendingDirectGeminiSend(workId, target))
+                    ReadObservedGeminiReplies(workId, target, profile, true);
+            }
+            finally { GeminiTabLease.Run(work, target, owner, true); }
+        }
+
+        private void ReadObservedGeminiReplies(string workId, string target, string profile, bool daily)
+        {
             var state = "无法观察已打开的 Gemini 原会话";
             ConversationSource result = null;
             if (Directory.Exists(profile))
@@ -707,7 +802,8 @@ namespace DailyWorkDesk
             if (!CanObserveGeminiOriginal(workId, target) || daily != chat.PrefersDailyGemini(workId, target)) return;
             if (result == null || result.Thread != target)
                 result = new ConversationSource { Thread = target, State = state };
-            if (!daily && result.NeedsGeminiRestore && nextGeminiRestore <= DateTime.UtcNow && CanReadGeminiOriginal(workId, target) &&
+            if (!daily && !coordination.RequiresManagedGeminiControl(workId) && result.NeedsGeminiRestore &&
+                nextGeminiRestore <= DateTime.UtcNow && CanReadGeminiOriginal(workId, target) &&
                 ModelSettings.Read(work.DirectoryPath).AutoReconnectGemini)
             {
                 try
@@ -733,25 +829,53 @@ namespace DailyWorkDesk
             if (!automation) return;
             if (!ready) chat.ReportGeminiFirstRead(workId, target, result.State);
             // Routing a sidecar notice can wait for Codex. Keep that off the read loop.
-            else if (observed.Length != 0 && geminiNotification.IsCompleted)
-                geminiNotification = Task.Run(() => TryCollect(() => {
-                    if (CanReadGeminiOriginal(workId, target)) chat.CheckGeminiFirst(workId, observed);
-                }));
+            else if (observed.Length != 0)
+            {
+                foreach (var completed in geminiNotifications.Where(x => x.Value.IsCompleted).Select(x => x.Key).ToArray())
+                    geminiNotifications.Remove(completed);
+                if (!geminiNotifications.ContainsKey(workId))
+                    geminiNotifications[workId] = Task.Run(() => TryCollect(() => {
+                        if (CanReadGeminiOriginal(workId, target)) chat.CheckGeminiFirst(workId, observed);
+                    }));
+            }
         }
 
         private void ReadGeminiOriginal(string workId, string target, RequestItem direct, bool collectGemini)
         {
             if (!CanReadGeminiOriginal(workId, target) && direct == null) return;
+            // An expired receipt check is passive too: it must not hold the only bound tab
+            // while a registered upload is ready to be delivered.
+            if (direct != null && WebRelay.IsExpiredDirectReceiptOnly(direct) &&
+                chat.HasEligibleGeminiSidecarUpload(workId, target)) return;
+            string bindingKey = workId + "|" + target;
+            bool expiredReceipt = WebRelay.IsExpiredDirectReceiptOnly(direct);
+            DateTime retry;
+            if (browserRetry.TryGetValue(bindingKey, out retry) && retry > DateTime.UtcNow) return;
+            if (expiredReceipt && expiredReceiptByBinding.TryGetValue(bindingKey, out retry) &&
+                retry.AddSeconds(30) > DateTime.UtcNow) return;
             string owner = Guid.NewGuid().ToString("D");
-            var lease = GeminiTabLease.Run(work, target, owner, false, processScoped: true);
-            // Reuse the sender's existing exclusive Gemini-tab lease rather than race a navigation or send.
-            if (!true.Equals(Get(AsMap(json.DeserializeObject(json.Serialize(lease))), "Allowed")))
+            bool daily = chat.PrefersDailyGemini(workId, target);
+            var lease = GeminiTabLease.Run(work, target, owner, false, processScoped: true,
+                purpose: direct == null ? GeminiTabLease.BackgroundRead : expiredReceipt ? GeminiTabLease.ReceiptCheck :
+                    GeminiTabLease.Delivery, daily: daily, background: true);
+            if (!lease.Allowed)
             {
-                if (direct != null) chat.ReportGeminiCommand(workId, target, "等待绑定原页操作权", direct.Id);
+                // An already delivered request may still be polled for its answer.
+                // Failure to acquire a read slot does not change its delivery status.
+                if (direct != null && !direct.Delivered && direct.GeminiQuestionReceipt == null)
+                    chat.ReportGeminiCommand(workId, target, GeminiTabLease.Waiting, direct.Id);
+                else if (direct == null)
+                    chat.ReportRegisteredGeminiUploadWait(workId, target, "lease-unavailable", GeminiTabLease.Waiting);
                 return;
             }
             string[] observed;
-            try { observed = ReadBrowser(workId, "Gemini", target, direct, collectGemini); }
+            try
+            {
+                if (daily != chat.PrefersDailyGemini(workId, target)) return;
+                if (expiredReceipt)
+                    expiredReceiptByBinding[bindingKey] = expiredReceiptByRequest[direct.Id] = DateTime.UtcNow;
+                observed = ReadBrowser(workId, "Gemini", target, direct, collectGemini);
+            }
             finally { GeminiTabLease.Run(work, target, owner, true); }
             if (observed != null && observed.Length != 0 && CanReadGeminiOriginal(workId, target))
                 chat.CheckGeminiFirst(workId, observed);
@@ -764,6 +888,7 @@ namespace DailyWorkDesk
             bool directBound = direct != null && gemini && target == chat.GeminiFirstBoundUrlForSettings(workId);
             if (gemini ? !(directBound || CanReadGeminiOriginal(workId, target)) : !chat.IsAuthorized(workId, target)) return null;
             var relay = directBound ? new WebRelay(work, new DispatchQueue(work), new Coordination(work)) : null;
+            if (gemini) chat.RefreshRegisteredGeminiUploads(workId, target);
             string key = workId + "|" + target;
             DateTime blockedUntil;
             if (browserRetry.TryGetValue(key, out blockedUntil) && blockedUntil > DateTime.UtcNow) return null;
@@ -776,28 +901,39 @@ namespace DailyWorkDesk
             string profile = BrowserProfile(agent);
             if (!Directory.Exists(profile))
             {
-                ReportBrowserWait(workId, agent, target, gemini ? "无法观察已打开的 Gemini 原会话" :
-                    "等待配置静默归集的 Chrome 登录目录", key, collectGemini, directBound);
+                var unavailable = gemini ? "无法观察已打开的 Gemini 原会话" : "等待配置静默归集的 Chrome 登录目录";
+                if (gemini && !directBound)
+                    chat.ReportRegisteredGeminiUploadWait(workId, target, "connection-unavailable", unavailable);
+                ReportBrowserWait(workId, agent, target, unavailable, key, collectGemini, directBound);
                 return null;
             }
             string state = "等待浏览器重连";
             string temporary = null;
             string commandId = directBound ? direct.Id : null;
             bool daily = gemini && chat.PrefersDailyGemini(workId, target);
+            bool registeredUpload = false;
+            DateTimeOffset? requestStartedAt = null;
             try
             {
-                var reader = GetBrowserReader(config, profile);
                 var mode = gemini ? chat.GeminiFirstState(workId) : null;
                 var active = mode == null ? null : chat.ActiveGeminiPreparation(workId, target, mode);
                 var pending = mode != null && mode.Enabled && mode.Sidecar
                     ? mode.SidecarReplies.LastOrDefault(r => (active == null || active.Matches("reply", r.BatchId)) &&
                         chat.CanSendGeminiSidecarReply(workId, mode, r)) : null;
-                if (commandId == null && pending != null) commandId = pending.BatchId;
+                if (commandId == null && pending != null)
+                {
+                    commandId = pending.BatchId;
+                    registeredUpload = pending.RegisteredUpload;
+                    if (registeredUpload) requestStartedAt = WorkStore.Now;
+                }
+                var reader = GetBrowserReader(config, profile);
                 reader.StandardInput.WriteLine(json.Serialize(new { model = agent, target, workId,
                     appliedGeminiWorkflow = agent == "Gemini" ? coordination.ReadGeminiWorkflow() : null,
-                    executable = work.CommandExecutable, pending = pending == null ? null : new { pending.BatchId },
+                    executable = work.CommandExecutable, pending = pending == null ? null : new { pending.BatchId, pending.RegisteredUpload },
                     direct = directBound ? new { direct.Id } : null, sidecar = mode != null && mode.Enabled && mode.Sidecar,
-                    preferDaily = daily, autoReconnect = daily && ModelSettings.Read(work.DirectoryPath).AutoReconnectGemini }));
+                    preferDaily = daily, requireManagedGeminiControl = gemini && coordination.RequiresManagedGeminiControl(workId),
+                    managedRecoveryBlocked = gemini && coordination.RequiresManagedGeminiControl(workId) && HasUnconfirmedGeminiSend(workId, target),
+                    autoReconnect = daily && ModelSettings.Read(work.DirectoryPath).AutoReconnectGemini }));
                 reader.StandardInput.Flush();
                 var reply = reader.StandardOutput.ReadLineAsync();
                 if (Task.WhenAny(reply, Task.Delay(TimeSpan.FromSeconds(70))).GetAwaiter().GetResult() == reply)
@@ -816,22 +952,30 @@ namespace DailyWorkDesk
                         .Deserialize<ConversationSource>(temporary);
                     if (result != null && result.Thread == target)
                     {
+                        if (gemini && (daily != chat.PrefersDailyGemini(workId, target) ||
+                            !(directBound || CanReadGeminiOriginal(workId, target)))) return null;
                         if (directBound && target == chat.GeminiFirstBoundUrlForSettings(workId) && result.DirectQuestion != null)
                         {
-                            relay.Sent(direct.Id, WebRelay.DirectReceipt + result.DirectQuestion);
-                            if (!String.IsNullOrWhiteSpace(result.DirectAnswer))
+                            var receipt = relay.ConfirmDirectReceipt(direct.Id, result.DirectQuestion);
+                            if (receipt != null && !String.IsNullOrWhiteSpace(result.DirectAnswer))
                                 relay.Finish(direct.Id, result.DirectAnswer, result.DirectAnswerId);
                         }
-                        else if (directBound && result.State == "已同步" && result.DirectMissingAttempt != null)
-                        {
-                            var recovered = relay.RecoverDirectAfterReadback(direct.Id, result.DirectMissingAttempt);
-                            if (recovered != null) result.CommandStatus = recovered;
-                        }
-                        if (gemini && (!CanReadGeminiOriginal(workId, target) || daily != chat.PrefersDailyGemini(workId, target))) return null;
-                        if (gemini && result.CommandStatus != null) chat.ReportGeminiCommand(workId, target, result.CommandStatus, commandId);
+                        if (gemini && !CanReadGeminiOriginal(workId, target)) return null;
                         bool ready = result.State == "已同步" || result.State == "生成中";
+                        var commandStatus = result.CommandStatus ?? (registeredUpload && !ready ? result.State : null);
+                        var upload = result.UploadObservation;
+                        bool boundaryObservation = upload != null &&
+                            (upload.Code == "page-changed" || upload.Code == "bound-history-unreadable");
+                        if (gemini && upload != null && upload.WorkId == workId && upload.Target == target &&
+                            chat.GeminiFirstState(workId).SidecarReplies.Any(row => row.RegisteredUpload && row.BatchId == upload.BatchId))
+                            chat.ReportGeminiCommand(workId, target, commandStatus, upload.BatchId, true, requestStartedAt, upload);
+                        else if (gemini && commandStatus != null)
+                            chat.ReportGeminiCommand(workId, target, commandStatus, commandId, registeredUpload, requestStartedAt);
+                        result.UploadObservation = null;
                         if (ready) browserRetry.Remove(key);
-                        else browserRetry[key] = DateTime.UtcNow.AddSeconds(directBound ? 4 : 30);
+                        // A stale page epoch or unreadable history is transient; re-read in the next sweep
+                        // instead of parking the batch for the general 30-second browser backoff.
+                        else browserRetry[key] = DateTime.UtcNow.AddSeconds(directBound || boundaryObservation ? 4 : 30);
                         if (gemini && !collectGemini && !result.DailyBackup) return null;
                         // Ingest rewrites message IDs and merges earlier rows. Keep exact snapshot membership
                         // so the Gemini-first hook never mistakes an older receipt or manual import for this read.
@@ -845,7 +989,10 @@ namespace DailyWorkDesk
                 catch (ArgumentException) { state = "浏览器返回格式未识别"; }
                 catch (InvalidOperationException) { state = "浏览器返回格式未识别"; }
             }
-            if (gemini && commandId != null) chat.ReportGeminiCommand(workId, target, state, commandId);
+            if (gemini && commandId != null)
+                chat.ReportGeminiCommand(workId, target, state, commandId, registeredUpload, requestStartedAt,
+                    registeredUpload ? new GeminiUploadObservation { WorkId = workId, Target = target, BatchId = commandId,
+                        Source = "worker", Code = "connection-unavailable" } : null);
             ReportBrowserWait(workId, agent, target, state, key, collectGemini, directBound);
             return null;
         }
@@ -863,25 +1010,32 @@ namespace DailyWorkDesk
             return !String.IsNullOrWhiteSpace(profile) && IsDefaultChrome(profile);
         }
 
-        internal void OpenWebOriginal(string provider, string target, string restoreGeminiWorkId = null, string boundWorkId = null)
+        internal void OpenWebOriginal(string provider, string target, string restoreGeminiWorkId = null, string boundWorkId = null,
+            bool? expectedDaily = null, bool userNavigation = false)
+        {
+            OpenWebOriginal(provider, target, restoreGeminiWorkId, boundWorkId, expectedDaily, repairLeaseHeld: false, userNavigation: userNavigation);
+        }
+
+        private void OpenWebOriginal(string provider, string target, string restoreGeminiWorkId, string boundWorkId,
+            bool? expectedDaily, bool repairLeaseHeld, bool userNavigation = false)
         {
             if (work.IsDemo) throw new InvalidDataException("演示数据不打开实际对话。");
             target = Coordination.NormalizeWebUrl(provider, target);
             if (target == null) throw new InvalidDataException("该模型尚未绑定原对话。");
+            string requested = boundWorkId ?? restoreGeminiWorkId;
             if (provider == "Gemini")
             {
-                var requested = boundWorkId ?? restoreGeminiWorkId ?? work.Read(WorkStore.Now.Date).Work
-                    .Select(item => item.WorkId).SingleOrDefault(id => chat.PrefersDailyGemini(id, target));
-                if (requested != null && chat.PrefersDailyGemini(requested, target))
+                if (requested == null) requested = work.Read(WorkStore.Now.Date).Work.Select(item => item.WorkId)
+                    .SingleOrDefault(id => chat.PrefersDailyGemini(id, target));
+                bool daily = requested != null && chat.PrefersDailyGemini(requested, target);
+                if (expectedDaily.HasValue && (requested == null || daily != expectedDaily.Value || coordination.WebUrlFor(requested, provider) != target))
+                    throw new IOException("工作绑定或 Chrome 通道已更新，请核对后重试。");
+                if (daily)
                 {
                     if (restoreGeminiWorkId == null)
                     {
-                        var owner = Guid.NewGuid().ToString("D");
-                        var lease = AsMap(json.DeserializeObject(json.Serialize(GeminiTabLease.Run(work, target, owner, false, processScoped: true))));
-                        if (!true.Equals(Get(lease, "Allowed")))
-                            throw new IOException("Gemini 原对话正在使用，稍后再打开。 " + GeminiTabLease.Inspect(work, target));
-                        try { OpenDailyOriginal(requested, target); }
-                        finally { GeminiTabLease.Run(work, target, owner, true); }
+                        GeminiTabLease.OpenDailyWhenAvailable(work, target, () => chat.PrefersDailyGemini(requested, target),
+                            () => OpenDailyOriginal(requested, target, userNavigation: userNavigation));
                     }
                     return;
                 }
@@ -910,19 +1064,25 @@ namespace DailyWorkDesk
                         preparedEndpoint = Str(prepared, "BrowserEndpoint");
                         if (String.IsNullOrEmpty(preparedEndpoint)) throw new IOException("专用 Chrome 实例尚未核对。");
                         if (background) CheckGeminiRestore(restoreGeminiWorkId, provider, target);
-                        var token = Guid.NewGuid().ToString("D");
-                        var until = DateTime.UtcNow.AddSeconds(background ? 0 : 5);
-                        do
+                        if (!repairLeaseHeld)
                         {
-                            var lease = GeminiTabLease.Run(work, target, token, false, processScoped: true);
-                            if (true.Equals(Get(AsMap(json.DeserializeObject(json.Serialize(lease))), "Allowed")))
+                            var token = Guid.NewGuid().ToString("D");
+                            var until = DateTime.UtcNow.AddSeconds(background ? 0 : 5);
+                            do
                             {
-                                owner = token;
-                                break;
-                            }
-                            if (!background) Thread.Sleep(200);
-                        } while (DateTime.UtcNow < until);
-                        if (owner == null) throw new IOException("当前无法打开原对话。 " + GeminiTabLease.Inspect(work, target));
+                                var lease = GeminiTabLease.Run(work, target, token, false, processScoped: true,
+                                    purpose: background ? GeminiTabLease.RecoveryUse : GeminiTabLease.DailyOpen, logRefusal: background);
+                                if (lease.Allowed)
+                                {
+                                    owner = token;
+                                    break;
+                                }
+                                if (!background) Thread.Sleep(200);
+                            } while (DateTime.UtcNow < until);
+                            if (owner == null) throw new IOException("当前无法打开原对话。 " + GeminiTabLease.Inspect(work, target));
+                        }
+                        if (requested != null && (coordination.WebUrlFor(requested, provider) != target || chat.PrefersDailyGemini(requested, target)))
+                            throw new IOException("工作绑定或 Chrome 通道已更新，请核对后重试。");
                     }
                     RunBrowserOpenStep(reader, new { model = provider, target, openOriginal = true, background, preparedEndpoint,
                         trackingDirectory = Path.Combine(work.DirectoryPath, "shared-conversations", "original-opening") }, "已打开原对话");
@@ -939,14 +1099,14 @@ namespace DailyWorkDesk
             }
         }
 
-        internal static ProcessStartInfo DailyChromeLaunch(string chrome)
+        internal static ProcessStartInfo DailyChromeLaunch(string chrome, string boundTarget = null)
         {
-            return new ProcessStartInfo(chrome, "--user-data-dir=" + Quote(DailyChromeProfile()) + " --profile-directory=Default about:blank") {
+            return new ProcessStartInfo(chrome, "--user-data-dir=" + Quote(DailyChromeProfile()) + " --profile-directory=Default " + (boundTarget == null ? "about:blank" : Quote(boundTarget))) {
                 UseShellExecute = false
             };
         }
 
-        internal static void StartDailyChrome()
+        internal static bool StartDailyChrome(string boundTarget = null)
         {
             // The broker, observer and explicit open command can all see the same cold start.
             using (var gate = new Mutex(false, @"Local\DailyWorkDesk.DailyChromeLaunch"))
@@ -954,7 +1114,7 @@ namespace DailyWorkDesk
                 bool entered;
                 try { entered = gate.WaitOne(TimeSpan.FromSeconds(4)); }
                 catch (AbandonedMutexException) { entered = true; }
-                if (!entered) return;
+                if (!entered) return false;
                 try
                 {
                     var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -962,15 +1122,16 @@ namespace DailyWorkDesk
                     Directory.CreateDirectory(folder);
                     var marker = Path.Combine(folder, "daily-chrome-launch");
                     var elapsed = DateTime.UtcNow - File.GetLastWriteTimeUtc(marker);
-                    if (elapsed >= TimeSpan.Zero && elapsed < TimeSpan.FromSeconds(20)) return;
-                    LaunchDailyChrome();
+                    if (elapsed >= TimeSpan.Zero && elapsed < TimeSpan.FromSeconds(20)) return false;
+                    LaunchDailyChrome(boundTarget);
                     File.WriteAllText(marker, "", Encoding.UTF8);
+                    return true;
                 }
                 finally { gate.ReleaseMutex(); }
             }
         }
 
-        private static void LaunchDailyChrome()
+        private static void LaunchDailyChrome(string boundTarget)
         {
             var chrome = new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86,
                 Environment.SpecialFolder.LocalApplicationData }
@@ -979,24 +1140,25 @@ namespace DailyWorkDesk
                 .Select(path => Path.Combine(path, "Google", "Chrome", "Application", "chrome.exe"))
                 .FirstOrDefault(File.Exists);
             if (chrome == null) throw new FileNotFoundException("未找到日常 Chrome 的安装入口。");
-            using (Process.Start(DailyChromeLaunch(chrome))) { }
+            using (Process.Start(DailyChromeLaunch(chrome, boundTarget))) { }
         }
 
-        internal void OpenDailyOriginal(string workId, string target, bool reopenAfterClose = false, bool verifyOnly = false)
+        internal void OpenDailyOriginal(string workId, string target, bool reopenAfterClose = false, bool verifyOnly = false,
+            int? singletonCount = null, bool userNavigation = false)
         {
             var profile = BrowserProfile("Gemini");
             var config = BrowserConfig("Gemini");
-            if (!Directory.Exists(profile) || !File.Exists(config))
+            if (!userNavigation && (!Directory.Exists(profile) || !File.Exists(config)))
                 throw new InvalidDataException("找不到 Gemini 已登录浏览器的本机配置。");
 
             try
             {
-                var reader = GetBrowserReader(config, profile);
+                var reader = userNavigation ? GetBrowserReader("", DailyChromeProfile(), true) : GetBrowserReader(config, profile);
                 DateTime? openedAt = null;
                 while (true)
                 {
                     reader.StandardInput.WriteLine(json.Serialize(new { model = "Gemini", target, workId,
-                        executable = work.CommandExecutable, openDaily = true, reopenAfterClose, verifyDailyOpen = verifyOnly }));
+                        executable = work.CommandExecutable, openDaily = true, reopenAfterClose, verifyDailyOpen = verifyOnly, singletonCount, userNavigation }));
                     reader.StandardInput.Flush();
                     var read = reader.StandardOutput.ReadLineAsync();
                     if (!read.Wait(TimeSpan.FromSeconds(66)) || String.IsNullOrEmpty(read.Result))
@@ -1007,6 +1169,11 @@ namespace DailyWorkDesk
                     if (result.State == (reopenAfterClose || verifyOnly ? "已恢复日常 Chrome 原对话" : "已显示日常 Chrome 原对话")) return;
                     if (verifyOnly) throw new IOException(result.State);
                     bool absent = result.State == "已确认日常 Chrome 进程未运行";
+                    if (userNavigation && (absent || result.State == "daily-original-tab-absent"))
+                    {
+                        LaunchDailyChrome(target);
+                        return;
+                    }
                     bool starting = result.State == "已请求启动日常 Chrome，等候核对绑定原页" ||
                         result.State == "等待日常 Chrome 启动并载入绑定原页";
                     if (!absent && !starting) throw new IOException(result.State);
@@ -1037,8 +1204,11 @@ namespace DailyWorkDesk
                 throw new InvalidDataException("请先绑定该工作的原对话。");
             string profile = BrowserProfile(provider);
             if (!Directory.Exists(profile)) throw new InvalidDataException("找不到已配置的 Chrome 登录环境。");
-            bool daily = provider == "Gemini" && chat.PrefersDailyGemini(workId, target);
-            using (var gate = new Mutex(false, @"Local\DailyWorkDesk.RepairBoundWebTabs"))
+            bool daily = provider == "Gemini" && (IsDefaultChrome(profile) || chat.PrefersDailyGemini(workId, target));
+            // Daily Chrome's address-bar inspection temporarily selects candidates in a
+            // window. Dedicated Chrome uses exact CDP target IDs and can repair separately.
+            var scope = daily || IsDefaultChrome(profile) ? "Daily" : new Uri(target).Segments.Last().TrimEnd('/');
+            using (var gate = new Mutex(false, @"Local\DailyWorkDesk.RepairBoundWebTabs." + provider + "." + scope))
             {
                 bool entered;
                 try { entered = gate.WaitOne(0); }
@@ -1050,17 +1220,18 @@ namespace DailyWorkDesk
                     if (provider == "Gemini")
                     {
                         var token = Guid.NewGuid().ToString("D");
-                        var lease = AsMap(json.DeserializeObject(json.Serialize(GeminiTabLease.Run(work, target, token, false, processScoped: true))));
-                        if (!true.Equals(Get(lease, "Allowed")))
-                            throw new IOException("绑定原对话正由其它操作使用。 " + GeminiTabLease.Inspect(work, target));
+                        var lease = GeminiTabLease.Run(work, target, token, false, processScoped: true,
+                            purpose: GeminiTabLease.RecoveryUse, daily: daily);
+                        if (!lease.Allowed)
+                            throw new IOException("绑定原对话正由其它操作使用。" + lease.Detail);
                         owner = token;
                     }
                     var reader = GetBrowserReader("", profile, true);
                     var closed = RunBrowserOpenStep(reader, new { model = provider, target, closeBoundTabs = true, preferDaily = daily },
                         "已关闭绑定网址的旧标签", 50);
                     StopBrowserReader();
-                    if (coordination.WebUrlFor(workId, provider) != target ||
-                        (provider == "Gemini" && daily != chat.PrefersDailyGemini(workId, target)))
+                    if (coordination.WebUrlFor(workId, provider) != target || BrowserProfile(provider) != profile ||
+                        (provider == "Gemini" && daily != (IsDefaultChrome(profile) || chat.PrefersDailyGemini(workId, target))))
                         throw new IOException("工作绑定已变化，停止重开。");
                     if (daily)
                     {
@@ -1076,12 +1247,8 @@ namespace DailyWorkDesk
                     }
                     else
                     {
-                        if (owner != null)
-                        {
-                            GeminiTabLease.Run(work, target, owner, true);
-                            owner = null;
-                        }
-                        OpenWebOriginal(provider, target, boundWorkId: workId);
+                        OpenWebOriginal(provider, target, null, workId, expectedDaily: provider == "Gemini" ? (bool?)false : null,
+                            repairLeaseHeld: owner != null);
                     }
                     return new { Opened = true, Target = target, Closed = Get(closed, "Closed") };
                 }
@@ -1120,10 +1287,21 @@ namespace DailyWorkDesk
 
         internal static void ConnectDailyBackup(WorkStore work, string workId, string target)
         {
+            var coordination = new Coordination(work);
+            var conversation = new SharedConversation(work, coordination, new DispatchQueue(work));
+            if (!work.IsDemo && conversation.PrefersDailyGemini(workId, target))
+            {
+                GeminiTabLease.OpenDailyWhenAvailable(work, target,
+                    () => coordination.WebUrlFor(workId, "Gemini") == target && conversation.PrefersDailyGemini(workId, target),
+                    () => ApplyBrowserSettings(work, workId, target, connectDailyBackup: true, reservedDaily: true),
+                    purpose: GeminiTabLease.ModelSelection);
+                return;
+            }
             ApplyBrowserSettings(work, workId, target, connectDailyBackup: true);
         }
 
-        private static void ApplyBrowserSettings(WorkStore work, string workId, string target, bool connectDailyBackup, bool applyDailyModel = false)
+        private static void ApplyBrowserSettings(WorkStore work, string workId, string target, bool connectDailyBackup,
+            bool applyDailyModel = false, bool reservedDaily = false)
         {
             if (work.IsDemo) return;
             const string provider = "Gemini";
@@ -1138,12 +1316,13 @@ namespace DailyWorkDesk
                 throw new InvalidDataException("找不到 " + provider + " 已登录浏览器的本机配置。");
             var memberChrome = IsDefaultChrome(profile);
             string owner = null;
-            if (!memberChrome)
+            if (!reservedDaily && (!memberChrome || applyDailyModel || connectDailyBackup))
             {
                 var token = Guid.NewGuid().ToString("D");
-                var lease = GeminiTabLease.Run(work, target, token, false, processScoped: true);
-                if (!true.Equals(Get(AsMap(worker.json.DeserializeObject(worker.json.Serialize(lease))), "Allowed")))
-                    throw new InvalidDataException("Gemini 原对话正在处理消息。后续投递会自动应用设置。");
+                var lease = GeminiTabLease.Run(work, target, token, false, processScoped: true,
+                    purpose: GeminiTabLease.ModelSelection, daily: memberChrome || applyDailyModel || connectDailyBackup);
+                if (!lease.Allowed)
+                    throw new InvalidDataException("Gemini 后续投递会自动应用设置。" + lease.Detail);
                 owner = token;
             }
             try
@@ -1211,12 +1390,35 @@ namespace DailyWorkDesk
                 stream.CopyTo(content);
                 body = content.ToArray();
             }
+            byte[] rendering;
+            using (var stream = typeof(ConversationWorker).Assembly.GetManifestResourceStream("DailyWorkDesk.GeminiBackgroundRendering.cjs"))
+            using (var content = new MemoryStream())
+            {
+                stream.CopyTo(content);
+                rendering = content.ToArray();
+            }
+            using (var sha = SHA256.Create())
+                body = body.Concat(Encoding.UTF8.GetBytes("\n# Rendering adapter: " +
+                    BitConverter.ToString(sha.ComputeHash(rendering)).Replace("-", "") + "\n")).ToArray();
             string suffix;
             using (var sha = SHA256.Create())
                 suffix = BitConverter.ToString(sha.ComputeHash(body)).Replace("-", "");
             string directory = probeOnly ? Path.Combine(Path.GetTempPath(), "DailyWorkDesk") :
                 Path.Combine(work.DirectoryPath, "shared-conversations");
             string module = Path.Combine(directory, "ConversationWebReader-" + suffix + ".py");
+            string adapter = Path.ChangeExtension(module, ".rendering.cjs");
+            if (!File.Exists(adapter) || !File.ReadAllBytes(adapter).SequenceEqual(rendering))
+            {
+                Directory.CreateDirectory(directory);
+                string stage = adapter + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(stage, rendering);
+                    if (File.Exists(adapter)) File.Replace(stage, adapter, null);
+                    else File.Move(stage, adapter);
+                }
+                finally { if (File.Exists(stage)) File.Delete(stage); }
+            }
             if (!File.Exists(module) || !File.ReadAllBytes(module).SequenceEqual(body))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(module));

@@ -124,16 +124,16 @@ namespace DailyWorkDesk
         {
             string path = uri.IsFile ? uri.LocalPath : null;
             string name = path == null ? uri.GetLeftPart(UriPartial.Path) : Path.GetFileName(path);
-            bool available = path == null || (replyFile ? ConversationDisplay.CanOpenLocalFile(path) :
-                IsLocalHistoryPath(path) && File.Exists(path));
+            string artifactPath = artifact == null ? null :
+                CodexArtifacts.OpenablePath(artifact, _services.DataDirectory, _services.RelocatedDocuments);
+            bool available = path == null || (artifact != null ? artifactPath != null :
+                replyFile ? ConversationDisplay.CanOpenLocalFile(path) : IsLocalHistoryPath(path) && File.Exists(path));
             bool image = path != null && IsAttachmentImage(Path.GetExtension(path).ToLowerInvariant());
-            if (available && image && artifact != null)
-                available = CodexArtifacts.Current(artifact, _services.DataDirectory);
-            var bitmap = available && image ? ReadAttachmentBitmap(path, null, 144) : null;
+            var bitmap = available && image ? ReadAttachmentBitmap(artifactPath ?? path, null, 144) : null;
             FrameworkElement preview = bitmap == null ? null : new Image {
                 Source = bitmap, Width = 106, Height = 64, Stretch = System.Windows.Media.Stretch.Uniform
             };
-            string unavailable = artifact == null ? "本机缺失" : "原版本不可用";
+            const string unavailable = "文件不可用";
             var button = MakeActionButton("", "#F8FAFC", "#1D4ED8", "#D2DFF0");
             button.Height = Double.NaN;
             button.Padding = new Thickness(8, 4, 8, 4);
@@ -141,10 +141,10 @@ namespace DailyWorkDesk
             button.Margin = new Thickness(0, 0, 0, 4);
             button.Content = BuildDocumentFileLabel(name, available, preview, path == null, true, unavailable);
             button.IsEnabled = available;
-            button.ToolTip = name + "\n" + (path ?? uri.AbsoluteUri);
+            button.ToolTip = name + "\n" + (artifactPath ?? path ?? uri.AbsoluteUri);
             if (available && path != null)
             {
-                button.ToolTip += "\n拖到输入框可添加为附件";
+                if (artifact == null) button.ToolTip += "\n拖到输入框可添加为附件";
                 EnableAttachmentDrag(button, path, available: () =>
                     (artifact == null || CodexArtifacts.Current(artifact, _services.DataDirectory)) &&
                     (!replyFile || ConversationDisplay.CanOpenLocalFile(path)));
@@ -154,21 +154,17 @@ namespace DailyWorkDesk
                 (preview != null ? "预览图片 " : "打开资料 ");
             AutomationProperties.SetName(button, (available ? action : unavailable + " ") + name);
             button.Click += delegate {
-                if (replyFile && path != null && !ConversationDisplay.CanOpenLocalFile(path))
+                string target = artifact == null ? path : CodexArtifacts.OpenablePath(artifact, _services.DataDirectory, _services.RelocatedDocuments);
+                if (path != null && (target == null || (replyFile && artifact == null && !ConversationDisplay.CanOpenLocalFile(path))))
                 {
                     button.IsEnabled = false;
+                    button.Content = BuildDocumentFileLabel(name, false, fullWidth: true, unavailable: unavailable);
+                    AutomationProperties.SetName(button, unavailable + " " + name);
                     ShowBanner("本机文件暂不可用。", true);
                     return;
                 }
-                if (artifact != null && !CodexArtifacts.Current(artifact, _services.DataDirectory))
-                {
-                    button.IsEnabled = false;
-                    button.Content = BuildDocumentFileLabel(name, false);
-                    AutomationProperties.SetName(button, "原版本不可用 " + name);
-                    ShowBanner("文件已移走、被覆盖，或不能读取原版本。", true);
-                }
-                else if (preview != null) ShowAttachmentPreview(name, path, null, Window.GetWindow(button));
-                else UseWorkLink(uri.AbsoluteUri, true);
+                if (preview != null) ShowAttachmentPreview(name, target, null, Window.GetWindow(button));
+                else UseWorkLink(artifact == null ? uri.AbsoluteUri : new Uri(target).AbsoluteUri, true);
             };
             return button;
         }

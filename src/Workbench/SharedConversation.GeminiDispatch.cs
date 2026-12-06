@@ -24,7 +24,7 @@ namespace DailyWorkDesk
     {
         internal const string GeminiContextNoticePrefix = "每日工作台 · Gemini 上下文 [flag=false] · ";
         private const string ContextObserved = "已在绑定 Codex 对话核实";
-        private const string QueueAwaitingSteer = "已入队，尚未确认引导";
+        private const string TimelineOnly = "已归入共享时间轴";
         private static readonly Regex GeminiContextHeader = new Regex(@"\A" + Regex.Escape(GeminiContextNoticePrefix) +
             @"Gemini:[A-Za-z0-9+/]{43}=(?=。|$)", RegexOptions.Compiled);
 
@@ -62,6 +62,9 @@ namespace DailyWorkDesk
         internal object ReadGeminiDispatchStatus(string id)
         {
             var state = GeminiFirstState(id);
+            foreach (var row in state.DispatchReviews.Where(entry => entry.Flag == false))
+                row.ContextReceipt = (row.ContextReceipt ?? "").StartsWith(ContextObserved, StringComparison.Ordinal)
+                    ? ContextObserved : row.ContextClaimed ? TimelineOnly + " · 历史投递未核实" : TimelineOnly;
             return new { state.GeminiUrl, state.ExecutorThread,
                 PendingReview = state.DispatchReviews.Count(row => !row.Flag.HasValue),
                 PendingCodex = state.PendingSidecarSources.Count,
@@ -74,46 +77,31 @@ namespace DailyWorkDesk
         {
             if (store.IsDemo) return;
             string sourceId = null, attempt = null, original = null, gemini = null, executor = null;
-            bool mayDelegate = false, contextOnly = false;
+            bool mayDelegate = false;
             WithLock(id, () => {
                 var state = GeminiFirstState(id);
                 if (!state.Sidecar || !state.Enabled || !GeminiFirstMatches(id, state.GeminiUrl)) return;
                 var source = Source(id, "Gemini");
                 if (source == null || source.Thread != state.GeminiUrl) return;
-                var row = state.DispatchReviews.FirstOrDefault(entry => entry.Flag == false && !entry.ContextClaimed && GeminiAttemptElapsed(entry.ContextAttemptAt));
-                if (row == null)
-                {
-                    var pending = state.DispatchReviews.Where(entry => !entry.Flag.HasValue).ToList();
-                    if (pending.Any(entry => entry.ReviewAttempt != null && !GeminiReviewElapsed(entry))) return;
-                    row = pending.FirstOrDefault(entry => GeminiReviewElapsed(entry));
-                }
+                var pending = state.DispatchReviews.Where(entry => !entry.Flag.HasValue).ToList();
+                if (pending.Any(entry => entry.ReviewAttempt != null && !GeminiReviewElapsed(entry))) return;
+                var row = pending.FirstOrDefault(entry => GeminiReviewElapsed(entry));
                 if (row == null) return;
                 var message = source.Messages.SingleOrDefault(entry => entry.Id == row.SourceId);
                 if (message == null || !IsGeminiReviewCandidate(state, message)) return;
                 sourceId = row.SourceId; original = GeminiReplyOriginal(message);
                 gemini = state.GeminiUrl; executor = state.ExecutorThread;
                 mayDelegate = GeminiDelegationEnabled(state);
-                contextOnly = row.Flag == false;
-                if (contextOnly)
-                {
-                    row.ContextClaimed = true;
-                    row.ContextAttemptAt = WorkStore.Now.ToString("o");
-                    row.ContextReceipt = "已领取上下文投递，等待回执";
-                }
-                else
-                {
-                    attempt = Guid.NewGuid().ToString("N");
-                    row.ReviewAttempt = attempt;
-                    row.ReviewAt = WorkStore.Now.ToString("o");
-                }
+                attempt = Guid.NewGuid().ToString("N");
+                row.ReviewAttempt = attempt;
+                row.ReviewAt = WorkStore.Now.ToString("o");
                 Write(GeminiFirstFile(id), state);
             });
             if (sourceId == null) return;
             Task.Run(() => {
                 try
                 {
-                    if (contextOnly) SendGeminiContext(id, sourceId, gemini, executor, original);
-                    else FinishGeminiDispatchReview(id, sourceId, attempt, gemini, executor, original, mayDelegate);
+                    FinishGeminiDispatchReview(id, sourceId, attempt, gemini, executor, original, mayDelegate);
                 }
                 catch (IOException ex) { Program.LogRuntimeFailure(ex); }
                 catch (UnauthorizedAccessException ex) { Program.LogRuntimeFailure(ex); }
@@ -163,6 +151,7 @@ namespace DailyWorkDesk
                     else
                     {
                         row.Flag = verdict.flag;
+                        if (verdict.flag == false) row.ContextReceipt = TimelineOnly;
                         row.Task = verdict.flag == true ? verdict.task : null;
                         if (verdict.flag == true && !state.PendingSidecarSources.Contains(sourceId))
                             state.PendingSidecarSources.Add(sourceId);
@@ -172,93 +161,25 @@ namespace DailyWorkDesk
             });
         }
 
-        private void SendGeminiContext(string id, string sourceId, string gemini, string executor, string original)
+        internal static string VerifiedReceipt(string receipt)
         {
-            string receipt = null;
-            bool accepted = false, knownUnsent = false;
-            try
-            {
-                var route = coordination.CodexRouteFor(id);
-                var state = GeminiFirstState(id);
-                if (route == null || CodexUri + route.ThreadId != executor || !state.Enabled ||
-                    !state.Sidecar || !GeminiFirstMatches(id, gemini) || !File.Exists(route.CodexExe))
-                {
-                    knownUnsent = true;
-                    receipt = "绑定或本机 Codex 暂不可用，等待重试";
-                }
-                else
-                {
-                    string originalOrRead = original.Length <= 5500 ? original :
-                        "原回复较长。用 " + CommandForGeminiFirst() + "--gemini-dispatch-reply " + id + " " + sourceId + " 查看完整原文。";
-                    string notice = GeminiContextNoticePrefix + sourceId +
-                        "。仅同步原回复供了解上下文，无需回复或执行，也不启动子智能体。\n\n" + originalOrRead;
-                    accepted = coordination.GuideBoundCodex(route, Path.GetDirectoryName(store.DirectoryPath), notice,
-                        out receipt, openThread: false);
-                }
-            }
-            catch (IOException) { receipt = "Codex 上下文投递状态不明"; }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                knownUnsent = true;
-                receipt = "Codex 程序未启动，等待重试";
-            }
-            WithLock(id, () => {
-                var state = GeminiFirstState(id);
-                if (state.GeminiUrl != gemini || state.ExecutorThread != executor) return;
-                var row = state.DispatchReviews.SingleOrDefault(entry => entry.SourceId == sourceId && entry.Flag == false);
-                if (row == null || (row.ContextReceipt ?? "").StartsWith(ContextObserved, StringComparison.Ordinal)) return;
-                if (knownUnsent) row.ContextClaimed = false;
-                row.ContextReceipt = accepted ? receipt : (receipt ?? "投递未确认") + " · 已保留原回复";
-                Write(GeminiFirstFile(id), state);
-            });
+            int queue = (receipt ?? "").IndexOf("Queued message ", StringComparison.Ordinal);
+            return queue < 0 ? ContextObserved : ContextObserved + " · " + receipt.Substring(queue);
         }
 
-        private void FollowGeminiContextQueue(string id, string target, HashSet<string> observed)
+        private void ObserveLegacyGeminiContext(string id, string target, HashSet<string> observed)
         {
             var state = GeminiFirstState(id);
-            if (!state.Enabled || !state.Sidecar || state.ExecutorThread != target ||
-                !GeminiFirstMatches(id, state.GeminiUrl)) return;
-            var rows = state.DispatchReviews.Where(row => row.Flag == false && row.ContextClaimed &&
-                !String.IsNullOrEmpty(row.ContextReceipt) && !row.ContextReceipt.StartsWith(ContextObserved, StringComparison.Ordinal)).ToList();
-            if (rows.Count == 0) return;
-            var route = coordination.CodexRouteFor(id);
-            if (route == null || CodexUri + route.ThreadId != target) return;
-
-            var updated = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var row in rows)
-            {
-                string marker = GeminiContextMarker(GeminiContextNoticePrefix + row.SourceId);
-                if (marker != null && observed.Contains(marker))
-                    updated[row.SourceId] = ContextObserved + " · " + row.ContextReceipt;
-            }
-            foreach (var row in rows)
-            {
-                string receipt = row.ContextReceipt;
-                int queueRecord = receipt.IndexOf("Queued message ", StringComparison.Ordinal);
-                if (updated.ContainsKey(row.SourceId) ||
-                    !(receipt.StartsWith(QueueAwaitingSteer, StringComparison.Ordinal) ||
-                      receipt.StartsWith("Queued message ", StringComparison.Ordinal)) ||
-                    queueRecord < 0 || !Coordination.IsCodexQueueReceipt(receipt.Substring(queueRecord), route.ThreadId)) continue;
-                string marker = GeminiContextMarker(GeminiContextNoticePrefix + row.SourceId);
-                if (marker == null) continue;
-                var outcome = CodexDesktopSteer.TrySteer(route, marker, false);
-                if (outcome == DesktopSteerResult.Waiting) continue;
-                string action = outcome == DesktopSteerResult.Invoked ? CodexDesktopSteer.Invoked : CodexDesktopSteer.Unconfirmed;
-                updated[row.SourceId] = action + " · " + receipt.Substring(queueRecord);
-                break;
-            }
-            if (updated.Count == 0) return;
+            if (state.ExecutorThread != target || !GeminiFirstMatches(id, state.GeminiUrl)) return;
+            var delivered = state.DispatchReviews.Where(row => row.Flag == false && row.ContextClaimed &&
+                !(row.ContextReceipt ?? "").StartsWith(ContextObserved, StringComparison.Ordinal) &&
+                observed.Contains(GeminiContextNoticePrefix + row.SourceId)).Select(row => row.SourceId).ToList();
+            if (delivered.Count == 0) return;
             WithLock(id, () => {
                 var current = GeminiFirstState(id);
-                if (current.GeminiUrl != state.GeminiUrl || current.ExecutorThread != target) return;
-                var original = rows.Where(row => updated.ContainsKey(row.SourceId)).ToDictionary(row => row.SourceId, row => row.ContextReceipt);
-                foreach (var row in current.DispatchReviews)
-                {
-                    string previous;
-                    if (row.Flag == false && row.ContextClaimed && original.TryGetValue(row.SourceId, out previous) &&
-                        row.ContextReceipt == previous)
-                        row.ContextReceipt = updated[row.SourceId];
-                }
+                if (current.ExecutorThread != target || current.GeminiUrl != state.GeminiUrl) return;
+                foreach (var row in current.DispatchReviews.Where(row => row.Flag == false && delivered.Contains(row.SourceId)))
+                    row.ContextReceipt = VerifiedReceipt(row.ContextReceipt);
                 Write(GeminiFirstFile(id), current);
             });
         }

@@ -60,7 +60,15 @@ namespace DailyWorkDesk
         [STAThread]
         internal static int Main(string[] args)
         {
+            if (args.SequenceEqual(new[] { "--workbuddy-handoff-regression" }))
+            {
+                try { CheckWorkBuddyAttachmentHandoff(); } catch (Exception error) { Console.Error.WriteLine(error.GetType().FullName + ": " + error.Message + "\n" + error.StackTrace); return 1; }
+                Console.WriteLine("WorkBuddy attachment handoff: PASS");
+                return 0;
+            }
+
             if (args.SequenceEqual(new[] { "app-server", "proxy" })) return RunControlStub();
+            if (args.Length == 2 && args[0] == "--daily-lease-fixture") return RunDailyLeaseFixture(args[1]);
             if (args.Length == 5 && args[0] == "queue" && args[1] == "--thread" && args[3] == "--message")
             {
                 File.AppendAllText("binding-test-queue.txt", args[4] + Environment.NewLine);
@@ -90,6 +98,8 @@ namespace DailyWorkDesk
                 CheckApiSettings();
                 CheckGptKeyProfiles();
                 CheckModelSettings();
+                CheckGlobalListeningSettings();
+                CheckDailyOpenLeasePriority();
                 CheckAutoDlBoundCodex();
                 CheckRequestAttachments();
                 CheckComposerFileTransfers();
@@ -128,6 +138,10 @@ namespace DailyWorkDesk
                 CheckDotWorkbenchSnapshot();
                 CheckWorkBuddyNativeHistory();
                 CheckWorkBuddyDelivery();
+                CheckWorkBuddyWorkflow();
+                CheckWorkBuddyFlagDispatch();
+                CheckWorkBuddyGeminiUpload();
+                CheckRegisteredGeminiZeroTab();
                 CheckFileHistory();
                 Console.WriteLine("PASS: legacy JSONL, six statuses, replay and rollback, HTTPS/local links, queue persistence and receipts, native WPF controls, compound queue filters, short timestamps, sidebar hover and focus, request palettes, pending shortcut, exact-equal timestamps, filtered summary, clear all visible work filters once, stable current-work sorting, discoverable work search shortcut, visual work-card timelines and outcome marks, milestone timeline and storage, docked handoff and persistent attachments, durable as-of work timeline and version notes, categorical status dial");
                 Console.WriteLine("PASS: rounded action, input and filter templates retain the native content host, popup and keyboard focus cues");
@@ -245,7 +259,7 @@ namespace DailyWorkDesk
 
         private static void CheckCodexRouting()
         {
-            const string oldThread = "10000000-0000-4000-8000-000000000001";
+            const string oldThread = "00000000-0000-4000-8000-000000000011";
             const string dedicated = "11111111-1111-1111-1111-111111111111";
             string folder = Path.Combine(Root, "codex-routes");
             var store = new WorkStore(Path.Combine(folder, "data"));
@@ -667,7 +681,7 @@ namespace DailyWorkDesk
             const string thread = "11111111-1111-1111-1111-111111111111";
             const string gemini = "https://gemini.google.com/app/researchqa";
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
-                ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "默认路由", CodexExe = fakeCodex,
+                ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "默认路由", CodexExe = fakeCodex,
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { hourly.WorkId,
                     new WorkAssistantRoute { Gemini = gemini, CodexThreadId = thread, CodexThreadTitle = hourly.Title } } }
             }));
@@ -813,7 +827,7 @@ namespace DailyWorkDesk
             var fake = Path.Combine(root, "codex.exe");
             File.WriteAllText(fake, "fixture");
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
-                ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "默认", CodexExe = fake,
+                ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "默认", CodexExe = fake,
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute>() {
                     { work.WorkId, new WorkAssistantRoute { CodexThreadId = threadId, CodexThreadTitle = "隔离 Codex", Gemini = gemini } }
                 }
@@ -1339,7 +1353,7 @@ namespace DailyWorkDesk
             const string route = "https://gemini.google.com/app/unreadfixture";
             var coordination = new Coordination(store);
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
-                ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "合成对话",
+                ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "合成对话",
                 CodexExe = Path.Combine(Root, "codex.exe"), WorkRoutes = new Dictionary<string, WorkAssistantRoute> {
                     { work.WorkId, new WorkAssistantRoute { Gemini = route } }
                 }
@@ -1473,7 +1487,7 @@ namespace DailyWorkDesk
             Directory.CreateDirectory(store.DirectoryPath);
             string exe = Path.Combine(store.DirectoryPath, "codex.exe");
             File.WriteAllText(exe, "fixture");
-            const string assistant = "10000000-0000-4000-8000-000000000001";
+            const string assistant = "00000000-0000-4000-8000-000000000011";
             const string codex = "42eb507e-d749-4094-9548-470ea49c40dd";
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
                 ThreadId = assistant, ThreadTitle = "合成工作助手", CodexExe = exe
@@ -1528,7 +1542,7 @@ namespace DailyWorkDesk
             var store = new WorkStore(Path.Combine(Root, "task-creation-store"));
             Directory.CreateDirectory(store.DirectoryPath);
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
-                ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "合成 Codex 对话", CodexExe = Path.Combine(Root, "codex.exe")
+                ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "合成 Codex 对话", CodexExe = Path.Combine(Root, "codex.exe")
             }));
             var relay = new Coordination(store);
             const string body = "新建每小时迭代工作。\r\n下一步：梳理首轮改进。";
@@ -1598,8 +1612,8 @@ namespace DailyWorkDesk
                 command.Execute(null, assistant);
                 Assert(Descendants(window).Contains(panel) && input.Text == "本机未发送草稿" &&
                     MainWindow.WorkAssistantLink(new CoordinationRoute {
-                         ThreadId = "10000000-0000-4000-8000-000000000001"
-                     }) == "codex://threads/" + "10000000-0000-4000-8000-000000000001" &&
+                        ThreadId = "00000000-0000-4000-8000-000000000011"
+                    }) == "codex://threads/00000000-0000-4000-8000-000000000011" &&
                     MainWindow.WorkAssistantLink(null) == null &&
                     MainWindow.WorkAssistantLink(new CoordinationRoute { ThreadId = "invalid" }) == null,
                     "returning to the exact same chat retains the draft without dispatching it");
@@ -1629,7 +1643,7 @@ namespace DailyWorkDesk
             work.Status = "待确认";
             store.ImportEvent(work, null);
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
-                ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "合成 Codex 对话",
+                ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "合成 Codex 对话",
                 CodexExe = Path.Combine(Root, "codex.exe")
             }));
             using (var services = new AppServices(store))
@@ -1732,7 +1746,7 @@ namespace DailyWorkDesk
 
         private static void CheckCoordination(WorkStore store)
         {
-            var route = new CoordinationRoute { ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "合成 Codex 对话",
+            var route = new CoordinationRoute { ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "合成 Codex 对话",
                 CodexExe = Path.Combine(Root, "codex.exe") };
             route.WorkRoutes = new Dictionary<string, WorkAssistantRoute> {
                 { "work-0", new WorkAssistantRoute { Gemini = "https://gemini.google.com/app/qa123" } },
@@ -1782,7 +1796,7 @@ namespace DailyWorkDesk
                 Coordination.AssistantNotice(unlinked, executable).Contains("在本机处理事项"), "queue message uses the ticket's frozen delivery route");
             var geminiGuidance = Json.Serialize(relay.ReadAssistantContext(assistant.Id));
             Assert(geminiGuidance.Contains("一名专责子智能体") && geminiGuidance.Contains("独占操作 DesignUrl") &&
-                geminiGuidance.Contains("跳过刷新") && geminiGuidance.Contains("禁止自动补发") &&
+                geminiGuidance.Contains("已有同一原对话则复用") && geminiGuidance.Contains("保留领取，仅核对原页") &&
                 !Json.Serialize(relay.ReadAssistantContext(deepseek.Id)).Contains("独占操作 DesignUrl") &&
                 !Json.Serialize(relay.ReadAssistantContext(unlinked.Id)).Contains("独占操作 DesignUrl"),
                 "only Gemini-bound Codex turns delegate exclusive tab monitoring and bounded recovery");
@@ -2359,7 +2373,7 @@ namespace DailyWorkDesk
             store.ImportEvent(Sample(1), null);
             using (var services = new AppServices(store))
             {
-                var route = new CoordinationRoute { ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "合成对话",
+                var route = new CoordinationRoute { ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "合成对话",
                     CodexExe = Path.Combine(Root, "codex.exe") };
                 File.WriteAllText(Path.Combine(directory, "coordination-route.json"), Json.Serialize(route));
                 string document = Path.Combine(directory, "返回说明.txt");
@@ -2515,7 +2529,7 @@ namespace DailyWorkDesk
             older.RecordedAt = WorkStore.Now.AddDays(-1).ToString("o", CultureInfo.InvariantCulture);
             store.ImportEvent(older, null);
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
-                ThreadId = "10000000-0000-4000-8000-000000000001", ThreadTitle = "合成 Codex 对话", CodexExe = Path.Combine(Root, "codex.exe")
+                ThreadId = "00000000-0000-4000-8000-000000000011", ThreadTitle = "合成 Codex 对话", CodexExe = Path.Combine(Root, "codex.exe")
             }));
             using (var services = new AppServices(store))
             {
@@ -2684,6 +2698,8 @@ namespace DailyWorkDesk
             Assert(messages.Count == 2 && messages[0].Text == "合成提问" && messages[1].Text == "合成答复" &&
                 messages[1].QuestionId == messages[0].Id && WorkBuddyHistory.ReadLog(log, session, Root) == null,
                 "WorkBuddy keeps visible text, exact session and folder, and follows parent events without copying tool traces");
+            Assert(WorkBuddyHistory.ReadLog(log, session, root, includePending: false).Single().Id == "question",
+                "a pending WorkBuddy assistant segment stays out of the shared history");
             var store = new WorkStore(Path.Combine(root, "data"), demo: true);
             var work = Sample(0);
             store.ImportEvent(work, null);
@@ -2702,10 +2718,13 @@ namespace DailyWorkDesk
             chat.Ingest(work.WorkId, "WorkBuddy", incoming, verifiedWorkBuddyLog: true);
             Assert(chat.Threads(work.WorkId).Single().Replies.Single().Text == "合成答复", "native WorkBuddy messages project into their work conversation");
             chat.Ingest(work.WorkId, "WorkBuddy", new ConversationSource {
-                Thread = incoming.Thread, State = "生成中", WorkBuddyDirectoryAligned = true,
+                Thread = incoming.Thread, State = WorkBuddyHistory.Generating, WorkBuddyDirectoryAligned = true,
+                WorkBuddyGeneratingQuestionId = "pending",
                 Messages = new List<ConversationMessage> { new ConversationMessage {
                     Id = "pending", Author = "用户", Text = "尚在生成的 WorkBuddy 提问", RecordedAt = WorkStore.Now.ToString("o") } }
             }, verifiedWorkBuddyLog: true);
+            Assert(chat.Threads(work.WorkId).Single(t => t.WorkBuddyGenerating).Question.Text == "尚在生成的 WorkBuddy 提问",
+                "only the exact native working question receives the generating state");
             new DispatchQueue(store).Publish("Codex", null, "合成 Codex 事项", "合成 Codex 提问", work.WorkId);
             using (var services = new AppServices(store))
             {
@@ -2722,6 +2741,20 @@ namespace DailyWorkDesk
                 Assert(editor() != null && origin.Visibility == Visibility.Collapsed, "Codex still opens its in-app composer");
                 editor().Text = "应当保留的合成草稿";
                 select("合成提问");
+                Func<object, RichTextBox> replyBody = panel => Descendants(panel).OfType<RichTextBox>().Single(box =>
+                    AutomationProperties.GetName(box) == "回复正文");
+                Func<string, Button> disclosure = name => Descendants(view).OfType<Button>().Single(button =>
+                    AutomationProperties.GetName(button) == name);
+                Assert(replyBody(view).Visibility == Visibility.Visible && disclosure("折叠回复正文") != null &&
+                    Descendants(view).OfType<Button>().Any(button => Equals(button.Content, "查看原回复")),
+                    "a completed WorkBuddy reply starts expanded and keeps its original-reply action");
+                disclosure("折叠回复正文").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var savedReply = chat.Threads(work.WorkId).Single(t => t.Replies.Count == 1).Replies.Single();
+                Assert(replyBody(view).Visibility == Visibility.Collapsed && disclosure("展开回复正文") != null &&
+                    replyBody(Invoke(window, "BuildConversationMessage", savedReply, null, true, null)).Visibility == Visibility.Collapsed,
+                    "a manual WorkBuddy fold survives rebuilding a reply in the same thread");
+                disclosure("展开回复正文").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(replyBody(view).Visibility == Visibility.Visible, "the same WorkBuddy reply can be opened again");
                 var right = Composer(window, true);
                 var left = Composer(window);
                 var expectedModels = new[] { "Dot", "Gemini", "DeepSeek", "Codex", "WorkBuddy" };
@@ -2739,8 +2772,9 @@ namespace DailyWorkDesk
                 editor().Text = "WorkBuddy 追问草稿";
                 select("尚在生成的 WorkBuddy 提问");
                 Assert(origin.Visibility == Visibility.Visible && editor() != null && editor().Text.Length == 0 &&
-                    Descendants(view).OfType<TextBlock>().Any(label => label.Text == "暂无回复"),
-                    "unanswered WorkBuddy questions have their own empty composer");
+                    Descendants(view).OfType<TextBlock>().Count(label => label.Text == "WorkBuddy · 生成中") >= 2 &&
+                    !Descendants(view).OfType<RichTextBox>().Any(box => AutomationProperties.GetName(box) == "回复正文"),
+                    "a generating WorkBuddy question has a per-turn status and no partial reply body");
                 select("合成 Codex 提问");
                 Assert(editor() != null && editor().Text == "应当保留的合成草稿" && origin.Visibility == Visibility.Collapsed,
                     "moving through WorkBuddy history preserves a different provider's open draft");
@@ -2750,11 +2784,19 @@ namespace DailyWorkDesk
                     AutomationProperties.GetName(button).Contains("合成 Codex 提问")), "the left provider pill filters only unified history");
                 select("合成提问");
                 Assert(editor().Text == "WorkBuddy 追问草稿", "switching between threads preserves the WorkBuddy draft");
+                select("尚在生成的 WorkBuddy 提问");
+                chat.Ingest(work.WorkId, "WorkBuddy", new ConversationSource {
+                    Thread = incoming.Thread, State = "已同步", WorkBuddyDirectoryAligned = true,
+                    Messages = new List<ConversationMessage> { new ConversationMessage {
+                        Id = "finished", QuestionId = "pending", Author = WorkBuddyHistory.Provider,
+                        Text = "这是完成的 WorkBuddy 回复。", RecordedAt = WorkStore.Now.ToString("o") } }
+                }, verifiedWorkBuddyLog: true);
                 var restored = Invoke(window, "BuildSharedTimeline", work);
                 Assert(Descendants(restored).OfType<Button>().Any(button =>
                     AutomationProperties.GetName(button) == "继续 WorkBuddy 原对话" && button.Visibility == Visibility.Visible) &&
-                    Descendants(restored).OfType<TextBlock>().Any(label => label.Text == "1 条回复"),
-                    "refresh restores the selected WorkBuddy reply with the history filter still active");
+                    replyBody(restored).Visibility == Visibility.Visible && ReplyDocumentText(replyBody(restored)).Contains("这是完成的 WorkBuddy 回复。") &&
+                    !Descendants(restored).OfType<TextBlock>().Any(label => label.Text == "WorkBuddy · 生成中"),
+                    "refresh replaces generating status with the expanded final body under the same question and filter");
                 var bindingPages = (TabControl)Invoke(window, "BuildWorkBindingPages", coordination.ReadWorkBindings(work.WorkId).Single());
                 Assert(bindingPages.TabStripPlacement == Dock.Left && bindingPages.Items.OfType<TabItem>()
                     .Select(AutomationProperties.GetName).OrderBy(x => x).SequenceEqual(expectedModels.OrderBy(x => x)),
@@ -2769,6 +2811,618 @@ namespace DailyWorkDesk
             Assert(!chat.Threads(work.WorkId).Any(thread => thread.Question.Recipient == "WorkBuddy"),
                 "rebinding does not display the previous WorkBuddy conversation");
             Console.WriteLine("PASS: WorkBuddy history stays with its exact source and excludes internal text and metadata.");
+        }
+
+        private static void CheckWorkBuddyAttachmentHandoff()
+        {
+            var store = new WorkStore(Path.Combine(Root, "workbuddy-handoff-" + Guid.NewGuid().ToString("N")), demo: true);
+            var work = Sample(0);
+            store.ImportEvent(work, null);
+            const string gemini = "https://gemini.google.com/app/workbuddyhandoff";
+            const string target = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc";
+            const string body = "workbuddy，把这个发给gemini的截图分析一下，获取其内容，然后发给gemini\n" +
+                "gemini，你负责回答我现在是北京时间几点";
+            Func<byte, byte[]> png = value => {
+                var bitmap = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null,
+                    new byte[] { value, 128, 32, 255 }, 4);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                using (var memory = new MemoryStream()) { encoder.Save(memory); return memory.ToArray(); }
+            };
+            var previous = png(54);
+            var current = png(27);
+            var executable = Path.Combine(store.DirectoryPath, "codex.exe");
+            File.WriteAllText(executable, "isolated fixture; never execute");
+            File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = executable,
+                WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
+                    CodexThreadId = "21e5de08-2260-4e81-a181-868614bea6db", CodexThreadTitle = work.Title,
+                    Gemini = gemini, WorkBuddy = target } } }
+            }));
+            var queue = new DispatchQueue(store);
+            var chat = new SharedConversation(store, new Coordination(store), queue);
+            chat.ReviewWorkBuddyDispatch = (author, source) =>
+                SidecarTransmissionReview.ParseWorkBuddyDecision("{\"flag\":true,\"task\":\"请分析这张截图。\"}");
+            Func<string, ConversationMessage> row = native => new ConversationMessage {
+                Id = native, Author = "用户", Text = body, ImageCount = 1, RecordedAt = WorkStore.Now.ToString("o")
+            };
+            Action<ConversationMessage[]> observe = messages => chat.Ingest(work.WorkId, "Gemini",
+                new ConversationSource { Thread = gemini, State = "已同步",
+                    Messages = Json.Deserialize<List<ConversationMessage>>(Json.Serialize(messages)) },
+                verifiedGeminiPage: true, scheduleGeminiSummary: false);
+            Action<string,byte[]> archive = (receipt,payload) => {
+                var r = queue.Publish("Gemini", gemini, "截图测试", body, work.WorkId,
+                    new[] { new RequestFileDraft { Name = "截图.png", ImageBytes = payload } }, geminiDirect: true);
+                queue.Update(r.Id, "已转交", WebRelay.DirectReceipt + receipt);
+            };
+            var local = queue.Publish("Gemini", gemini, "同名截图", "只验证本条工作台留言的原始截图", work.WorkId,
+                new[] { new RequestFileDraft { Name = "截图.png", ImageBytes = current } }, geminiDirect: true);
+            Assert(local.GeminiQuestionReceipt == null, "local source is tested before Gemini receipt");
+            var localDraft = WorkBuddyAttachmentHandoff.FromCurrentMessage(queue, work.WorkId, local.Id + ":request").Drafts().Single();
+            Assert(localDraft.ImageBytes.SequenceEqual(current), "exact local question supplies PNG without a Gemini receipt");
+            bool mismatchBlocked = false;
+            try { WorkBuddyAttachmentHandoff.FromCurrentMessage(queue, "different-work", local.Id + ":request"); }
+            catch (InvalidDataException) { mismatchBlocked = true; }
+            Assert(mismatchBlocked, "a different work cannot reuse current message attachments");
+            queue.Update(local.Id, "已取消", "仅验证原留言附件提取，不投递。");
+            archive("用户:11111111", previous);
+            var older = row("用户:11111111");
+            observe(new[] { older });
+            var relay = new WebRelay(store, queue, new Coordination(store));
+            var candidate = queue.Publish("Gemini", gemini, "当前截图", body, work.WorkId,
+                new[] { new RequestFileDraft { Name = "截图.png", ImageBytes = current } },
+                attachmentShareUrl: gemini, geminiDirect: true);
+            queue.Update(candidate.Id, "处理中", WebRelay.DirectQueue);
+            var attempt = Guid.NewGuid().ToString("N");
+            Assert(Json.Serialize(relay.ClaimShared(candidate.Id, "用户:11111111", "1", attempt, "daily-backup"))
+                .Contains("\"Allowed\":true") &&
+                relay.RecordDirectClickReceipt(work.WorkId, candidate.Id, attempt, "用户:22222222") &&
+                queue.Read().Single(r => r.Id == candidate.Id).GeminiQuestionReceipt == null,
+                "verified click identifies the current local archive before the final receipt");
+            var now = row("用户:22222222");
+            observe(new[] { older, now });
+            for (int n = 0; n < 4 && chat.ProcessWorkBuddyDispatch(work.WorkId); n++) { }
+            var child = queue.Read().Single(r => r.Destination == WorkBuddyHistory.Provider);
+            Assert(child.Attachments.Count == 1 &&
+                WorkBuddyAttachmentHandoff.ReadSelectedPng(queue, child, child.Attachments[0]).SequenceEqual(current) &&
+                chat.WorkBuddyFlagDeliveryAllowed(child), "WorkBuddy uses current PNG bytes, not the same-named old image");
+            observe(new[] { older, now });
+            for (int n = 0; n < 4 && chat.ProcessWorkBuddyDispatch(work.WorkId); n++) { }
+            Assert(queue.Read().Count(r => r.Destination == WorkBuddyHistory.Provider) == 1, "replay preserves one assignment");
+            File.Delete(Path.Combine(queue.AttachmentFolder(child), Path.GetFileName(child.Attachments[0].StorageKey)));
+            Assert(!chat.WorkBuddyFlagDeliveryAllowed(child), "a missing PNG never falls back to text-only");
+            Assert(relay.ConfirmDirectReceipt(candidate.Id, "用户:22222222") != null,
+                "final receipt can be written independently later");
+            observe(new[] { older, now, row("用户:33333333") });
+            for (int n = 0; n < 4 && chat.ProcessWorkBuddyDispatch(work.WorkId); n++) { }
+            Assert(queue.Read().Count(r => r.Destination == WorkBuddyHistory.Provider) == 1 &&
+                chat.ReadWorkBuddyDispatchStatus(work.WorkId).Reviews.Any(r => r.Reason != null && r.Reason.Contains("唯一")),
+                "unmatched native post cannot borrow the old screenshot");
+            var composed = queue.Publish(WorkBuddyHistory.Provider, target, "本条截图交接", "请分析这张截图", work.WorkId,
+                new[] { localDraft }, sharedWorkContext: SharedConversation.BodyOnlyContext(local.Id + ":request", null));
+            Assert(composed.Target == target && composed.Body == "请分析这张截图" &&
+                composed.Attachments.Count == 1 && composed.SharedWorkContext.Contains(local.Id + ":request") &&
+                WorkBuddyAttachmentHandoff.ReadSelectedPng(queue, composed, composed.Attachments[0]).SequenceEqual(current),
+                "explicit WorkBuddy follow-up queues the selected image and text in one bound request");
+        }
+
+
+        private static void CheckWorkBuddyFlagDispatch()
+        {
+            string data = Path.Combine(Root, "workbuddy-flags-" + Guid.NewGuid().ToString("N"));
+            var store = new WorkStore(data, demo: true);
+            var work = Sample(0);
+            store.ImportEvent(work, null);
+            var executable = Path.Combine(data, "codex.exe");
+            File.WriteAllText(executable, "isolated fixture; never execute");
+            const string gemini = "https://gemini.google.com/app/workbuddyflags";
+            const string thread = "21e5de08-2260-4e81-a181-868614bea6db";
+            const string workBuddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc";
+            File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = executable,
+                WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
+                    CodexThreadId = thread, CodexThreadTitle = work.Title, Gemini = gemini, WorkBuddy = workBuddy } } }
+            }));
+            var coordination = new Coordination(store);
+            var queue = new DispatchQueue(store);
+            var chat = new SharedConversation(store, coordination, queue);
+            string id = work.WorkId;
+            Func<string, string, string, string, ConversationMessage> row = (key, author, body, parent) =>
+                new ConversationMessage { Id = key, Author = author, Text = body, QuestionId = parent,
+                    RecordedAt = WorkStore.Now.ToString("o") };
+            Action<string, string, ConversationMessage[]> observe = (provider, target, rows) => chat.Ingest(id, provider,
+                new ConversationSource { Thread = target, State = "已同步", Messages =
+                    Json.Deserialize<List<ConversationMessage>>(Json.Serialize(rows)) }, verifiedCodexRollout: provider == "Codex",
+                    verifiedGeminiPage: provider == "Gemini", scheduleGeminiSummary: false);
+            var ancient = row("old", "用户", "@WorkBuddy 旧任务不得重新登记", null);
+            observe("Gemini", gemini, new[] { ancient });
+            Assert(queue.Read().Count == 0 && chat.ReadWorkBuddyDispatchStatus(id).Reviews.Length == 0,
+                "a first verified snapshot establishes a baseline without replaying old direct assignments");
+            int calls = 0;
+            var speakers = new List<string>();
+            chat.ReviewWorkBuddyDispatch = (author, source) => {
+                calls++;
+                speakers.Add(author);
+                if (source.Contains("模拟审核服务不可用")) throw new InvalidOperationException("fixture: no usable key");
+                return SidecarTransmissionReview.ParseWorkBuddyDecision(source.Contains("用途") || source.Contains("建议找")
+                    ? "{\"flag\":false,\"task\":null}" : "{\"flag\":true,\"task\":\"请核对当前工作台界面细节。\"}");
+            };
+            var fast = row("fast", "用户", "@WorkBuddy 核对表一", null);
+            var direct = row("direct", "用户", "workbuddy，帮gemini看看工作台细节", null);
+            var mention = row("mention", "用户", "我想了解 WorkBuddy 的用途", null);
+            var tentative = row("proposal", "Gemini", "建议找 WorkBuddy", "mention");
+            var requested = row("requested", "Gemini", "请 WorkBuddy 现在核对工作台按钮标签。", "direct");
+            var sensitive = row("protected", "用户", "工作资料包含隐私，不适合发出。\n患者姓名：示例甲\n请 WorkBuddy 核对工作台。", null);
+            var unavailable = row("unavailable", "用户", "workbuddy，模拟审核服务不可用时核对按钮。", null);
+            var webRows = new[] { ancient, fast, direct, mention, tentative, requested, sensitive, unavailable };
+            observe("Gemini", gemini, webRows);
+            Assert(calls == 0 && queue.Read().Single().Body.StartsWith("核对表一", StringComparison.Ordinal),
+                "the unambiguous user prefix publishes immediately without a judge call");
+            string codex = "codex://threads/" + thread;
+            var codexQuestion = row("codex-q", "用户", "谁可以核对布局？", null);
+            observe("Codex", codex, new[] { codexQuestion });
+            observe("Codex", codex, new[] { codexQuestion, row("codex-r", "Codex", "请 WorkBuddy 检查当前布局。", "codex-q") });
+            for (int n = 0; n < 8; n++) if (!chat.ProcessWorkBuddyDispatch(id)) break;
+            var status = chat.ReadWorkBuddyDispatchStatus(id);
+            var requests = queue.Read();
+            Assert(requests.Count == 4 && requests.All(chat.WorkBuddyFlagDeliveryAllowed) &&
+                requests.Where(chat.WorkBuddyAssignmentUsesExistingTools).Single().Body == "核对表一" &&
+                speakers.Contains("用户") && speakers.Contains("Gemini") && speakers.Contains("Codex"),
+                "user, Gemini and Codex explicit tasks enter one safe native queue each");
+            Assert(status.Reviews.Count(r => r.Flag == false && r.RequestId == null) == 2 &&
+                status.Reviews.Any(r => r.Flag == null && r.Attempts == 0 && r.Stage == "需核对") &&
+                status.Reviews.Any(r => r.Flag == null && r.Attempts == 1 && r.Stage == "待审核" && r.RetryAt != null),
+                "negative flags only reach the timeline, protected candidates never reach the judge, failures wait for retry");
+            var persisted = File.ReadAllLines(Path.Combine(data, "requests", "events.jsonl")).Select(line =>
+                Json.Deserialize<Dictionary<string, object>>(line)).ToArray();
+            Assert(persisted.Length == 4 && persisted.All(r => (string)r["status"] == "受阻" &&
+                ((string)r["blocker"]).StartsWith("等待支持委派审核的工作台投递。", StringComparison.Ordinal)) &&
+                requests.All(r => r.State == "待转交"), "older workers cannot claim any new flag assignment");
+            string original = SharedConversation.NativeId("Gemini", gemini, "direct");
+            Assert(chat.Threads(id).Single(t => t.Question != null && t.Question.Id == original).Followups.Count == 2,
+                "direct and model-initiated WorkBuddy assignments stay with the original thread");
+            chat.SetWorkBuddyListening(id, false);
+            Assert(requests.All(request => !chat.WorkBuddyFlagDeliveryAllowed(request)) && !chat.ProcessWorkBuddyDispatch(id),
+                "pausing the scoped listener holds queued but unsent assignments");
+            chat.SetWorkBuddyListening(id, null);
+            observe("Gemini", gemini, webRows);
+            Assert(queue.Read().Count == 4, "native snapshot replay cannot create duplicate assignments");
+            var bySource = status.Reviews.Where(r => r.RequestId != null).ToDictionary(r => r.SourceId);
+            var waiting = requests.Single(r => r.Id == bySource[original].RequestId);
+            var suggested = requests.Single(r => r.Id == bySource[SharedConversation.NativeId("Gemini", gemini, "requested")].RequestId);
+            var fastRequest = requests.Single(r => r.Id == bySource[SharedConversation.NativeId("Gemini", gemini, "fast")].RequestId);
+            string options = new WorkBuddyOptions("hy4flash", "default").Stamp;
+            Assert(queue.AdvanceWorkBuddy(waiting, "处理中", "WorkBuddy 领取编号 0195ab11111171118111111111111111" + options) &&
+                queue.AdvanceWorkBuddy(suggested, "处理中", "WorkBuddy 领取编号 0195ab22222272228222222222222222" + options) &&
+                queue.AdvanceWorkBuddy(fastRequest, "处理中", "WorkBuddy 领取编号 0195ab33333373338333333333333333" + options),
+                "exercise persisted tracked claims and a pre-upgrade claim");
+            waiting = queue.Read().Single(r => r.Id == waiting.Id);
+            suggested = queue.Read().Single(r => r.Id == suggested.Id);
+            Assert(queue.AdvanceWorkBuddy(waiting, "处理中", WorkBuddyDelivery.CliSendCheckpoint(waiting.WorkBuddyClaim, false)) &&
+                queue.AdvanceWorkBuddy(suggested, "处理中", WorkBuddyDelivery.CliSendCheckpoint(suggested.WorkBuddyClaim, false)),
+                "persist the pre-send stage on each tracked claim");
+            suggested = queue.Read().Single(r => r.Id == suggested.Id);
+            Assert(queue.AdvanceWorkBuddy(suggested, "处理中", WorkBuddyDelivery.CliSendCheckpoint(suggested.WorkBuddyClaim, true)),
+                "persist the send boundary on that claim");
+            suggested = queue.Read().Single(r => r.Id == suggested.Id);
+            Assert(suggested.WorkBuddySendAttempted == true &&
+                queue.AdvanceWorkBuddy(suggested, "受阻", "WorkBuddy 投递状态待核对，未匹配到原生编号。"),
+                "a missing receipt remains separate from the send boundary");
+            var reloaded = new SharedConversation(store, coordination, new DispatchQueue(store)).ReadWorkBuddyDispatchStatus(id);
+            var beforeSend = reloaded.Reviews.Single(r => r.RequestId == waiting.Id);
+            var afterSend = reloaded.Reviews.Single(r => r.RequestId == suggested.Id);
+            var legacyClaim = reloaded.Reviews.Single(r => r.RequestId == fastRequest.Id);
+            Assert(beforeSend.DisplayStage == "等待送达" && beforeSend.SendAttempted == false &&
+                beforeSend.SendEvidence == "原生编号：无 · 未发起发送" && !beforeSend.HasNativeQuestionId,
+                "the persisted pre-send claim is visibly unsent");
+            Assert(afterSend.DisplayStage == "需要核对" && afterSend.SendAttempted == true &&
+                afterSend.SendEvidence == "原生编号：待确认 · 已发起发送" && !afterSend.HasNativeQuestionId &&
+                !afterSend.CanRetryReview && !chat.RetryWorkBuddyDispatch(id, afterSend.SourceId),
+                "a missing receipt after the send boundary must not offer another send or review");
+            Assert(legacyClaim.DisplayStage == "需要核对" && legacyClaim.SendAttempted == null &&
+                !legacyClaim.CanRetryReview && reloaded.RequiresReview == 3 &&
+                reloaded.Reviews.Any(r => r.Stage == "待审核" && r.CanRetryReview),
+                "legacy claims keep an unknown send state, while a judge retry remains safe before any delivery exists");
+            var cards = new StackPanel { Background = Brushes.White };
+            cards.Children.Add(MainWindow.BuildWorkBuddyDispatchCard(beforeSend, null));
+            cards.Children.Add(MainWindow.BuildWorkBuddyDispatchCard(afterSend, null));
+            cards.Measure(new Size(300, Double.PositiveInfinity));
+            cards.Arrange(new Rect(0, 0, 300, cards.DesiredSize.Height));
+            var evidenceRows = Descendants(cards).OfType<TextBlock>().Where(label => label.Text.StartsWith("原生编号", StringComparison.Ordinal)).ToArray();
+            Assert(evidenceRows.Length == 2 && evidenceRows.All(label => label.TextWrapping == TextWrapping.Wrap &&
+                label.ActualWidth > 0 && label.ActualWidth <= 300) && !Descendants(cards).OfType<Button>().Any(),
+                "on narrow cards both evidence lines remain readable and neither has a retry button");
+            var capture = new RenderTargetBitmap(300, (int)Math.Ceiling(cards.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+            capture.Render(cards);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(capture));
+            using (var image = File.Create(Path.Combine(data, "workbuddy-narrow-delivery-states.png"))) encoder.Save(image);
+            try
+            {
+                SidecarTransmissionReview.ParseWorkBuddyDecision("{\"flag\":\"true\",\"task\":\"核对\"}");
+                Assert(false, "a non-boolean verdict was accepted");
+            }
+            catch (InvalidDataException) { }
+            Console.WriteLine("PASS: shared WorkBuddy flag routing, minimized payloads, original threads, retries, and rollback holds.");
+        }
+
+        private static void CheckRegisteredGeminiZeroTab()
+        {
+            string data = Path.Combine(Root, "zero-gemini-tab-" + Guid.NewGuid().ToString("N"));
+            var store = new WorkStore(data, demo: true);
+            var work = Sample(0);
+            store.ImportEvent(work, null);
+            const string target = "https://gemini.google.com/app/zerotab";
+            string codexExecutable = Path.Combine(data, "codex.exe");
+            File.WriteAllText(codexExecutable, "isolated fixture; never execute");
+            File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = codexExecutable,
+                WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
+                    CodexThreadId = "21e5de08-2260-4e81-a181-868614bea6db", CodexThreadTitle = work.Title,
+                    Gemini = target, WorkBuddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc" } } }
+            }));
+            var coordination = new Coordination(store);
+            var dispatch = new DispatchQueue(store);
+            var chat = new SharedConversation(store, coordination, dispatch);
+            string id = work.WorkId, batch = Guid.NewGuid().ToString("N");
+            const string request = "Gemini，麻烦让 WorkBuddy 核对工作台界面，截几张图发给 Gemini。";
+            chat.Ingest(id, "Gemini", new ConversationSource { Thread = target, State = "已同步",
+                Messages = new List<ConversationMessage> { new ConversationMessage {
+                    Id = "用户:00000001", Author = "用户", Text = request, RecordedAt = WorkStore.Now.ToString("o")
+                } } }, verifiedGeminiPage: true, scheduleGeminiSummary: false);
+            string image = Path.Combine(data, "mock-screen.png");
+            File.WriteAllBytes(image, new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+            chat.QueueWorkBuddyGeminiUpload(id, batch, "用户要求原文\n" + request + "\n\n审阅需求\n请检查截图。", new[] { image });
+            string queuedAt = chat.GeminiFirstState(id).SidecarReplies.Single().QueuedAt;
+            Action<string, string, string> report = (source, code, detail) =>
+                chat.ReportGeminiCommand(id, target, detail, batch, registeredUpload: true,
+                    uploadObservation: new GeminiUploadObservation { WorkId = id, Target = target, BatchId = batch,
+                        Source = source, Code = code });
+            var relay = new WebRelay(store, dispatch, coordination);
+            foreach (string code in new[] { "binding-page-absent", "binding-page-unmanaged", "binding-page-duplicate",
+                                            "binding-inventory-unavailable" })
+            {
+                string detail = "请核对原页 · " + code;
+                report("browser", code, detail);
+                report("worker", "lease-unavailable", "另外一项后台任务临时占用操作权");
+                var row = relay.ReadGeminiQueue(id).Messages.Single(x => x.Id == batch);
+                var reply = chat.GeminiFirstState(id).SidecarReplies.Single();
+                Assert(row.State == "等待接入原页" && row.Reason == detail &&
+                    Json.Serialize(chat.CheckWorkBuddyGeminiUpload(id, batch)).Contains("等待接入绑定原页 · " + detail),
+                    "missing bound-page status remains actionable after a passive lease wait");
+                Assert(reply.Delivery.Attempts.Count == 0 && !reply.Claimed && reply.QueuedAt == queuedAt,
+                    "zero tabs cannot consume an attempt, acquire a claim or reset the deadline");
+            }
+            Assert(chat.BeginGeminiPreparation(id, target, "reply", batch, Guid.NewGuid().ToString("N"), "fixture-epoch") &&
+                !SharedConversation.GeminiUploadWaitingForOriginal(chat.GeminiFirstState(id).SidecarReplies.Single().Delivery),
+                "when the browser finds the page again it can prepare the same still-valid batch");
+            Console.WriteLine("PASS: registered Gemini zero-tab wait is actionable without spending a send attempt.");
+        }
+
+        private static void CheckWorkBuddyGeminiUpload()
+        {
+            string folder = Path.Combine(Root, "wu-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string data = Path.Combine(folder, "demo-data");
+            var store = new WorkStore(data, demo: true);
+            var work = Sample(0);
+            var other = Sample(1);
+            store.ImportEvent(work, null);
+            store.ImportEvent(other, null);
+            string executable = Path.Combine(folder, "DailyWorkDesk.exe");
+            File.Copy(Candidate, executable);
+            string codexExecutable = Path.Combine(folder, "codex.exe");
+            File.WriteAllText(codexExecutable, "isolated fixture; never execute");
+            const string gemini = "https://gemini.google.com/app/wbupload";
+            const string buddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc";
+            const string codex = "21e5de08-2260-4e81-a181-868614bea6db";
+            File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = codexExecutable,
+                WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
+                    CodexThreadId = codex, CodexThreadTitle = work.Title, Gemini = gemini, WorkBuddy = buddy } } }
+            }));
+            var coord = new Coordination(store);
+            var queue = new DispatchQueue(store);
+            var chat = new SharedConversation(store, coord, queue);
+            string id = work.WorkId;
+            const string original = "Gemini，麻烦让 WorkBuddy 核对工作台界面，截几张图发给 Gemini。";
+            string content = "用户要求原文\n" + original + "\n\n审阅需求\n请检查附件里的界面布局。";
+            var notes = Path.Combine(folder, "brief.txt");
+            File.WriteAllText(notes, content, new UTF8Encoding(false));
+            var file = Path.Combine(folder, "screen.png");
+            File.WriteAllBytes(file, new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+            var changedFile = Path.Combine(folder, "changed", "screen.png");
+            Directory.CreateDirectory(Path.GetDirectoryName(changedFile));
+            File.WriteAllBytes(changedFile, new byte[] { 137, 80, 78, 71, 13, 10, 26, 11 });
+            var changedNotes = Path.Combine(folder, "changed-brief.txt");
+            File.WriteAllText(changedNotes, content.Replace("界面布局", "界面文字"), new UTF8Encoding(false));
+            var restricted = new[] { ".env", ".env.production", "instance.ppk", "patient_keys.csv" }
+                .Select(name => Path.Combine(folder, name)).ToArray();
+            foreach (string path in restricted) File.WriteAllText(path, "isolated fixture");
+            const string anchor = "用户:00000001", wrong = "用户:00000002", different = "用户:00000003", sent = "用户:00000004";
+            var rows = new List<ConversationMessage>();
+            Action<string, string, int> append = (key, body, images) => rows.Add(new ConversationMessage {
+                Id = key, Author = "用户", Text = body, ImageCount = images, AttachmentNames = new string[0],
+                RecordedAt = WorkStore.Now.ToString("o") });
+            Action<bool> observe = verified => chat.Ingest(id, "Gemini", new ConversationSource { Thread = gemini, State = "已同步",
+                Messages = Json.Deserialize<List<ConversationMessage>>(Json.Serialize(rows)) },
+                verifiedGeminiPage: verified, scheduleGeminiSummary: false);
+            append(anchor, original, 0);
+            observe(false);
+            string origin = SharedConversation.NativeId("Gemini", gemini, anchor);
+            string batch = Guid.NewGuid().ToString("N");
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, batch, notes, file);
+            observe(true);
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, batch, notes);
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, "invalid", notes, file);
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", other.WorkId, batch, notes, file);
+            foreach (string path in restricted)
+                RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, batch, notes, path);
+            const string previousSend = "上次已把工作台截图发送给 Gemini。";
+            append("用户:00000100", previousSend, 0);
+            observe(true);
+            var pastNotes = Path.Combine(folder, "past-brief.txt");
+            File.WriteAllText(pastNotes, content.Replace(original, previousSend), new UTF8Encoding(false));
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, batch, pastNotes, file);
+            string registered = RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, batch, notes, file);
+            Assert(registered.Contains(origin) &&
+                RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, batch, notes, file, "--approval", "work-historical") == registered,
+                "a new screenshot can be registered directly and older scripts still reuse the same batch");
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, batch, notes, changedFile);
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload", id, batch, changedNotes, file);
+            Assert(chat.GeminiFirstState(id).SidecarReplies.Count == 1 && queue.Read().Count(DispatchQueue.IsGeminiUploadAudit) == 1 &&
+                chat.Source(id, "Codex") == null, "replay or payload changes do not add batches or Dot audits");
+            string attempt = Guid.NewGuid().ToString("N");
+            Assert(chat.ClaimGeminiSidecarReply(id, batch, anchor, "1", attempt) == content,
+                "claim retains an original screenshot preview indicator and the submitted review text");
+            Assert(!chat.ReleaseGeminiSidecarUnclicked(id, batch, attempt), "registered uploads require explicit no-click proof");
+            append(wrong, content, 0);
+            observe(true);
+            Assert(!chat.ReconcileSidecarClickReceipt(id, batch, wrong), "matching text does not prove a screenshot was sent");
+            Assert(RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload-check", id, batch)
+                .Contains("暂不补发"), "uncertain delivery does not authorize another send");
+            append(different, "并非本批消息的另一张图片", 1);
+            observe(true);
+            Assert(!chat.ReconcileSidecarClickReceipt(id, batch, different), "other messages cannot be claimed from similar attachments");
+            append(sent, content, 1);
+            observe(true);
+            Assert(chat.RecordSidecarClickReceipt(id, batch, attempt, sent) && chat.ReconcileSidecarClickReceipt(id, batch, sent),
+                "only the exact native message with the matching screenshot preview confirms delivery");
+            var receipt = Json.Deserialize<Dictionary<string, object>>(
+                RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload-check", id, batch));
+            Assert(Equals(receipt["NativeId"], sent) && Equals(receipt["PreviewVerified"], true) &&
+                Equals(receipt["NativeAttachmentsVerified"], true), "new CLI reads the proven receipt and preview");
+            Assert(RunExecutable(executable, 0, "--demo", "--gemini-sidecar-upload-check", id, batch).Contains(sent),
+                "the existing Dot check continues to reconcile WorkBuddy attachment tasks");
+            var saved = chat.GeminiFirstState(id);
+            saved.SidecarReplies.Single(r => r.BatchId == batch).WorkBuddyUploadApproval = "work-closed-approval";
+            File.WriteAllText(Path.Combine(data, "shared-conversations", id, "gemini-first.json"), Json.Serialize(saved));
+            Assert(RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, batch, notes, file) == registered &&
+                chat.GeminiFirstState(id).SidecarReplies.Single().NativeId == sent,
+                "a delivered legacy batch is idempotent without its closed approval");
+            string fallbackBatch = Guid.NewGuid().ToString("N"), fallbackAttempt = Guid.NewGuid().ToString("N");
+            const string fallbackEpoch = "1796384700000.15";
+            string repeated = RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, fallbackBatch, notes, file);
+            var firstRegistration = Json.Deserialize<Dictionary<string, object>>(registered);
+            var secondRegistration = Json.Deserialize<Dictionary<string, object>>(repeated);
+            Assert(Equals(firstRegistration["BatchId"], batch) && Equals(secondRegistration["BatchId"], fallbackBatch) &&
+                Equals(firstRegistration["SourceId"], origin) && Equals(secondRegistration["SourceId"], origin) &&
+                !Equals(firstRegistration["AuditId"], secondRegistration["AuditId"]) &&
+                RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, fallbackBatch, notes, file) == repeated &&
+                chat.GeminiFirstState(id).SidecarReplies.Count == 2 && queue.Read().Count(DispatchQueue.IsGeminiUploadAudit) == 2,
+                "identical bytes under the same user request get separate batch and audit IDs only with a new GUID");
+            const string secondAnchor = "用户:00000101";
+            append(secondAnchor, "已查看上一张截图。", 0);
+            observe(true);
+            Assert(chat.BeginGeminiPreparation(id, gemini, "reply", fallbackBatch, fallbackAttempt, fallbackEpoch) &&
+                chat.ClaimGeminiSidecarReply(id, fallbackBatch, secondAnchor, "1", fallbackAttempt, fallbackEpoch) == content,
+                "the repeated screenshot enters a separate send attempt bound to its page epoch");
+            Assert(!chat.RecordSidecarClickReceipt(id, fallbackBatch, fallbackAttempt, sent, fallbackEpoch),
+                "the repeated screenshot cannot reuse the first native user message ID");
+            const string fallbackNative = "用户:00000005";
+            append(fallbackNative, content, 1);
+            observe(true);
+            chat.ReportGeminiSendProgress(id, gemini, "reply", fallbackBatch, "receipt", 0, 0, fallbackAttempt, "hidden", fallbackEpoch);
+            chat.CheckGeminiFirst(id, new[] {sent, fallbackNative});
+            Assert(chat.GeminiFirstState(id).SidecarReplies.Single(r => r.BatchId == fallbackBatch).NativeId == null,
+                "a later user row with the same text and image count cannot substitute for evidence from the claimed click");
+            Assert(!chat.RecordSidecarClickReceipt(id, fallbackBatch, fallbackAttempt, fallbackNative, "another epoch") &&
+                !chat.RecordSidecarClickReceipt(id, fallbackBatch, fallbackAttempt, fallbackNative) &&
+                chat.RecordSidecarClickReceipt(id, fallbackBatch, fallbackAttempt, fallbackNative, fallbackEpoch),
+                "the browser's click observer must supply the exact page epoch for a new registered attempt");
+            var restartedStore = new WorkStore(data, demo: true);
+            var restarted = new SharedConversation(restartedStore, new Coordination(restartedStore), new DispatchQueue(restartedStore));
+            restarted.CheckGeminiFirst(id, new[] {sent, secondAnchor, fallbackNative});
+            var delivered = restarted.GeminiFirstState(id).SidecarReplies;
+            var recovered = delivered.Single(r => r.BatchId == fallbackBatch);
+            Assert(recovered.NativeId == fallbackNative && recovered.ClickNativeId == fallbackNative &&
+                recovered.Delivery.State == "delivered" && recovered.Delivery.Attempts.Single().PageVisibility == "hidden" &&
+                delivered.Single(r => r.BatchId == batch).NativeId == sent,
+                "durable click evidence after restart confirms each repeated screenshot under its own native ID");
+            var secondReceipt = Json.Deserialize<Dictionary<string, object>>(
+                RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload-check", id, fallbackBatch));
+            Assert(Equals(secondReceipt["NativeId"], fallbackNative) && Equals(secondReceipt["NativeAttachmentsVerified"], true) &&
+                queue.DotTask(id, (string)firstRegistration["AuditId"]).State == "完成" &&
+                queue.DotTask(id, (string)secondRegistration["AuditId"]).State == "完成",
+                "each repeated screenshot has its own verified native receipt and completed Dot audit");
+            var thread = restarted.Threads(id).Single(item => item.Question != null && item.Question.Id == origin);
+            foreach (string native in new[] { sent, fallbackNative })
+            {
+                var message = thread.Followups.Single(row => row.Id == SharedConversation.NativeId("Gemini", gemini, native));
+                Assert(message.IsWorkBuddyGeminiUpload && message.DelegationParentId == origin &&
+                    message.DisplayFiles.Any(path => Path.GetFileName(path) == "screen.png"),
+                    "both verified sends appear as separate attachments under the original user question");
+            }
+            CheckWorkBuddyGeminiRetry(chat, data, executable, notes, id, gemini, fallbackNative, content, codex, append, observe);
+            var document = Path.Combine(folder, "receipt-fixture.txt");
+            File.WriteAllText(document, "Test attachment for the mixed receipt.", new UTF8Encoding(false));
+            var mixedFiles = new[] { file, document };
+            var mixedBatch = Guid.NewGuid().ToString("N");
+            var mixedAttempt = Guid.NewGuid().ToString("N");
+            const string mixedAnchor = "用户:00000102", mixedNative = "用户:00000009";
+            append(mixedAnchor, "请读取下一轮的图片和文档。", 0);
+            observe(true);
+            RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, mixedBatch, notes, file, document);
+            Assert(chat.BeginGeminiPreparation(id, gemini, "reply", mixedBatch, mixedAttempt, fallbackEpoch) &&
+                chat.ClaimGeminiSidecarReply(id, mixedBatch, mixedAnchor, "10", mixedAttempt, fallbackEpoch) == content,
+                "a mixed batch claims exactly one image and one document");
+            append(mixedNative, content, 1);
+            var mixedRow = rows.Last();
+            Assert(!SharedConversation.GeminiReceiptAttachmentsMatch(mixedFiles, "10", mixedRow),
+                "the screenshot alone does not prove that the document was sent");
+            mixedRow.AttachmentNames = new[] { Path.GetFileName(document) };
+            observe(true);
+            Assert(chat.RecordSidecarClickReceipt(id, mixedBatch, mixedAttempt, mixedNative, fallbackEpoch),
+                "the browser associates the mixed batch with exactly one native click");
+            chat.CheckGeminiFirst(id, new[] { mixedAnchor, mixedNative });
+            var mixedMessage = chat.Threads(id).Single(item => item.Question.Id == origin).Followups.Single(row =>
+                row.Id == SharedConversation.NativeId("Gemini", gemini, mixedNative));
+            Assert(mixedMessage.IsWorkBuddyGeminiUpload && mixedMessage.DelegationParentId == origin &&
+                mixedMessage.DisplayFiles.Select(Path.GetFileName).OrderBy(name => name).SequenceEqual(
+                    mixedFiles.Select(Path.GetFileName).OrderBy(name => name)) &&
+                chat.GeminiFirstState(id).SidecarReplies.Single(r => r.BatchId == mixedBatch).NativeId == mixedNative,
+                "the screenshot and document both appear on the same verified WorkBuddy send under the original question");
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload-check", other.WorkId, batch);
+            coord.SetWorkContact(id, "WorkBuddy", "workbuddy://chat/066df641-b28a-4fa4-9d7b-d25200e9a62f");
+            RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload-check", id, batch);
+            Console.WriteLine("PASS: WorkBuddy Gemini image CLI uses same-work authorization, reserves one upload, and verifies native attachment receipt.");
+        }
+
+        private static void CheckWorkBuddyGeminiRetry(SharedConversation chat, string data, string executable,
+            string notes, string id, string target, string anchor, string content, string codex,
+            Action<string, string, int> append, Action<bool> observe)
+        {
+            var file = Path.Combine(Path.GetDirectoryName(executable), "background-retry.png");
+            File.WriteAllBytes(file, new byte[] { 137, 80, 78, 71, 13, 10, 26, 46 });
+            string batch = Guid.NewGuid().ToString("N");
+            string first = Guid.NewGuid().ToString("N"), second = Guid.NewGuid().ToString("N"), third = Guid.NewGuid().ToString("N");
+            RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload", id, batch, notes, file);
+            string statePath = Path.Combine(data, "shared-conversations", id, "gemini-first.json");
+            const string epoch = "1796384700000.25";
+            Action<string, string, string, string> report = (code, attemptId, pageEpoch, source) =>
+                chat.ReportGeminiCommand(id, target, "fixture diagnostic text", batch, registeredUpload: true,
+                    uploadObservation: new GeminiUploadObservation { WorkId = id, Target = target, BatchId = batch,
+                        AttemptId = attemptId, PageEpoch = pageEpoch, Source = source, Code = code });
+            foreach (string code in new[] { "prior-receipt-pending", "binding-unavailable", "lease-unavailable", "connection-unavailable" })
+            {
+                report(code, null, null, code == "lease-unavailable" || code == "connection-unavailable" ? "worker" : "browser");
+                var queued = chat.GeminiFirstState(id).SidecarReplies.Single(r => r.BatchId == batch);
+                Assert(queued.Delivery.Attempts.Count == 0 && queued.Delivery.LastObservation.Code == code,
+                    "a front-door wait records its reason without spending a send attempt");
+            }
+            Assert(chat.BeginGeminiPreparation(id, target, "reply", batch, first, epoch), "begin a tracked background send attempt");
+            chat.ReportGeminiSendProgress(id, target, "reply", batch, "preview", 1, 1, first, pageEpoch: epoch);
+            report("attachment-preview-pending", first, epoch, "browser");
+            var state = chat.GeminiFirstState(id);
+            var pending = state.SidecarReplies.Single(r => r.BatchId == batch);
+            Assert(!pending.Claimed && !chat.CanSendGeminiSidecarReply(id, state, pending), "an unclaimed temporary failure observes the saved backoff");
+            var delivery = Json.Deserialize<Dictionary<string, object>>(
+                RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload-check", id, batch));
+            Assert(delivery.ContainsKey("Delivery") && Json.Serialize(delivery["Delivery"]).Contains(first),
+                "the receipt exposes the persisted attempt independently of duplicate reason text");
+            pending.Delivery.Attempts.Last().NextCheckAt = WorkStore.Now.AddSeconds(-1).ToString("o");
+            File.WriteAllText(statePath, Json.Serialize(state));
+            chat.RefreshRegisteredGeminiUploads(id, target);
+
+            Assert(chat.BeginGeminiPreparation(id, target, "reply", batch, second) &&
+                chat.ClaimGeminiSidecarReply(id, batch, anchor, "1", second) == content,
+                "retry stays in the original batch and uses a new attempt identity");
+            chat.MarkRegisteredGeminiUploadNotClicked(id, batch, second);
+            chat.RefreshRegisteredGeminiUploads(id, target);
+            state = chat.GeminiFirstState(id);
+            pending = state.SidecarReplies.Single(r => r.BatchId == batch);
+            Assert(!pending.Claimed && pending.Delivery.Attempts.Last().NextCheckAt != null,
+                "the worker schedules a known unclicked claim without a status query");
+            pending.Delivery.Attempts.Last().NextCheckAt = WorkStore.Now.AddSeconds(-1).ToString("o");
+            File.WriteAllText(statePath, Json.Serialize(state));
+            chat.RefreshRegisteredGeminiUploads(id, target);
+            Assert(chat.BeginGeminiPreparation(id, target, "reply", batch, third) &&
+                chat.ClaimGeminiSidecarReply(id, batch, anchor, "1", third) == content,
+                "the worker releases only the earlier attempt explicitly verified as unclicked");
+            chat.ReportGeminiSendProgress(id, target, "reply", batch, "click", 0, 0, third);
+            report("receipt-pending", third, null, "browser");
+            chat.RefreshRegisteredGeminiUploads(id, target);
+            state = chat.GeminiFirstState(id);
+            pending = state.SidecarReplies.Single(r => r.BatchId == batch);
+            Assert(pending.Claimed && pending.UploadAttempt == third && pending.Delivery.Attempts.Count == 3 &&
+                !chat.CanSendGeminiSidecarReply(id, state, pending), "an uncertain click keeps the same claim and never becomes reschedulable");
+            pending.QueuedAt = WorkStore.Now.AddMinutes(-16).ToString("o");
+            File.WriteAllText(statePath, Json.Serialize(state));
+            byte[] beforeCheck = File.ReadAllBytes(statePath);
+            Assert(RunExecutable(executable, 0, "--demo", "--workbuddy-gemini-upload-check", id, batch)
+                .Contains("已过期，仅核对原页回执") && beforeCheck.SequenceEqual(File.ReadAllBytes(statePath)),
+                "checking an expired upload projects the correct status without writing the schedule");
+            var restartedStore = new WorkStore(data, demo: true);
+            var restartedCoord = new Coordination(restartedStore);
+            var restartedQueue = new DispatchQueue(restartedStore);
+            var restarted = new SharedConversation(restartedStore, restartedCoord, restartedQueue);
+            restarted.RefreshRegisteredGeminiUploads(id, target);
+            Assert(!restarted.BeginGeminiPreparation(id, target, "reply", batch, Guid.NewGuid().ToString("N")),
+                "the original fifteen-minute deadline survives restart without authorizing a resend");
+            CheckCodexAndWorkBuddyLateGeminiReceipts(restarted, data, id, target, batch, third, codex, executable, content, append, observe);
+        }
+
+        private static void CheckCodexAndWorkBuddyLateGeminiReceipts(SharedConversation chat, string data, string id, string target,
+            string lateBatch, string lateAttempt, string codex, string executable, string content,
+            Action<string, string, int> append, Action<bool> observe)
+        {
+            string codexTarget = "codex://threads/" + codex;
+            chat.Ingest(id, "Codex", new ConversationSource { Thread = codexTarget, State = "已同步",
+                Messages = new List<ConversationMessage> { new ConversationMessage {
+                    Id = "codex-registered-upload", Author = "用户", Text = "本工作上传另一张已授权的截图。",
+                    RecordedAt = WorkStore.Now.ToString("o")
+                } }
+            });
+            string questionId = chat.Source(id, "Codex").Messages.Single().Id;
+            string image = Path.Combine(Path.GetDirectoryName(executable), "codex-ui-demo.png");
+            File.WriteAllBytes(image, new byte[] { 137, 80, 78, 71, 13, 10, 26, 47 });
+            string next = Guid.NewGuid().ToString("N"), attempt = Guid.NewGuid().ToString("N");
+            const string codexContent = "请核对另一张合成截图。";
+            var registration = Json.Deserialize<Dictionary<string, object>>(
+                Json.Serialize(chat.QueueCodexGeminiUpload(id, questionId, next, codexContent, new[] { image })));
+            string audit = (string)registration["AuditId"];
+            Assert(chat.CanSendGeminiSidecarReply(id, chat.GeminiFirstState(id),
+                chat.GeminiFirstState(id).SidecarReplies.Single(r => r.BatchId == next)),
+                "an expired uncertain batch does not occupy the next registered send slot");
+
+            const string lateNative = "用户:00000006";
+            append(lateNative, content, 1);
+            observe(true);
+            Assert(chat.RecordSidecarClickReceipt(id, lateBatch, lateAttempt, lateNative) &&
+                chat.ReconcileSidecarClickReceipt(id, lateBatch, lateNative) &&
+                chat.ReconcileSidecarClickReceipt(id, lateBatch, lateNative),
+                "verified late receipt is assigned idempotently to the expired original batch");
+            Assert(chat.BeginGeminiPreparation(id, target, "reply", next, attempt) &&
+                chat.ClaimGeminiSidecarReply(id, next, lateNative, "1", attempt) == codexContent,
+                "a late receipt does not replace the later Codex batch");
+            Assert(!chat.RecordSidecarClickReceipt(id, next, attempt, lateNative),
+                "the later Codex batch cannot reuse the WorkBuddy receipt");
+            const string withoutFile = "用户:00000007", codexNative = "用户:00000008";
+            append(withoutFile, codexContent, 0);
+            append(codexNative, codexContent, 1);
+            observe(true);
+            string dispatchEvents = Path.Combine(data, "requests", "events.jsonl");
+            byte[] pendingAudit = File.ReadAllBytes(dispatchEvents);
+            Assert(!chat.ReconcileSidecarClickReceipt(id, next, withoutFile) &&
+                chat.RecordSidecarClickReceipt(id, next, attempt, codexNative) &&
+                chat.ReconcileSidecarClickReceipt(id, next, codexNative),
+                "Codex reaches the same native message and matching attachment predicate as WorkBuddy");
+            Assert(Json.Serialize(chat.CheckCodexGeminiUpload(id, next)).Contains("\"NativeAttachmentsVerified\":true") &&
+                chat.GeminiFirstState(id).SidecarReplies.Single(r => r.BatchId == lateBatch).NativeId == lateNative,
+                "each provider returns its own native attachment confirmation");
+            // Recreate the point when the native receipt has reached disk but the Dot transitions have not.
+            File.WriteAllBytes(dispatchEvents, pendingAudit);
+            var store = new WorkStore(data, demo: true);
+            var queue = new DispatchQueue(store);
+            var reloaded = new SharedConversation(store, new Coordination(store), queue);
+            Assert(queue.DotTask(id, audit).State == "待转交" &&
+                Json.Serialize(reloaded.CheckCodexGeminiUpload(id, next)).Contains(codexNative) &&
+                pendingAudit.SequenceEqual(File.ReadAllBytes(dispatchEvents)),
+                "reading the durable receipt leaves an interrupted Dot audit available for recovery");
+            reloaded.RefreshRegisteredGeminiUploads(id, target);
+            byte[] completedAudit = File.ReadAllBytes(dispatchEvents);
+            reloaded.RefreshRegisteredGeminiUploads(id, target);
+            Assert(queue.DotTask(id, audit).State == "完成" && completedAudit.SequenceEqual(File.ReadAllBytes(dispatchEvents)),
+                "worker refresh repairs an interrupted Dot audit idempotently without rewriting the original receipt");
         }
 
         private static void CheckWorkBuddyDelivery()
@@ -2891,6 +3545,148 @@ namespace DailyWorkDesk
             Assert(assigned.Count == 1 && assigned[0].Body == "核对合成条目1" && assigned[0].Target == target,
                 "verified native user assignment after first baseline, even without a timestamp, routes once to the bound WorkBuddy");
 
+        }
+
+        private static void CheckWorkBuddyWorkflow()
+        {
+            var store = new WorkStore(Path.Combine(Root, "workbuddy-workflow"), demo: true);
+            var first = Sample(0);
+            store.ImportEvent(first, null);
+            var coordination = new Coordination(store);
+            var route = new CoordinationRoute {
+                ThreadId = "50e703e8-7348-4788-9a37-4778d7fd473a", ThreadTitle = "合成默认对话",
+                CodexExe = Path.Combine(Root, "codex.exe"), WorkRoutes = new Dictionary<string, WorkAssistantRoute> {
+                    { first.WorkId, new WorkAssistantRoute { GeminiWorkflow = "旧工作私用规程" } }
+                }
+            };
+            var routePath = Path.Combine(store.DirectoryPath, "coordination-route.json");
+            File.WriteAllText(routePath, Json.Serialize(route));
+            byte[] oldRoute = File.ReadAllBytes(routePath);
+            Assert(coordination.ReadWorkBuddyWorkflow() == null, "new store starts with no applied workflow");
+            Assert(coordination.ApplyGeminiWorkflow("Gemini 独立规程", null) == "Gemini 独立规程", "Gemini has its own workflow");
+            var procedure = coordination.ApplyWorkBuddyWorkflow("只读诊断\r\n交接 Codex", null);
+            Assert(procedure == "只读诊断\n交接 Codex" && File.ReadAllBytes(Path.Combine(store.DirectoryPath, "workbuddy-workflow.md"))
+                .SequenceEqual(Encoding.UTF8.GetBytes(procedure)), "global WorkBuddy workflow normalizes newlines and saves UTF-8 without BOM");
+            bool stale = false;
+            try { coordination.ApplyWorkBuddyWorkflow("过时写入", "旧规程"); }
+            catch (InvalidDataException) { stale = true; }
+            Assert(stale && new Coordination(store).ReadWorkBuddyWorkflow() == procedure &&
+                oldRoute.SequenceEqual(File.ReadAllBytes(routePath)), "WorkBuddy workflow rejects stale edits and preserves private routes");
+
+            var second = Sample(1);
+            store.ImportEvent(second, null);
+            const string sourceOne = "https://chat.deepseek.com/a/chat/s/workflow-fixture-one";
+            const string sourceTwo = "https://chat.deepseek.com/a/chat/s/workflow-fixture-two";
+            coordination.SetWorkContact(first.WorkId, "DeepSeek", sourceOne);
+            coordination.SetWorkContact(second.WorkId, "DeepSeek", sourceTwo);
+            var queue = new DispatchQueue(store);
+            var shared = new SharedConversation(store, coordination, queue);
+            shared.Ingest(first.WorkId, "DeepSeek", new ConversationSource { Thread = sourceOne, State = "已同步",
+                Messages = new List<ConversationMessage> { new ConversationMessage {
+                    Id = "native-first", Author = "DeepSeek", Text = "WB_WORK_ONE" } }
+            }, verifiedDeepSeekPage: true);
+            shared.Ingest(second.WorkId, "DeepSeek", new ConversationSource { Thread = sourceTwo, State = "已同步",
+                Messages = new List<ConversationMessage> { new ConversationMessage {
+                    Id = "native-second", Author = "DeepSeek", Text = "WB_WORK_TWO" } }
+            }, verifiedDeepSeekPage: true);
+            var ordinary = new RequestItem { Id = "work-fixture-workflow", WorkId = first.WorkId,
+                Destination = WorkBuddyHistory.Provider, Body = "原文字段\r\n保留行尾 " };
+            var assigned = new RequestItem { Id = "wb-assignment-fixture", WorkId = first.WorkId,
+                Destination = WorkBuddyHistory.Provider, Body = ordinary.Body };
+            string direct = WorkBuddyDelivery.AssignmentBody(ordinary);
+            string delegated = WorkBuddyDelivery.AssignmentBody(assigned);
+            const string attachments = "\n\n--- 工作台附件 ---\n本轮附件";
+            string ordinaryOutbound;
+            Assert(direct == ordinary.Body && delegated.StartsWith(ordinary.Body, StringComparison.Ordinal) &&
+                delegated.Contains("当前工作绑定的共享对话") && !delegated.Contains("WB_WORK_ONE") && !delegated.Contains("WB_WORK_TWO") &&
+                WorkBuddyDelivery.TryAppendWorkflow(direct + attachments, procedure, out ordinaryOutbound) &&
+                ordinaryOutbound.StartsWith(direct + attachments, StringComparison.Ordinal) && ordinaryOutbound.EndsWith(procedure),
+                "automatic delegation keeps only the approved body and current-work scope; explicit sends retain normal workflow and attachments");
+            string payload;
+            string fullBody = new string('A', WorkBuddyDelivery.BodyLimit);
+            string fullWorkflow = new string('规', Coordination.WorkBuddyWorkflowLimit);
+            Assert(WorkBuddyDelivery.TryAppendWorkflow(fullBody, fullWorkflow, out payload) &&
+                payload.StartsWith(fullBody, StringComparison.Ordinal) && payload.EndsWith(fullWorkflow, StringComparison.Ordinal),
+                "4,000 user characters and 64,000 workflow characters fit independently without truncation");
+            Assert(!WorkBuddyDelivery.TryAppendWorkflow(direct, fullWorkflow + "外", out payload) &&
+                payload.EndsWith(fullWorkflow + "外", StringComparison.Ordinal), "workflow overflow is blocked without rewriting its text");
+            string fullContextBody = fullBody + new string('附', WorkBuddyDelivery.ContextLimit);
+            Assert(WorkBuddyDelivery.TryAppendWorkflow(fullContextBody, fullWorkflow, out payload) &&
+                payload.StartsWith(fullContextBody, StringComparison.Ordinal), "generated context has a separate allowance");
+            Assert(!WorkBuddyDelivery.TryAppendWorkflow(fullContextBody + "外", fullWorkflow, out payload),
+                "generated text cannot exceed the bounded text envelope");
+            var delivery = Activator.CreateInstance(typeof(WorkBuddyDelivery), BindingFlags.Instance | BindingFlags.NonPublic,
+                null, new object[] { store }, null);
+            var buildOutbound = typeof(WorkBuddyDelivery).GetMethod("TryBuildOutbound", BindingFlags.Instance | BindingFlags.NonPublic);
+            var tooLongBody = new RequestItem { Destination = WorkBuddyHistory.Provider, Body = fullBody + "外" };
+            object[] outboundArgs = { tooLongBody, tooLongBody.Body, null };
+            Assert(!(bool)buildOutbound.Invoke(delivery, outboundArgs) && ((string)outboundArgs[2]).StartsWith(tooLongBody.Body),
+                "user-body limit remains 4,000 even though the transport envelope is larger");
+
+            const string baseline = "8fd6eb16-e28c-4922-8556-f97b52f973fc";
+            var desktop = new RequestItem { Body = ordinary.Body, WorkBuddyDesktopBaseline = baseline,
+                WorkBuddyDesktopVerifiedAt = WorkStore.Now.ToString("o") };
+            Assert(WorkBuddyDelivery.TryAppendWorkflow(desktop.Body, procedure, out payload), "desktop workflow fits the text limit");
+            desktop.WorkBuddyDesktopBodyHash = WorkBuddyDelivery.DesktopBodyHash(payload);
+            var stamp = new WorkBuddyOptions("hy4flash", "default").Stamp;
+            string receipt = "WorkBuddy 桌面领取 " + baseline + stamp + " · body-sha256=" + desktop.WorkBuddyDesktopBodyHash;
+            Assert(WorkBuddyDelivery.DesktopBodyHashFromClaim(receipt) == desktop.WorkBuddyDesktopBodyHash &&
+                WorkBuddyDelivery.DesktopBaseline(receipt) == baseline &&
+                WorkBuddyDelivery.ClaimOptions(receipt, "fullAccess").MatchesModel("hy4flash") &&
+                WorkBuddyDelivery.ClaimOptions(receipt, "fullAccess").MatchesPermission("default"),
+                "pinned desktop payload is stored without changing the history baseline or model/permission proof");
+            var earlier = new ConversationMessage { Author = "用户", Id = baseline, RecordedAt = desktop.WorkBuddyDesktopVerifiedAt };
+            var received = new ConversationMessage { Author = "用户", Id = Guid.NewGuid().ToString("D"),
+                RecordedAt = desktop.WorkBuddyDesktopVerifiedAt, Text = payload };
+            procedure = coordination.ApplyWorkBuddyWorkflow("更新后的 WorkBuddy 规程", procedure);
+            Assert(new Coordination(store).ReadWorkBuddyWorkflow() == procedure && coordination.ReadGeminiWorkflow() == "Gemini 独立规程" &&
+                WorkBuddyDelivery.DesktopQuestion(desktop, new List<ConversationMessage> { earlier, received }) == received &&
+                WorkBuddyDelivery.DesktopQuestion(desktop, new List<ConversationMessage> { earlier, received, received }) == null,
+                "global update leaves prior desktop native proof intact and does not duplicate receipts");
+            received.Text = desktop.Body;
+            Assert(WorkBuddyDelivery.DesktopQuestion(desktop, new List<ConversationMessage> { earlier, received }) == null,
+                "a different desktop payload is not accepted as the original turn");
+            coordination.ApplyWorkBuddyWorkflow("", procedure);
+            Assert(coordination.ReadWorkBuddyWorkflow() == null && WorkBuddyDelivery.TryAppendWorkflow(direct, null, out payload) &&
+                payload == direct && coordination.ReadGeminiWorkflow() == "Gemini 独立规程", "clear restores exact original text and leaves Gemini alone");
+
+            const string buddyTarget = "workbuddy://chat/a5575a6d-54eb-4605-9f5b-72cf5a926bf9";
+            coordination.SetWorkContact(first.WorkId, WorkBuddyHistory.Provider, buddyTarget);
+            var queued = queue.Publish(WorkBuddyHistory.Provider, buddyTarget, "超限恢复", "完整正文", first.WorkId);
+            string claim = WorkBuddyDelivery.NewRequestId();
+            Assert(queue.AdvanceWorkBuddy(queued, "处理中", "WorkBuddy 领取编号 " + claim + stamp), "claim length-block fixture");
+            queued = queue.Read().Single(row => row.Id == queued.Id);
+            Assert(queue.AdvanceWorkBuddy(queued, "受阻", WorkBuddyDelivery.LegacyWorkflowTooLong), "record pre-send length failure");
+            var blocked = queue.Read().Single(row => row.Id == queued.Id);
+            var emptyNative = new List<ConversationMessage>();
+            Assert(WorkBuddyDelivery.CanRecoverWorkflowBlock(blocked) &&
+                !WorkBuddyDelivery.RecoverWorkflowBlock(queue, blocked, null), "unreadable native history cannot authorize recovery");
+            var native = new ConversationMessage { Id = Guid.NewGuid().ToString("D"), Author = "用户", WorkBuddyRequestId = claim };
+            Assert(!WorkBuddyDelivery.RecoverWorkflowBlock(queue, blocked, new List<ConversationMessage> { native }),
+                "already received claim is never requeued even before its receipt is collected");
+            var duplicateNative = new ConversationMessage { Id = Guid.NewGuid().ToString("D"), Author = "用户", WorkBuddyRequestId = claim };
+            Assert(!WorkBuddyDelivery.RecoverWorkflowBlock(queue, blocked, new List<ConversationMessage> { native, duplicateNative }),
+                "ambiguous duplicate native receipts still prove delivery and cannot authorize a resend");
+            var malformedNative = new ConversationMessage { Id = "malformed-native-id", Author = "用户", WorkBuddyRequestId = claim };
+            Assert(!WorkBuddyDelivery.RecoverWorkflowBlock(queue, blocked, new List<ConversationMessage> { malformedNative }),
+                "a matching request with a malformed native ID remains uncertain and cannot be resent");
+            blocked.Delivered = true;
+            Assert(!WorkBuddyDelivery.CanRecoverWorkflowBlock(blocked), "durable receipt prevents recovery");
+            blocked.Delivered = false;
+            blocked.WorkBuddySendAttempted = true;
+            Assert(!WorkBuddyDelivery.CanRecoverWorkflowBlock(blocked), "send boundary prevents recovery");
+            blocked.WorkBuddySendAttempted = null;
+            blocked.WorkBuddyDesktopClaimedAt = WorkStore.Now.ToString("o");
+            Assert(!WorkBuddyDelivery.CanRecoverWorkflowBlock(blocked), "desktop claim prevents recovery");
+            blocked.WorkBuddyDesktopClaimedAt = null;
+            Assert(WorkBuddyDelivery.RecoverWorkflowBlock(queue, blocked, emptyNative) &&
+                !WorkBuddyDelivery.RecoverWorkflowBlock(queue, blocked, emptyNative), "pre-send recovery is a single compare-and-swap transition");
+            var restored = queue.Read().Single(row => row.Id == blocked.Id);
+            Assert(restored.State == "待转交" && restored.Body == blocked.Body && restored.Id == blocked.Id &&
+                !WorkBuddyDelivery.CanRecoverWorkflowBlock(restored), "same request and full body survive idempotent recovery");
+            Assert(queue.AdvanceWorkBuddy(restored, "已取消", "隔离测试取消") &&
+                !WorkBuddyDelivery.CanRecoverWorkflowBlock(queue.Read().Single(row => row.Id == restored.Id)), "canceled items stay canceled");
+            Console.WriteLine("PASS: WorkBuddy global workflow, local context isolation, verbatim payload, length limit, and pinned receipt.");
         }
 
         private static void CheckRequestBadges(MainWindow window)
@@ -3711,7 +4507,7 @@ namespace DailyWorkDesk
             string exe = Path.Combine(data, "codex.exe");
             File.WriteAllText(exe, "no real Codex calls in this test");
             const string target = "https://gemini.google.com/app/gfirstdemo";
-            const string execution = "14f52d48-bd29-459a-9959-885060ba93e2";
+            const string execution = "00000000-0000-4000-8000-000000000012";
             const string monitor = "14f52d48-bd29-459a-9959-885060ba93e3";
             File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
                 ThreadId = "14f52d48-bd29-459a-9959-885060ba93e1", ThreadTitle = "默认", CodexExe = exe,
@@ -3722,8 +4518,9 @@ namespace DailyWorkDesk
             }));
             var chat = new SharedConversation(store, new Coordination(store), new DispatchQueue(store));
             string id = work.WorkId;
-            Assert(!chat.GeminiFirstEnabled(id) && chat.GeminiFirstState(id).GeminiUrl == null &&
-                chat.GeminiFirstBoundUrlForSettings(id) == target, "fresh opt-in UI can discover the preexisting dedicated Gemini URL");
+            Assert(chat.GeminiFirstEnabled(id) && chat.GeminiFirstState(id).GeminiUrl == target &&
+                chat.GeminiFirstBoundUrlForSettings(id) == target && !chat.IsAuthorized(id, target),
+                "a new default listener discovers the dedicated Gemini URL without authorizing shared context");
             try { chat.ConfigureGeminiFirst(id, true, monitor); Assert(false, "unauthorized binding can enable"); }
             catch (InvalidDataException) { }
             chat.ConfigureGeminiSidecar(id, true);
@@ -4058,12 +4855,13 @@ namespace DailyWorkDesk
             Assert(Json.Serialize(chat.CheckCodexGeminiUpload(id, uploadBatch)).Contains("暂不补发") &&
                 chat.ClaimGeminiSidecarReply(id, uploadBatch, "repeat-sent", null, retryAttempt) == null,
                 "an unknown click result does not permit duplicate sending");
-            chat.MarkCodexGeminiUploadNotClicked(id, uploadBatch, firstAttempt);
+            chat.MarkRegisteredGeminiUploadNotClicked(id, uploadBatch, firstAttempt);
+            chat.RefreshRegisteredGeminiUploads(id, chat.GeminiFirstState(id).GeminiUrl);
             Assert(Json.Serialize(chat.CheckCodexGeminiUpload(id, uploadBatch)).Contains("补发已排队"),
-                "Dot can retry a proven no-click attempt");
+                "the worker, followed by a read-only status query, exposes a proven no-click retry");
             Assert(chat.ClaimGeminiSidecarReply(id, uploadBatch, "repeat-sent", null, retryAttempt) == uploadText,
                 "the retry uses a fresh single-send grant");
-            try { chat.MarkCodexGeminiUploadNotClicked(id, uploadBatch, firstAttempt); Assert(false, "stale click proof accepted"); }
+            try { chat.MarkRegisteredGeminiUploadNotClicked(id, uploadBatch, firstAttempt); Assert(false, "stale click proof accepted"); }
             catch (InvalidDataException) { }
             add("native-no-file", "用户", uploadText, null);
             snapshot(new[] { "repeat-sent", "native-no-file" });
@@ -4166,8 +4964,9 @@ namespace DailyWorkDesk
             File.WriteAllText(config, Json.Serialize(routing));
             var coordination = new Coordination(store);
             var chat = new SharedConversation(store, coordination, new DispatchQueue(store));
-            Assert(!chat.PrefersDailyGemini(first.WorkId, firstUrl) && !chat.PrefersDailyGemini(second.WorkId, secondUrl),
-                "existing work keeps the default browser");
+            Assert(chat.PrefersDailyGemini(first.WorkId, firstUrl) && chat.PrefersDailyGemini(second.WorkId, secondUrl),
+                "works without overrides inherit daily Chrome in an existing settings store");
+            ModelSettings.Update(data, settings => settings.GeminiDefaultDailyChrome = false);
             Assert(chat.SetGeminiBrowserRoute(first.WorkId, true) == firstUrl &&
                 chat.PrefersDailyGemini(first.WorkId, firstUrl) && !chat.PrefersDailyGemini(second.WorkId, secondUrl) &&
                 !chat.PrefersDailyGemini(first.WorkId, secondUrl), "daily route is scoped to the exact work and bound URL");
@@ -4180,8 +4979,13 @@ namespace DailyWorkDesk
                 navigation.Arguments.StartsWith("--user-data-dir=\"", StringComparison.Ordinal) &&
                 navigation.Arguments.EndsWith("Google\\Chrome\\User Data\" --profile-directory=Default about:blank", StringComparison.Ordinal) &&
                 !navigation.Arguments.Contains("remote-debugging"), "cold start uses the daily profile and lets the broker open the bound URL");
+            ModelSettings.Update(data, settings => settings.GeminiDefaultDailyChrome = true);
             Assert(chat.SetGeminiBrowserRoute(first.WorkId, false) == firstUrl &&
-                !chat.PrefersDailyGemini(first.WorkId, firstUrl), "restoring the default browser preserves the binding");
+                !chat.PrefersDailyGemini(first.WorkId, firstUrl) && chat.PrefersDailyGemini(second.WorkId, secondUrl),
+                "an explicit dedicated route takes priority over the global daily default");
+            Assert(chat.SetGeminiBrowserRoute(first.WorkId, null) == firstUrl &&
+                chat.PrefersDailyGemini(first.WorkId, firstUrl) && chat.GeminiBrowserRouteOverride(first.WorkId, firstUrl) == null,
+                "restoring the global browser default preserves the binding");
             Console.WriteLine("PASS: Gemini can switch one bound work to daily Chrome without altering another binding");
         }
 
@@ -4201,7 +5005,7 @@ namespace DailyWorkDesk
                 ThreadId = "14f52d48-bd29-459a-9959-885060ba93e1", ThreadTitle = "默认",
                 CodexExe = codex,
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
-                    CodexThreadId = "14f52d48-bd29-459a-9959-885060ba93e2", CodexThreadTitle = "执行", Gemini = target } } }
+                    CodexThreadId = "00000000-0000-4000-8000-000000000012", CodexThreadTitle = "执行", Gemini = target } } }
             }));
             chat.ConfigureGeminiSidecar(work.WorkId, true);
             var relay = new WebRelay(store, dispatch, coordination);
@@ -4212,17 +5016,17 @@ namespace DailyWorkDesk
             Assert(Json.Serialize(relay.ClaimShared(older.Id, "用户:1111aaaa", attempt: attempt, page: "1795872200000"))
                 .Contains("\"Allowed\":true"), "original request has one durable claim");
             string marker = Path.Combine(data, "shared-conversations", "web-send-claims", "Gemini-" + older.Id + ".claimed");
-            Assert(relay.RecoverDirectAfterReadback(older.Id, attempt) == null && File.Exists(marker),
-                "a claim inside the receipt grace period is not released");
+            Assert(relay.ConfirmDirectReceipt(older.Id, "用户:9999ffff") == null && File.Exists(marker),
+                "a new message alone cannot confirm or release the send claim");
             File.SetLastWriteTimeUtc(marker, WorkStore.Now.UtcDateTime.AddMinutes(-4));
             chat.ReportGeminiCommand(work.WorkId, target, "等待核对本轮原页消息", older.Id);
             var newer = publish("新用户追问");
             var before = relay.ReadGeminiQueue(work.WorkId);
             Assert(before.NextSendId == newer.Id && before.Messages.Any(r => r.Id == older.Id && r.State == "待核对原页" &&
                 r.LatestCheck.Detail == "等待核对本轮原页消息"), "queue shows claim reconciliation separately from eligible LIFO traffic");
-            Assert(relay.RecoverDirectAfterReadback(older.Id, Guid.NewGuid().ToString("N")) == null && File.Exists(marker) &&
-                relay.RecoverDirectAfterReadback(older.Id, attempt).Contains("重新排队") && !File.Exists(marker),
-                "automatic recovery releases only the exact examined attempt");
+            Assert(!relay.ReleaseDirectUnclicked(older.Id, Guid.NewGuid().ToString("N")) && File.Exists(marker) &&
+                relay.ReleaseDirectUnclicked(older.Id, attempt) && !File.Exists(marker),
+                "only an explicit unclicked record for the exact attempt releases the claim");
             var recovered = relay.ReadGeminiQueue(work.WorkId);
             Assert(recovered.Messages.Single(r => r.Id == newer.Id).Position == 1 &&
                 recovered.Messages.Single(r => r.Id == older.Id).Position == 2 &&
@@ -4232,15 +5036,16 @@ namespace DailyWorkDesk
                 .Contains("\"Allowed\":false"), "an older recovered request cannot jump the newest eligible send");
             Assert(Json.Serialize(relay.ClaimShared(newer.Id, "用户:2222bbbb", attempt: attempt))
                 .Contains("\"Allowed\":true") &&
-                relay.Sent(newer.Id, WebRelay.DirectReceipt + "用户:3333cccc").State == "已转交" &&
-                relay.RecoverDirectAfterReadback(newer.Id, attempt) == null && relay.ReadGeminiQueue(work.WorkId).NextSendId == older.Id,
+                relay.RecordDirectClickReceipt(work.WorkId, newer.Id, attempt, "用户:3333cccc") &&
+                relay.ConfirmDirectReceipt(newer.Id, "用户:3333cccc").State == "已转交" &&
+                !relay.ReleaseDirectUnclicked(newer.Id, attempt) && relay.ReadGeminiQueue(work.WorkId).NextSendId == older.Id,
                 "a native receipt prevents release and successful delivery advances the queue");
             Assert(Json.Serialize(relay.ClaimShared(older.Id, "用户:3333cccc", attempt: attempt, page: "daily-backup"))
                 .Contains("\"Allowed\":true"), "the daily Chrome send uses the same durable claim");
             File.SetLastWriteTimeUtc(marker, WorkStore.Now.UtcDateTime.AddMinutes(-4));
             Assert(Json.Serialize(relay.DirectPayload(dispatch.Read().Single(x => x.Id == older.Id)))
-                .Contains("\"CanCheckMissingReceipt\":false") &&
-                relay.RecoverDirectAfterReadback(older.Id, attempt) == null && File.Exists(marker) &&
+                .Contains("\"ClickNativeId\":null") &&
+                relay.ConfirmDirectReceipt(older.Id, "用户:9999ffff") == null && File.Exists(marker) &&
                 relay.ReleaseDirectUnclicked(older.Id, attempt), "only known unclicked daily claims can be released");
             var state = chat.GeminiFirstState(work.WorkId);
             var now = WorkStore.Now;
@@ -4256,7 +5061,7 @@ namespace DailyWorkDesk
             var expiredUpload = new GeminiSidecarReply { BatchId = Guid.NewGuid().ToString("N"),
                 QueuedAt = now.AddMinutes(-16).ToString("o"), Text = "已过期且核实未点击的附件回传",
                 Claimed = true, UploadNotClicked = true, CodexQuestionId = "fixture",
-                CodexThread = "codex://threads/" + "10000000-0000-4000-8000-000000000002" };
+                CodexThread = "codex://threads/00000000-0000-4000-8000-000000000012" };
             state.SidecarReplies.AddRange(new[] { oldest, waiting, complete, queued, undocumented, expiredUpload });
             string workFolder = Path.Combine(data, "shared-conversations", work.WorkId);
             File.WriteAllText(Path.Combine(workFolder, "gemini-first.json"), Json.Serialize(state), new UTF8Encoding(false));
@@ -4366,7 +5171,7 @@ namespace DailyWorkDesk
             const string privateContent = "保留前文 <oai-mem-citation><citation_entries>SECRET_MEM_PATH</citation_entries></oai-mem-citation> 保留后文\n" +
                 "<codex_internal_context scope=\"rollout\">SECRET_RUNTIME</codex_internal_context>\n" +
                 "<oai-mem-citation>\n~~~\nSECRET_FENCED_INTERNAL\n~~~\n</oai-mem-citation>\n" +
-                "### **完整结论**\n- [实验报告.pdf](D:/fixtures/output.pdf) 正文 *强调* 和 \u0060name_id\u0060 以及原样 x_y\n" +
+                "### **完整结论**\n- [实验报告.pdf](D:/private/output.pdf) 正文 *强调* 和 \u0060name_id\u0060 以及原样 x_y\n" +
                 "> 引用正文\n~~~xml\n<oai-mem-citation>本段仅举例</oai-mem-citation>\n~~~\n" +
                 "内联 \u0060<environment_context>内联示例</environment_context>\u0060。" +
                 "保留不配对标签 <environment_context> 与普通 <note>标签</note>。";
@@ -4377,7 +5182,7 @@ namespace DailyWorkDesk
                 assembled.Contains("引用正文") && assembled.Contains("<oai-mem-citation>本段仅举例</oai-mem-citation>") &&
                 assembled.Contains("<environment_context>内联示例</environment_context>") && assembled.Contains("<note>标签</note>") &&
                 !assembled.Contains("SECRET_MEM_PATH") && !assembled.Contains("SECRET_RUNTIME") && !assembled.Contains("SECRET_FENCED_INTERNAL") &&
-                !assembled.Contains("**完整结论**") && !assembled.Contains("](D:/fixtures/output.pdf)"),
+                !assembled.Contains("**完整结论**") && !assembled.Contains("](D:/private/output.pdf)"),
                 "Markdown rendering retains prose and code, removes only closed private prose blocks, and avoids exposing link expressions");
             Assert(text.Inlines.OfType<System.Windows.Documents.Span>().Any(span => span.Inlines.OfType<System.Windows.Documents.Bold>().Any()),
                 "bold is rendered natively rather than dropped alongside its content");
@@ -4479,7 +5284,7 @@ namespace DailyWorkDesk
                     "every node renders its own summary and distinct verified attachment before any click");
                 var excerpt = MainWindow.DocumentReplySummary(privateContent);
                 Assert(excerpt.Contains("完整结论") && excerpt.Contains("实验报告.pdf") &&
-                    !excerpt.Contains("SECRET") && !excerpt.Contains("D:/fixtures") && !excerpt.Contains("本段仅举例"),
+                    !excerpt.Contains("SECRET") && !excerpt.Contains("D:/private") && !excerpt.Contains("本段仅举例"),
                     "summary is readable prose without archival markers, raw links or code fences");
                 projection.State = "本轮生成中";
                 var rebuilt = Invoke(window, "BuildCodexDocumentNodes", projection, false);
@@ -4542,6 +5347,109 @@ namespace DailyWorkDesk
             Console.WriteLine("PASS: Gemini process-lock ownership, drain, switch persistence, and manual reclaim.");
         }
 
+        private const string DailyLeaseTarget = "https://gemini.google.com/app/dailyopenfixture";
+
+        private static WorkStore DailyLeaseFixtureStore(bool external)
+        {
+            return new WorkStore(Path.Combine(Root, "daily-open-fixture"),
+                executable: external ? Path.Combine(Root, "external", "DailyWorkDesk.exe") : Candidate, demo: true);
+        }
+
+        private static int RunDailyLeaseFixture(string kind)
+        {
+            if (kind != "same" && kind != "external" && kind != "dedicated") return 2;
+            var store = DailyLeaseFixtureStore(kind == "external");
+            var owner = Guid.NewGuid().ToString("D");
+            bool daily = kind != "dedicated";
+            var acquired = GeminiTabLease.Run(store, DailyLeaseTarget, owner, false, processScoped: true,
+                purpose: GeminiTabLease.BackgroundRead, daily: daily, background: true);
+            if (!acquired.Allowed) return 3;
+            try
+            {
+                using (var process = Process.GetCurrentProcess()) Console.WriteLine(process.Id);
+                if (Console.ReadLine() != "release") return 4;
+            }
+            finally { GeminiTabLease.Run(store, DailyLeaseTarget, owner, true); }
+            if (kind != "same") return 0;
+            var next = GeminiTabLease.Run(store, DailyLeaseTarget, owner, false, processScoped: true,
+                purpose: GeminiTabLease.BackgroundRead, daily: true, background: true);
+            if (next.Allowed) GeminiTabLease.Run(store, DailyLeaseTarget, owner, true);
+            Console.WriteLine(next.Allowed ? "reacquired" : "yielded");
+            return next.Allowed ? 5 : 0;
+        }
+
+        private static void CheckDailyOpenLeasePriority()
+        {
+            var store = DailyLeaseFixtureStore(false);
+            var history = Path.Combine(store.DirectoryPath, "shared-conversations", "gemini-tab-leases", "dailyopenfixture.events.jsonl");
+            Func<Process, string> read = child => {
+                var reading = child.StandardOutput.ReadLineAsync();
+                Assert(reading.Wait(5000) && reading.Result != null, "isolated worker publishes its lock status");
+                return reading.Result;
+            };
+            foreach (var kind in new[] { "external", "dedicated", "same" })
+            {
+                using (var child = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--daily-lease-fixture " + kind) {
+                    WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardInput = true }))
+                {
+                    Task opening = null;
+                    using (var finishOpen = new ManualResetEventSlim(false))
+                    {
+                        try
+                        {
+                            string holder = read(child);
+                            Assert(holder == child.Id.ToString() && GeminiTabLease.Inspect(store, DailyLeaseTarget, true)
+                                .Contains("PID " + holder), "holder is the distinct live worker process");
+                            if (kind == "same")
+                            {
+                                int count = File.ReadAllLines(history).Length;
+                                int opens = 0;
+                                opening = Task.Run(() => GeminiTabLease.OpenDailyWhenAvailable(store, DailyLeaseTarget,
+                                    () => true, () => { Interlocked.Increment(ref opens); finishOpen.Wait(6000); }, waitSeconds: 6));
+                                var clock = Stopwatch.StartNew();
+                                while (File.ReadAllLines(history).Length == count && clock.ElapsedMilliseconds < 4000) Thread.Sleep(25);
+                                Assert(File.ReadAllLines(history).Length > count && opens == 0, "same-instance open waits for the worker to finish");
+                                child.StandardInput.WriteLine("release");
+                                Assert(read(child) == "yielded", "existing worker yields its next lease to the foreground open");
+                                finishOpen.Set();
+                                opening.GetAwaiter().GetResult();
+                                Assert(opens == 1 && GeminiTabLease.Inspect(store, DailyLeaseTarget, true) == "标签操作权空闲",
+                                    "foreground opens once under its own lease and returns it");
+                            }
+                            else
+                            {
+                                string detail = null;
+                                try { GeminiTabLease.OpenDailyWhenAvailable(store, DailyLeaseTarget, () => true,
+                                    () => { throw new InvalidOperationException("unexpected opening"); }, waitSeconds: 2); }
+                                catch (IOException error) { detail = error.Message; }
+                                Assert(detail != null && detail.Contains("PID " + holder) && !detail.Contains("已等待"),
+                                    "a different application or browser mode keeps the original exclusive lease");
+                                child.StandardInput.WriteLine("release");
+                            }
+                            Assert(child.WaitForExit(5000) && child.ExitCode == 0, "isolated holder exits after normal release");
+                        }
+                        finally
+                        {
+                            finishOpen.Set();
+                            child.StandardInput.Close();
+                            child.WaitForExit(5000);
+                        }
+                    }
+                }
+            }
+            bool failedOpen = false;
+            try { GeminiTabLease.OpenDailyWhenAvailable(store, DailyLeaseTarget, () => true,
+                () => { throw new IOException("isolated open failed"); }); }
+            catch (IOException error) { failedOpen = error.Message == "isolated open failed"; }
+            Assert(failedOpen && GeminiTabLease.Inspect(store, DailyLeaseTarget, true) == "标签操作权空闲",
+                "opening errors release the exclusive lease");
+            var events = File.ReadAllLines(history).Select(line => Json.Deserialize<Dictionary<string, object>>(line)).ToList();
+            Assert(new[] { "获取", "拒绝", "释放" }.All(action => events.Any(row => Equals(row["Action"], action))),
+                "the local event log records acquisition, rejection and release");
+            Console.WriteLine("PASS: daily Gemini open receives the next exclusive lease across processes without taking another instance or profile's lease.");
+        }
+
         private static void CheckModelSettings()
         {
             var store = new WorkStore(Path.Combine(Root, "model-settings"), demo: true);
@@ -4570,6 +5478,16 @@ namespace DailyWorkDesk
                 Assert((string)((TabItem)tabs.Items[0]).Header == "API Key" && (string)((TabItem)tabs.Items[1]).Header == "Coding Plan",
                     "API credentials and Gemini website have independent tabs");
                 CheckAutoDlSettingsTab(window, tabs, store.DirectoryPath);
+                var workflow = (UIElement)((TabItem)tabs.Items[4]).Content;
+                var workflowEditor = Descendants(workflow).OfType<TextBox>().Single();
+                var loadWorkflow = Descendants(workflow).OfType<Button>().Single(button => Equals(button.Content, "填入默认模板"));
+                var saveWorkflow = Descendants(workflow).OfType<Button>().Single(button => Equals(button.Content, "保存并应用"));
+                loadWorkflow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(workflowEditor.Text == Coordination.WorkBuddyWorkflowTemplate && services.Coordination.ReadWorkBuddyWorkflow() == null,
+                    "WorkBuddy template fills the editor before applying");
+                saveWorkflow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(services.Coordination.ReadWorkBuddyWorkflow() == Coordination.WorkBuddyWorkflowTemplate,
+                    "the settings tab applies the WorkBuddy editor text");
                 var cards = api.Children.OfType<Border>().ToArray();
                 var apiChoices = cards.Select(card => Descendants(card).OfType<ComboBox>().Single(c => AutomationProperties.GetName(c).EndsWith("API 模型"))).ToArray();
                 var webChoices = Descendants(coding.Children[0]).OfType<ComboBox>().ToArray();
@@ -4620,6 +5538,89 @@ namespace DailyWorkDesk
                     "restoring original webpage choice preserves API settings");
                 window.Close();
             }
+        }
+
+        private static void CheckGlobalListeningSettings()
+        {
+            var store = new WorkStore(Path.Combine(Root, "global-listening-" + Guid.NewGuid().ToString("N")), demo: true);
+            var first = Sample(0);
+            var unbound = Sample(1);
+            store.ImportEvent(first, null);
+            store.ImportEvent(unbound, null);
+            const string target = "https://gemini.google.com/app/listeninga";
+            string executable = Path.Combine(store.DirectoryPath, "codex.exe");
+            File.WriteAllText(executable, "not invoked in the isolated test");
+            File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                ThreadId = "3e20ce20-b57e-4f6f-bda3-6898cc974cb1", ThreadTitle = "默认", CodexExe = executable,
+                WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { first.WorkId, new WorkAssistantRoute {
+                    Gemini = target, CodexThreadId = "fd0a0ca4-616d-444b-b2a5-0736c5993e87", CodexThreadTitle = first.Title } } }
+            }));
+            using (var services = new AppServices(store))
+            {
+                var chat = services.Conversation;
+                var state = chat.GeminiFirstState(first.WorkId);
+                Assert(state.Enabled && state.Sidecar && state.GeminiDelegationUrl == target &&
+                    chat.WorkBuddyListeningEnabled(first.WorkId) && !chat.GeminiFirstState(unbound.WorkId).Enabled,
+                    "default listeners require exact Gemini and Codex bindings, with research enabled on that original only");
+                var window = new MainWindow(services);
+                var panel = Invoke(window, "BuildDefaultListeningSettings", ModelSettings.Read(store.DirectoryPath));
+                var switches = Descendants(panel).OfType<ToggleButton>().Where(toggle => !(toggle is CheckBox))
+                    .ToDictionary(AutomationProperties.GetName);
+                var labels = new[] { "Codex 委托监听", "允许 Gemini 研究委托", "WorkBuddy 原对话监听" };
+                Assert(labels.All(label => switches[label].IsChecked == true) && Descendants(panel).OfType<Button>().Any(button =>
+                    Equals(button.Content, "让已有工作跟随全局")), "Coding Plan exposes all listener defaults and an explicit apply action");
+                foreach (var label in labels)
+                {
+                    switches[label].IsChecked = false;
+                    switches[label].RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+                Assert(!chat.GeminiFirstState(first.WorkId).Enabled && !chat.WorkBuddyListeningEnabled(first.WorkId) &&
+                    !ModelSettings.Read(store.DirectoryPath).DefaultGeminiResearchDelegation,
+                    "saving defaults updates inherited settings without configuring each work");
+                chat.ConfigureGeminiSidecar(first.WorkId, true);
+                state = chat.GeminiFirstState(first.WorkId);
+                Assert(state.Enabled && state.GeminiDelegationUrl == null, "the existing work can enable Codex listening without allowing model research delegation");
+                chat.ConfigureGeminiDelegation(first.WorkId, true);
+                chat.SetWorkBuddyListening(first.WorkId, true);
+                Assert(chat.GeminiFirstState(first.WorkId).GeminiDelegationUrl == target && chat.WorkBuddyListeningEnabled(first.WorkId),
+                    "per-work overrides are independent, persistent and take priority over disabled defaults");
+                var scoped = Invoke(window, "BuildWorkListeningSettings", first.WorkId);
+                var choices = Descendants(scoped).OfType<ComboBox>().ToDictionary(AutomationProperties.GetName);
+                Assert(labels.All(label => Equals(choices[label].SelectedItem, "开启")), "work collection settings reflect current overrides");
+                foreach (var label in labels) choices[label].SelectedItem = "跟随全局默认";
+                state = chat.GeminiFirstState(first.WorkId);
+                Assert(!state.Enabled && !state.CodexDelegationListeningOverride.HasValue && !state.GeminiResearchDelegationOverride.HasValue &&
+                    !chat.WorkBuddyListeningEnabled(first.WorkId) && !chat.WorkBuddyListeningOverride(first.WorkId).HasValue,
+                    "resetting an override makes the work follow the current global default again");
+                window.Close();
+                chat.ConfigureGeminiSidecar(first.WorkId, true);
+                Assert(SharedConversation.ExplicitUserCodexTask("接下来核对监听，codex，分析一下是否可以替换网页。") &&
+                    !SharedConversation.ExplicitUserCodexTask("接下来引用示例，codex，分析一下是否可以替换网页。") &&
+                    !SharedConversation.ExplicitUserCodexTask("> Codex，分析一下。") &&
+                    !SharedConversation.ExplicitUserCodexTask("Codex，请不要发送文件。"),
+                    "direct recognition accepts an explicit address after a neutral lead-in and excludes quoted or withheld requests");
+                var stamp = WorkStore.Now.ToString("o");
+                chat.Ingest(first.WorkId, "Gemini", new ConversationSource { Thread = target, State = "已同步",
+                    Messages = new List<ConversationMessage> {
+                        new ConversationMessage { Id = "a-question", Author = "用户", RecordedAt = stamp,
+                            Text = "接下来核对监听，codex，分析一下是否可以替换网页。" },
+                        new ConversationMessage { Id = "a-reply", Author = "Gemini", QuestionId = "a-question", RecordedAt = stamp,
+                            Text = "我保持待命。" }
+                    } }, verifiedGeminiPage: true, scheduleGeminiSummary: false);
+                chat.CheckGeminiFirst(first.WorkId, new[] { "a-question", "a-reply" });
+                string question = SharedConversation.NativeId("Gemini", target, "a-question");
+                Assert(chat.GeminiFirstState(first.WorkId).BatchId == null &&
+                    !SharedConversation.GeminiDelegationEnabled(chat.GeminiFirstState(first.WorkId)),
+                    "activating a listener takes a baseline and does not replay any prior user turn");
+                chat.ReadOrRecoverGeminiUserDelegation(first.WorkId, question, true);
+                state = chat.GeminiFirstState(first.WorkId);
+                Assert(state.BatchSources.SequenceEqual(new[] { question }) && state.RecoveredUserDelegations.SequenceEqual(new[] { question }),
+                    "explicit recovery queues exactly the native user source without treating it as a model research assignment");
+                chat.ReadOrRecoverGeminiUserDelegation(first.WorkId, question, true);
+                Assert(chat.GeminiFirstState(first.WorkId).BatchId == state.BatchId &&
+                    chat.GeminiFirstState(first.WorkId).PendingSidecarSources.Count == 0, "the same recovered native source cannot be queued twice");
+            }
+            Console.WriteLine("PASS: listener settings distinguish explicitly addressed Codex, Gemini model research requests, and WorkBuddy collection.");
         }
 
         private static void CheckAutoDlBoundCodex()
@@ -4683,9 +5684,9 @@ namespace DailyWorkDesk
 
         private static void CheckAutoDlSettingsTab(MainWindow window, TabControl tabs, string directory)
         {
-            Assert(tabs.Items.Count == 4 && Equals(((TabItem)tabs.Items[2]).Header, "AutoDL") &&
-                Equals(((TabItem)tabs.Items[3]).Header, "Gemini 工作规程"),
-                "AutoDL appears next to Coding Plan");
+            Assert(tabs.Items.Count == 5 && Equals(((TabItem)tabs.Items[2]).Header, "AutoDL") &&
+                Equals(((TabItem)tabs.Items[3]).Header, "Gemini 工作规程") && Equals(((TabItem)tabs.Items[4]).Header, "WorkBuddy 工作流程"),
+                "AutoDL and the two workflow pages have independent settings tabs");
             Func<TabControl, Panel> page = controls => (Panel)((ScrollViewer)((TabItem)controls.Items[2]).Content).Content;
             var autoDl = page(tabs);
             var instance = Path.Combine(directory, "autodl-instance.json");
@@ -5044,7 +6045,7 @@ namespace DailyWorkDesk
                 Func<UIElement, List<Border>> nodes = panel => Descendants(panel).OfType<Border>()
                     .Where(b => AutomationProperties.GetName(b) == "Codex 返回文档节点").ToList();
                 Func<object, List<string>> fileNames = panel => Descendants(panel).OfType<Button>()
-                    .Select(AutomationProperties.GetName).Where(n => n.StartsWith("打开返回文件") || n.StartsWith("原版本不可用")).ToList();
+                    .Select(AutomationProperties.GetName).Where(n => n.StartsWith("打开返回文件") || n.StartsWith("文件不可用")).ToList();
                 Action sweep = () => Assert(worker.Run(true) == 0, "synthetic offline worker reads without dispatch");
                 sweep();
                 Assert(services.Conversation.CodexOutputs(work.WorkId).State == "本轮生成中" && nodes(board()).Count == 0,
@@ -5123,18 +6124,27 @@ namespace DailyWorkDesk
                 Assert(store.Read(WorkStore.Now.Date).Work.Single(w => w.WorkId == work.WorkId).Status == work.Status &&
                     services.Conversation.CodexOutputs(other.WorkId).Replies.Count == 0,
                     "reply progresses independently of the work status; shared default thread is not a work artifact source");
-                var stale = Descendants(node).OfType<Button>().Single(b => AutomationProperties.GetName(b) == "打开返回文件 同名修订稿.docx");
+                var original = sameWorkReply.CodexArtifacts.Single(file => file.Path == first);
                 File.WriteAllText(first, "synthetic version two");
-                stale.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Assert(Descendants(window).OfType<TextBlock>().Any(b => b.Text.Contains("不能读取原版本")),
-                    "button rechecks the hash at click even if overwritten after render");
-                Assert(fileNames(nodes(board()).Single()).Contains("原版本不可用 同名修订稿.docx"), "old file not silently substituted");
+                Assert(!CodexArtifacts.Current(original, data) && CodexArtifacts.OpenablePath(original, data) == first &&
+                    fileNames(nodes(board()).Single()).Contains("打开返回文件 同名修订稿.docx"),
+                    "editing the file keeps navigation valid while the delivered version no longer matches");
                 DotWorkbench.Scan(store);
                 var dotSnapshot = DotWorkbench.Read(data).Works.Single(row => row.WorkId == work.WorkId);
+                var revised = Descendants(nodes(board()).Single()).OfType<Button>()
+                    .Single(b => AutomationProperties.GetName(b) == "打开返回文件 同名修订稿.docx");
                 Assert(dotSnapshot.Documents.Single().ReplyId == replyId &&
-                    dotSnapshot.Documents.Single().Available.Count(valid => valid) == 5 &&
-                    fileNames(nodes(board()).Single()).Contains("原版本不可用 同名修订稿.docx"),
-                    "Dot preserves the verified reply and file availability, and the board reads the snapshot");
+                    dotSnapshot.Documents.Single().Available.Count(valid => valid) == 5 && revised.IsEnabled,
+                    "a stale fingerprint in the Dot snapshot does not disable links to existing documents");
+                var stageFile = (Button)Invoke(window, "BuildStageFileButton", new Uri(first), original, true);
+                Assert(stageFile.IsEnabled && AutomationProperties.GetName(stageFile) == "打开返回文件 同名修订稿.docx",
+                    "the original reply also offers the current file at the saved path");
+                File.Delete(first);
+                revised.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(!revised.IsEnabled && CodexArtifacts.OpenablePath(original, data) == null &&
+                    fileNames(nodes(board()).Single()).Contains("文件不可用 同名修订稿.docx"),
+                    "a deleted file is unavailable on click and when rebuilding a previously cached card");
+                File.WriteAllText(first, "synthetic version two");
                 File.Delete(Path.Combine(data, "dot-workbench.json"));
                 File.AppendAllLines(log, new[] {
                     line("event_msg", finish.AddSeconds(2), new { type = "task_started" }),
@@ -5453,7 +6463,7 @@ namespace DailyWorkDesk
                 "the real bound handoff tells the single main Codex how to dispatch both children");
             RunExecutable(executable, 1, "--assistant-subtasks-plan", ticket.Id, thread, plan);
             RunExecutable(executable, 0, "--coord-ack", ticket.Id, Coordination.Accepted, "主会话已接手");
-            RunExecutable(executable, 1, "--assistant-subtasks-plan", ticket.Id, "10000000-0000-4000-8000-000000000001", plan);
+            RunExecutable(executable, 1, "--assistant-subtasks-plan", ticket.Id, "00000000-0000-4000-8000-000000000011", plan);
             RunExecutable(executable, 0, "--assistant-subtasks-plan", ticket.Id, thread, plan);
             var original = coordination.SubtasksForWork(parent.WorkId).Single();
             Assert(original.Tasks.Count == 2 && original.Tasks.All(t => t.State == "planned" && t.Version == 1) &&
@@ -5572,7 +6582,7 @@ namespace DailyWorkDesk
             store.ImportEvent(ordinary, null);
             const string target = "https://gemini.google.com/app/docreview";
             const string wrongTarget = "https://gemini.google.com/app/otherreview";
-            const string thread = "10000000-0000-4000-8000-000000000001";
+            const string thread = "00000000-0000-4000-8000-000000000011";
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
                 ThreadId = thread, ThreadTitle = "合成 Codex", CodexExe = Path.Combine(root, "codex.exe"),
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> {
@@ -5779,7 +6789,7 @@ namespace DailyWorkDesk
             store.ImportEvent(work, null);
             const string gemini = "https://gemini.google.com/app/replymarkdown";
             const string deepseek = "https://chat.deepseek.com/a/chat/s/replymarkdown";
-            const string thread = "10000000-0000-4000-8000-000000000001";
+            const string thread = "00000000-0000-4000-8000-000000000011";
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
                 ThreadId = thread, ThreadTitle = "合成 Codex", CodexExe = Path.Combine(root, "codex.exe"),
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> {
