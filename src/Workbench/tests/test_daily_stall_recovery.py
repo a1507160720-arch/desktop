@@ -32,9 +32,12 @@ class DailyStallRecovery(unittest.TestCase):
                             autoReconnectLimit=4, autoReconnectIntervalSeconds=180,
                             executable=str(Path(temp.name) / "desk.exe"),
                             pending={"BatchId": "batch", "Text": "review both files"})
-        self.reader = SimpleNamespace(opened_bound_conversations={self.target}, tool=Mock(return_value="DWD_CLOSED"))
+        self.reader = SimpleNamespace(profile="daily", opened_bound_conversations={self.target},
+                                      tool=Mock(return_value='"DWD_CLOSED"'))
         self.channel = Mock()
         self.channel.select.return_value = True
+        self.channel.harvest_native_clicks.return_value = False
+        self.channel.waiting_for_earlier_click.return_value = False
         self.state = dict(safe=True, busy=False, epoch=1, turn="abcdef01", hash=[1], previews=[], progress=[])
         self.clock = 0
         self.channel.evaluate.side_effect = lambda *args: "DWD_SHARED_JSON_" + base64.b64encode(
@@ -42,6 +45,7 @@ class DailyStallRecovery(unittest.TestCase):
 
     def poll(self, seconds, page=None):
         with patch.object(web, "BoundGeminiCommand", return_value=self.channel), patch.object(
+                web, "daily_bound_tab_count", return_value=1), patch.object(
                 web.time, "monotonic", return_value=seconds), patch.object(web.time, "time", return_value=seconds):
             return web.reconnect_daily_if_stalled(self.reader, self.request, page or {}, "工作台已选中文件，等待本轮附件预览")
 
@@ -51,13 +55,17 @@ class DailyStallRecovery(unittest.TestCase):
         self.reader.tool.assert_not_called()
         self.assertIn("已自动重开", self.poll(180))
         self.reader.tool.assert_called_once()
-        self.channel.select.assert_called_with(self.target, open_missing=True, repair_external=True)
+        self.channel.select.assert_called_with(self.target, open_missing=True, restore_missing=True,
+                                               require_current=True, allow_visible_inventory=False, auto_foreground=False)
+        self.assertIn("await page.close()", self.reader.tool.call_args.args[1]["code"])
         page = {"State": "已同步", "Messages": [], "ReceiptHistorySafe": True, "ReceiptUnsafeThrough": -1}
         self.assertTrue(web.daily_history_gate(self.request, page))
         page["Messages"].append(dict(Author="用户", Id="用户:abcdef01", Text="first", ReceiptOrdinal=0))
         self.assertIsNone(web.daily_history_gate(self.request, page))
         page["Messages"].append(dict(Author="用户", Id="用户:abcd0022", Text="review both files"))
-        self.assertIn("已有相同正文", web.daily_history_gate(self.request, page))
+        self.assertIn("尚未归属的原生编号", web.daily_history_gate(self.request, page))
+        self.request["recoveryReturnIds"] = {"用户:abcd0022": ["batch"]}
+        self.assertIsNone(web.daily_history_gate(self.request, page))
         page["ReceiptHistorySafe"] = False
         self.assertIn("等待核对", web.daily_history_gate(self.request, page))
 
@@ -118,6 +126,7 @@ class DailyStallRecovery(unittest.TestCase):
         self.reader.process.poll.return_value = None
         old = dict(self.request, pending=None, direct=dict(Id="old", Text="old question", Anchor=None, Attachments=[]))
         new = dict(old, direct=dict(Id="new", Text="new question", Anchor=None, Attachments=[]))
+        recovered_probe = self.channel.evaluate.side_effect
         self.channel.evaluate.side_effect = old_error
         with patch.object(web, "is_default_chrome", return_value=True), patch.object(
                 web, "BoundGeminiCommand", return_value=self.channel), patch.object(
@@ -132,18 +141,22 @@ class DailyStallRecovery(unittest.TestCase):
             self.reader.close.assert_called_once()
             self.reader.tool.assert_not_called()
             self.channel.direct.assert_not_called()
-            self.channel.select.assert_called_with(self.target)
+            self.channel.select.assert_any_call(self.target, require_current=True)
             for ticket in (old, new):
                 self.assertTrue(web.daily_history_checkpoint(ticket, web.daily_recovery_item(ticket)).is_file())
             # The next broker poll uses a fresh authorized queue item and reads native history first.
             history.side_effect = None
+            self.channel.evaluate.side_effect = recovered_probe
             page = dict(Thread=self.target, State="生成中", Messages=[], ReceiptHistorySafe=False)
             history.return_value = page
-            self.assertIn("等待核对", web.use_daily_primary(self.reader, web, new)[1])
+            self.assertIn("正在生成", web.use_daily_primary(self.reader, web, new)[1])
             self.channel.direct.assert_not_called()
-            page.update(State="已同步", ReceiptHistorySafe=True, ReceiptUnsafeThrough=-1,
-                        Messages=[dict(Author="用户", Id="用户:001", Text="new question", ReceiptOrdinal=0)])
-            self.assertIn("已有相同正文", web.use_daily_primary(self.reader, web, new)[1])
+            # A proven pre-reconnect anchor must not allow an unexplained native turn.
+            web.daily_history_checkpoint(new, web.daily_recovery_item(new)).write_text("用户:000", encoding="utf-8")
+            page.update(State="已同步", ReceiptHistorySafe=True, ReceiptUnsafeThrough=-1, Messages=[
+                dict(Author="用户", Id="用户:000", Text="earlier prompt", ReceiptOrdinal=0),
+                dict(Author="用户", Id="用户:001", Text="new question", ReceiptOrdinal=1)])
+            self.assertIn("尚未归属的原生编号", web.use_daily_primary(self.reader, web, new)[1])
             self.channel.direct.assert_not_called()
             old["direct"]["Text"] = "你好？"
             old["recoveryRequestIds"] = {"用户:003": ["a-previous-user-send"]}

@@ -5146,7 +5146,9 @@ def reconnect_daily_if_stalled(reader, request, reply, status):
         if expired_direct_receipt_only(request):
             return detail + " · 等待重新核对绑定原页"
         for ticket in tickets:
-            daily_history_checkpoint(request, ticket).touch(exist_ok=True)
+            checkpoint = daily_history_checkpoint(request, ticket)
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint.touch(exist_ok=True)
         if not record_gemini_recovery(markers[:1], count + 1):
             return detail + " · 等待重新核对绑定原页"
         # End just the MCP subprocess. The broker reattaches on its next request.
