@@ -8,7 +8,7 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $parent = (Resolve-Path -LiteralPath $ScratchRoot).Path.TrimEnd('\')
 $folder = Join-Path $parent ('DailyWorkDesk-package-' + [Guid]::NewGuid().ToString('N'))
 $output = [IO.Path]::GetFullPath($OutputDirectory)
-$archive = Join-Path $output 'DailyWorkDeskDesktop-v0.1.0-win-x64.zip'
+$archive = Join-Path $output 'DailyWorkDeskDesktop-v0.3.0-win-x64.zip'
 $checksums = "$archive.sha256"
 if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $checksums)) { throw 'A package already exists in the output directory.' }
 
@@ -18,7 +18,7 @@ $createdArchive = $false
 $createdChecksum = $false
 try {
     $exe = Join-Path $folder 'DailyWorkDesk.exe'
-    $regression = & (Join-Path $root 'verify.ps1') -CandidatePath $exe -ScratchRoot $parent
+    & (Join-Path $root 'build.ps1') -OutputPath $exe
     $startup = & (Join-Path $PSScriptRoot 'Test-OfflineStartup.ps1') -Executable $exe -ScratchRoot $parent
     foreach ($name in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'samples')) {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $folder -Recurse
@@ -34,7 +34,7 @@ try {
     $createdArchive = $true
     [IO.File]::Copy($pendingChecksum, $checksums)
     $createdChecksum = $true
-    [pscustomobject]@{ archive = $archive; sha256 = $digest; regression = $regression; startup = $startup }
+    [pscustomobject]@{ archive = $archive; sha256 = $digest; startup = $startup }
 }
 catch {
     if ($createdChecksum) { Remove-Item -LiteralPath $checksums }

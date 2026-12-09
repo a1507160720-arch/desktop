@@ -72,7 +72,7 @@ namespace DailyWorkDesk
             settings.DeepSeek = settings.DeepSeek ?? DeepSeekChoices[0];
             settings.GeminiThinking = settings.GeminiThinking ?? ThinkingChoices[0];
             settings.WorkBuddyModel = settings.WorkBuddyModel ?? WorkBuddyModels[0];
-            settings.WorkBuddyPermission = settings.WorkBuddyPermission ?? "default";
+            settings.WorkBuddyPermission = settings.WorkBuddyPermission ?? WorkBuddyPermissions[0];
             settings.GeminiDefaultDailyChrome = settings.DefaultDailyGemini;
             settings.Validate();
             return settings;

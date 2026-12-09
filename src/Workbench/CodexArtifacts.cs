@@ -13,6 +13,7 @@ namespace DailyWorkDesk
         public string Path { get; set; }
         public string Sha256 { get; set; }
         public bool NativeOutput { get; set; }
+        internal string DotArchiveId { get; set; }
     }
 
     internal sealed class CodexOutputProjection
@@ -51,7 +52,7 @@ namespace DailyWorkDesk
 
         internal const long MaxArtifactBytes = 20L * 1024 * 1024;
 
-        private static string LocalDocument(string value, string dataDirectory)
+        private static string LocalDocument(string value, string dataDirectory, string dotArchiveId = null)
         {
             if (String.IsNullOrWhiteSpace(value)) return null;
             value = value.Trim();
@@ -71,7 +72,10 @@ namespace DailyWorkDesk
                 string path = System.IO.Path.GetFullPath(local.LocalPath);
                 if (ReplyTranscript.IsMatch(System.IO.Path.GetFileName(path))) return null;
                 string data = System.IO.Path.GetFullPath(dataDirectory).TrimEnd('\\') + "\\";
-                if (path.StartsWith(data, StringComparison.OrdinalIgnoreCase) ||
+                if (dotArchiveId != null && (!Regex.IsMatch(dotArchiveId, @"\A(?:dot-document-[0-9a-f]{64}|dot-task-[0-9a-f]{64}|work-[0-9a-f]{32})\z") ||
+                    !String.Equals(System.IO.Path.GetDirectoryName(path), System.IO.Path.Combine(data, "dot-deliveries", dotArchiveId),
+                        StringComparison.OrdinalIgnoreCase))) return null;
+                if ((dotArchiveId == null && path.StartsWith(data, StringComparison.OrdinalIgnoreCase)) ||
                     (new DriveInfo(System.IO.Path.GetPathRoot(path))).DriveType != DriveType.Fixed) return null;
                 // Do not follow network/reparse redirections when classifying model text.
                 for (var current = path; current != System.IO.Path.GetPathRoot(current); current = System.IO.Path.GetDirectoryName(current))
@@ -265,7 +269,8 @@ namespace DailyWorkDesk
             IDictionary<string, string> relocatedPaths = null)
         {
             if (artifact == null || String.IsNullOrWhiteSpace(artifact.Path)) return null;
-            var path = LocalDocument(artifact.Path, dataDirectory);
+            var path = LocalDocument(artifact.Path, dataDirectory, artifact.DotArchiveId);
+            if (artifact.DotArchiveId != null) return Fingerprint(path) == artifact.Sha256 ? path : null;
             if (File.Exists(path)) return path;
 
             string alternate;
@@ -274,6 +279,13 @@ namespace DailyWorkDesk
             var relocated = LocalDocument(alternate, dataDirectory);
             return File.Exists(relocated) && String.Equals(System.IO.Path.GetExtension(relocated),
                 System.IO.Path.GetExtension(artifact.Path), StringComparison.OrdinalIgnoreCase) ? relocated : null;
+        }
+
+        internal static CodexArtifact CaptureDotArchive(string path, string dataDirectory, string id)
+        {
+            path = LocalDocument(path, dataDirectory, id);
+            string hash = Fingerprint(path);
+            return hash == null ? null : new CodexArtifact { Path = path, Sha256 = hash, DotArchiveId = id };
         }
 
         internal static bool Current(CodexArtifact artifact, string dataDirectory)

@@ -49,7 +49,7 @@ namespace DailyWorkDesk
         {
             if (!replaceUncommitted && File.Exists(path)) return;
             Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string temporary = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
                 File.WriteAllText(temporary, text, Utf8);

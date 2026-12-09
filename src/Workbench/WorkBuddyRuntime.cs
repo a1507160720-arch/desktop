@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -108,6 +108,8 @@ namespace DailyWorkDesk
         public string TransportMode { get; set; }
         public int? ProbeValidMinutes { get; set; }
         public int? ProbeRetryMinutes { get; set; }
+        public int? BusyReviewMinutes { get; set; }
+        internal TimeSpan BusyReviewAge { get { return TimeSpan.FromMinutes(BusyReviewMinutes ?? 5); } }
 
         internal string EffectiveAuthFile { get { return String.IsNullOrWhiteSpace(AuthFilePath) ? DefaultAuthFile : AuthFilePath; } }
         internal string EffectiveTokenVariable { get { return String.IsNullOrWhiteSpace(AuthTokenVariable) ? "CODEBUDDY_AUTH_TOKEN" : AuthTokenVariable; } }
@@ -144,6 +146,8 @@ namespace DailyWorkDesk
                 throw new InvalidDataException("WorkBuddy 凭据来源包含无效选项。");
             if (FallbackMode != null && !FallbackModes.Contains(FallbackMode))
                 throw new InvalidDataException("WorkBuddy 兜底策略包含无效选项。");
+            if (BusyReviewMinutes.HasValue && (BusyReviewMinutes.Value < 3 || BusyReviewMinutes.Value > 60))
+                throw new InvalidDataException("WorkBuddy 忙闲核对阈值应为 3–60 分钟。");
             if (TransportMode != null && !TransportModes.Contains(TransportMode))
                 throw new InvalidDataException("WorkBuddy 传输实现包含无效选项。");
         }

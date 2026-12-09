@@ -26,8 +26,8 @@ namespace DailyWorkDesk
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             return new AutoDlSettings(
-                Path.Combine(local, "DailyWorkDeskPublic", "autodl", "config.json"),
-                Path.Combine(local, "DailyWorkDeskPublic", "autodl-password.dat"));
+                Path.Combine(local, "DailyWorkDesk", "autodl-instance.json"),
+                Path.Combine(local, "DailyWorkDesk", "autodl-password.dat"));
         }
 
         internal AutoDlSettings(string instanceFile, string passwordFile)

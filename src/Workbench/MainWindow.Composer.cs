@@ -33,8 +33,10 @@ namespace DailyWorkDesk
             internal Popup MentionPopup;
             internal WorkEvent Work;
             internal string ThreadRoot, Recipient, WebTarget, WorkBuddyTarget, WorkBuddyOriginal, QueuedWork, QueuedBody, QueuedReference;
-            internal bool IsThread, IsAssistantChat, Sending, Checking, EnterSends, ComposingText, HasCurrentMessageImage;
+            internal bool IsThread, IsAssistantChat, IsTaskGroup, Sending, Checking, EnterSends, ComposingText, HasCurrentMessageImage;
             internal string AssistantRecipient;
+            internal UIElement GroupRecipients;
+            internal int GroupDraftVersion;
             internal Func<bool> CanSubmit;
             internal Func<Task> Submit;
             internal int MentionStart = -1, MentionEnd;
@@ -60,17 +62,24 @@ namespace DailyWorkDesk
 
         private Border BuildComposer(ComposerState composer)
         {
+            bool custom = composer.IsAssistantChat || composer.IsTaskGroup;
             var frame = new Border { Background = Brushes.White, BorderBrush = CreateBrush("#B4C9E4"),
                 BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(PanelRadius),
-                Padding = new Thickness(12, 7, 12, 7), Margin = composer.IsThread || composer.IsAssistantChat ? new Thickness(0) : new Thickness(18, 4, 18, 9),
-                Visibility = composer.IsThread || composer.IsAssistantChat ? Visibility.Visible : Visibility.Collapsed };
+                Padding = new Thickness(12, 7, 12, 7), Margin = composer.IsThread || custom ? new Thickness(0) : new Thickness(18, 4, 18, 9),
+                Visibility = composer.IsThread || custom ? Visibility.Visible : Visibility.Collapsed };
             var body = new StackPanel();
             composer.Frame = frame;
-            AutomationProperties.SetName(frame, composer.IsAssistantChat ? "工作助手输入区" : composer.IsThread ? "留言追问" : "新对话输入区");
+            if (composer.IsTaskGroup)
+            {
+                frame.Background = CreateBrush("#191E28");
+                frame.BorderBrush = CreateBrush("#303949");
+                frame.CornerRadius = new CornerRadius(11);
+            }
+            AutomationProperties.SetName(frame, composer.IsTaskGroup ? "T3code 群聊输入区" : composer.IsAssistantChat ? "工作助手输入区" : composer.IsThread ? "留言追问" : "新对话输入区");
             frame.Child = body;
 
             var contextRow = new Grid { Margin = new Thickness(0, 0, 0, 7),
-                Visibility = composer.IsAssistantChat ? Visibility.Collapsed : Visibility.Visible };
+                Visibility = custom ? Visibility.Collapsed : Visibility.Visible };
             contextRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             contextRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             composer.Context = new Border { Background = CreateBrush("#EFF6FF"), BorderBrush = CreateBrush("#BFDBFE"),
@@ -104,7 +113,7 @@ namespace DailyWorkDesk
             var recipientCaption = new TextBlock { Text = composer.IsThread ? "追问" : "发给", VerticalAlignment = VerticalAlignment.Center,
                 FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, composer.IsThread ? 6 : 10, 3) };
             recipients.Children.Add(recipientCaption);
-            foreach (string name in composer.IsAssistantChat ? new[] { assistantRecipient } :
+            foreach (string name in composer.IsTaskGroup ? new string[0] : composer.IsAssistantChat ? new[] { assistantRecipient } :
                 DispatchQueue.Destinations)
             {
                 var pill = BuildRecipientPill(composer, name);
@@ -116,19 +125,26 @@ namespace DailyWorkDesk
                 composer.Recipient = assistantRecipient;
                 composer.Recipients[assistantRecipient].IsChecked = true;
             }
-            body.Children.Add(recipients);
+            body.Children.Add(composer.GroupRecipients ?? recipients);
 
             composer.Body = new TextBox { AcceptsReturn = true, MaxLength = 4000, MinHeight = composer.IsThread ? 46 : 54, MaxHeight = 182,
                 TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Padding = new Thickness(8, 6, 8, 6), BorderBrush = CreateBrush(WorkSurfaceOutline),
                 Margin = new Thickness(0, 0, 0, 7) };
+            if (composer.IsTaskGroup)
+            {
+                composer.Body.Background = CreateBrush("#222936");
+                composer.Body.Foreground = CreateBrush("#EDF2FA");
+                composer.Body.CaretBrush = Brushes.White;
+                composer.Body.BorderBrush = CreateBrush("#384354");
+            }
             AutomationProperties.SetName(composer.Body, composer.IsAssistantChat ? assistantRecipient + " 输入框" : "输入交接要求");
             composer.Body.TextChanged += delegate(object sender, TextChangedEventArgs args)
             {
                 if (!composer.ApplyingHistory)
                 {
                     composer.RecalledHistory = null;
-                    if (!composer.IsAssistantChat) UpdateMentionText(composer, args);
+                    if (!custom) UpdateMentionText(composer, args);
                 }
                 SyncComposerSend(composer);
                 CancelQueuedSharedDraft(composer);
@@ -161,7 +177,7 @@ namespace DailyWorkDesk
                 }
             };
             EnableComposerFileTransfers(composer);
-            if (!composer.IsAssistantChat) body.Children.Add(BuildMentionControls(composer));
+            if (!custom) body.Children.Add(BuildMentionControls(composer));
             composer.FileTiles = new WrapPanel();
             var fileStrip = new ScrollViewer { MaxHeight = 116, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = composer.FileTiles };
@@ -198,6 +214,16 @@ namespace DailyWorkDesk
             AutomationProperties.SetName(paste, "粘贴截图");
             paste.Click += delegate { TryAttachHandoffImage(composer, true); };
             var addActions = new WrapPanel();
+            if (composer.IsTaskGroup)
+            {
+                foreach (var button in new[] { addFiles, paste })
+                {
+                    button.Background = CreateBrush("#1F2632");
+                    button.BorderBrush = CreateBrush("#414C5F");
+                    button.Foreground = CreateBrush("#DCE6F4");
+                }
+                composer.Send.Background = TaskGroupGradient("#3957CF", "#367CDC", "#399DCB");
+            }
             addActions.Children.Add(addFiles);
             addActions.Children.Add(paste);
             if (composer.IsThread)
@@ -552,11 +578,11 @@ namespace DailyWorkDesk
                     composer.Recipient == WorkBuddyHistory.Provider && composer.WorkBuddyTarget != null &&
                     !composer.Sending && composer.Files.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             bool assistant = composer.Recipient == "Codex";
-            composer.EnterSends = composer.IsAssistantChat || composer.IsThread || composer.Work != null || assistant;
-            if (composer.IsAssistantChat)
+            composer.EnterSends = composer.IsTaskGroup || composer.IsAssistantChat || composer.IsThread || composer.Work != null || assistant;
+            if (composer.IsTaskGroup || composer.IsAssistantChat)
             {
-                composer.Body.MaxLength = Coordination.AssistantBodyLimit;
-                composer.Send.Content = composer.Sending ? "正在发送…" : "发送给 " + (composer.AssistantRecipient ?? "Codex");
+                composer.Body.MaxLength = composer.IsTaskGroup ? 6000 : Coordination.AssistantBodyLimit;
+                composer.Send.Content = composer.Sending ? "正在发送…" : composer.IsTaskGroup ? "发送给所选成员" : "发送给 " + (composer.AssistantRecipient ?? "Codex");
                 composer.TransportHint.Visibility = Visibility.Collapsed;
                 composer.Send.IsEnabled = !composer.Sending && composer.CanSubmit != null && composer.CanSubmit() &&
                     (!String.IsNullOrWhiteSpace(composer.Body.Text) || composer.Files.Count > 0);
@@ -674,10 +700,13 @@ namespace DailyWorkDesk
             _loadingAttachmentPicker = true;
             var selectedWork = composer.Work;
             string thread = composer.ThreadRoot;
+            int groupVersion = composer.GroupDraftVersion;
             try
             {
                 var history = await Task.Run(() => LoadFileHistorySnapshot());
-                bool currentComposer = composer.IsAssistantChat
+                bool currentComposer = composer.IsTaskGroup
+                    ? _currentView == TaskGroupView && composer.Frame.IsVisible && composer.Work != null && groupVersion == composer.GroupDraftVersion && !composer.Sending
+                    : composer.IsAssistantChat
                     ? _currentView == WorkAssistantView && composer.Frame.IsVisible
                     : _currentView == 3 && ReferenceEquals(selectedWork, composer.Work) && thread == composer.ThreadRoot &&
                         (!composer.IsThread || composer.Frame.IsVisible);

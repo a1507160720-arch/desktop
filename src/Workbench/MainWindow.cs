@@ -45,7 +45,7 @@ namespace DailyWorkDesk
         private const string WorkSurfaceOutline = "#DCE5EF";
         private const double CardRadius = 12;
         private const double PanelRadius = 15;
-        private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "待处理", "文件记录", "工作助手", "Dot" };
+        private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "待处理", "文件记录", "工作助手", "Dot", "T3code" };
         private static readonly int[] SidebarViews = { 1, 3, FileHistoryView };
         private TextBlock _headerTitleText;
         private StackPanel _dateBarPanel;
@@ -254,6 +254,7 @@ namespace DailyWorkDesk
             }
             navList.Children.Add(BuildWorkAssistantNavigation(navTemplate));
             navList.Children.Add(BuildDotChatNavigation(navTemplate));
+            navList.Children.Add(BuildTaskGroupNavigation(navTemplate));
             dock.Children.Add(navList);
 
             side.Child = dock;
@@ -622,7 +623,7 @@ namespace DailyWorkDesk
             _currentView = viewIndex;
             _headerTitleText.Text = NavLabels[viewIndex];
             _dateBarPanel.Visibility = (viewIndex == 2) ? Visibility.Visible : Visibility.Collapsed;
-            _workControls.Visibility = viewIndex == 3 || viewIndex == FileHistoryView || viewIndex == WorkAssistantView || viewIndex == DotChatView
+            _workControls.Visibility = viewIndex == 3 || viewIndex == FileHistoryView || viewIndex == WorkAssistantView || viewIndex == DotChatView || viewIndex == TaskGroupView
                 ? Visibility.Collapsed : Visibility.Visible;
 
             int sidebarSelection = viewIndex == 3 && _followWorkId != null ? _followReturnView : viewIndex;
@@ -642,6 +643,7 @@ namespace DailyWorkDesk
             _workAssistantNavigation.FontWeight = assistantActive ? FontWeights.SemiBold : FontWeights.Normal;
             AutomationProperties.SetItemStatus(_workAssistantNavigation, assistantActive ? "当前视图" : "");
             SetDotChatSelected(sidebarSelection == DotChatView);
+            SetTaskGroupSelected(sidebarSelection == TaskGroupView);
 
             if (viewIndex == 2)
             {
@@ -785,6 +787,7 @@ namespace DailyWorkDesk
             _refreshFeedbackSelection = null;
             CheckQueuedSharedDraft(primaryComposer);
             RefreshNavBadges();
+            if (_currentView == TaskGroupView) { ShowTaskGroup(); return; }
             if (_currentView == DotChatView)
             {
                 ShowDotChat();

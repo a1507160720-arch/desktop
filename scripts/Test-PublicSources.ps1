@@ -22,6 +22,7 @@ foreach ($relative in $files) {
         $sourceBody = $sourceBody.Replace(('https://' + 'gemini.google.com/app/' + 'abcd1234'), 'gemini-fixture')
     }
     if ($relative -eq 'src/Workbench/Regression.cs') {
+        $sourceBody = $sourceBody.Replace(('https://' + 'gemini.google.com/app/' + '0123456789abcdef'), 'gemini-fixture')
         $sourceBody = $sourceBody.Replace(('codex://threads/' + '00000000-0000-4000-8000-000000000011'), 'codex-fixture')
         $sourceBody = $sourceBody.Replace(('codex://threads/' + '00000000-0000-4000-8000-000000000012'), 'codex-fixture')
     }

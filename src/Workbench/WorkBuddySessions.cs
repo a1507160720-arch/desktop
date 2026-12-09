@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -9,6 +9,8 @@ namespace DailyWorkDesk
     {
         internal string Directory, Status, Model, Permission, Title;
         internal bool UniqueTitle;
+        internal long LastActivityMs;
+        internal long UpdatedMs;
     }
 
     internal static class WorkBuddySessions
@@ -43,16 +45,24 @@ namespace DailyWorkDesk
         {
             WorkBuddySession result = null;
             string fields = desktopProof ?
-                "cwd, status, model, permission_mode, coalesce(nullif(custom_title,''),title), " +
+                "cwd, status, model, permission_mode, coalesce(last_activity_at,0), coalesce(updated_at,0), coalesce(nullif(custom_title,''),title), " +
                 "(SELECT count(*) FROM sessions other WHERE other.deleted_at IS NULL AND " +
                 "coalesce(nullif(other.custom_title,''),other.title)=coalesce(nullif(sessions.custom_title,''),sessions.title))" :
-                "cwd, status, model, permission_mode";
+                "cwd, status, model, permission_mode, coalesce(last_activity_at,0), coalesce(updated_at,0)";
             Query(target, databasePath, fields, statement => result = new WorkBuddySession {
                 Directory = ReadText(statement, 0), Status = ReadText(statement, 1), Model = ReadText(statement, 2),
-                Permission = ReadText(statement, 3), Title = desktopProof ? ReadText(statement, 4) : null,
-                UniqueTitle = desktopProof && ReadText(statement, 5) == "1"
+                Permission = ReadText(statement, 3), LastActivityMs = EpochMs(ReadText(statement, 4)), UpdatedMs = EpochMs(ReadText(statement, 5)),
+                Title = desktopProof ? ReadText(statement, 6) : null,
+                UniqueTitle = desktopProof && ReadText(statement, 7) == "1"
             });
             return result;
+        }
+
+        private static long EpochMs(string value)
+        {
+            long parsed;
+            return Int64.TryParse(value, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out parsed) && parsed > 0 ? parsed : 0;
         }
 
         private static string ReadText(IntPtr statement, int index)

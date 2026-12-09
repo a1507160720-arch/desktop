@@ -214,10 +214,10 @@ namespace DailyWorkDesk
             }
         }
 
-        private ConversationProjection ReadConversationProjection(string workId)
+        private ConversationProjection ReadConversationProjection(string workId, bool saveReplyFiles = true)
         {
             Dictionary<string, ConversationMessage> originals;
-            var threads = _services.Conversation.Threads(workId, out originals, displayUserReports: true);
+            var threads = _services.Conversation.Threads(workId, out originals, saveReplyFiles: saveReplyFiles, displayUserReports: true);
             return new ConversationProjection(threads, originals);
         }
 
@@ -805,7 +805,15 @@ namespace DailyWorkDesk
             };
 
             var states = new[] { "Codex", "Gemini", "DeepSeek" }.Select(name => {
-                var source = _services.Conversation.Source(work.WorkId, name);
+                var conversation = _services.Conversation;
+                var source = conversation.Source(work.WorkId, name);
+                if (name == "Gemini" || name == "DeepSeek")
+                {
+                    var contact = conversation.Binding(work.WorkId).Contacts.SingleOrDefault(item => item.Agent == name);
+                    if (!conversation.CanCollect(work.WorkId, contact)) return name + " 未绑定";
+                    if (source == null || source.Thread != contact.Target || String.IsNullOrWhiteSpace(source.State))
+                        return name + " 等待工作请求建立连接";
+                }
                 return name + " " + (source == null ? "未归集" : source.State);
             });
             var status = FollowCompact(String.Join(" · ", states), 11, "#64748B");
@@ -870,19 +878,19 @@ namespace DailyWorkDesk
             return body;
         }
 
-        private RichTextBox ConversationMarkdownBody(string text, string author, string label, out Action render, string originalMarkdown = null)
+        private RichTextBox ConversationMarkdownBody(string text, string author, string label, out Action render, string originalMarkdown = null, bool dark = false)
         {
             var body = new RichTextBox { IsReadOnly = true, IsReadOnlyCaretVisible = true, IsDocumentEnabled = true,
                 BorderThickness = new Thickness(0), Padding = new Thickness(0), Margin = new Thickness(0, 3, 0, 3),
                 Background = Brushes.Transparent, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Foreground = SystemParameters.HighContrast ? SystemColors.WindowTextBrush : CreateBrush("#0F172A") };
+                Foreground = SystemParameters.HighContrast ? SystemColors.WindowTextBrush : CreateBrush(dark ? "#E9EDF5" : "#0F172A") };
             bool rendered = false;
             render = delegate {
                 if (rendered) return;
                 rendered = true;
                 body.Document = ConversationMarkdown.Render(text, author, link => UseWorkLink(link.AbsoluteUri, true),
-                    cell => SetUpConversationSelection(cell, "表格单元格"));
+                    cell => SetUpConversationSelection(cell, "表格单元格"), dark);
             };
             SetUpConversationSelection(body, label);
             var raw = new MenuItem { Header = "复制 Markdown 原文" };
@@ -931,6 +939,30 @@ namespace DailyWorkDesk
             return String.IsNullOrWhiteSpace(text) ? "附件消息" : text;
         }
 
+        private static string[] ConversationWebAttachmentLabels(ConversationMessage message)
+        {
+            var names = new List<string>(message.AttachmentNames ?? new string[0]);
+            if (message.ImageCount > 0) names.Add(message.ImageCount + " 张内嵌图片");
+            return names.ToArray();
+        }
+
+        private void AddQuestionAttachments(Panel panel, ConversationMessage message)
+        {
+            if (message.LocalGeminiFiles != null && message.LocalGeminiFiles.Length > 0)
+                AddConversationDisplayFiles(panel, message.LocalGeminiFiles, "用户确认的本机原件");
+            if (message.DisplayFiles != null && message.DisplayFiles.Length > 0)
+                AddConversationDisplayFiles(panel, message.DisplayFiles, "已发给 Gemini");
+            else if (message.Files != null && message.Files.Length > 0)
+                panel.Children.Add(BuildConversationAttachments(message, () => BuildResultFiles(message.Files, 3, true)));
+            else
+            {
+                var savedNames = (message.LocalGeminiFiles ?? new string[0]).Select(Path.GetFileName);
+                var web = ConversationWebAttachmentLabels(message).Except(savedNames, StringComparer.OrdinalIgnoreCase).ToArray();
+                if (web.Length > 0)
+                    panel.Children.Add(FollowText("Gemini 原页附件（仅文件名，尚未下载） · " + String.Join("、", web), "#475569"));
+            }
+        }
+
         private UIElement BuildThreadQuestion(ConversationMessage message, bool hasReply, string turnLabel = null)
         {
             var body = new StackPanel();
@@ -964,16 +996,7 @@ namespace DailyWorkDesk
                 original.Click += delegate { OpenConversationOriginal(message); };
                 body.Children.Add(original);
             }
-            if (message.DisplayFiles != null && message.DisplayFiles.Length > 0)
-                AddConversationDisplayFiles(body, message.DisplayFiles, "已发给 Gemini");
-            else if (message.Files != null && message.Files.Length > 0)
-                body.Children.Add(BuildConversationAttachments(message, () => BuildResultFiles(message.Files, 3, true)));
-            else if (message.ImageCount > 0 || (message.AttachmentNames != null && message.AttachmentNames.Length > 0))
-            {
-                var recorded = new List<string>(message.AttachmentNames ?? new string[0]);
-                if (message.ImageCount > 0) recorded.Add(message.ImageCount + " 张内嵌图片");
-                body.Children.Add(FollowText("Gemini 原页记录 · " + String.Join("、", recorded), "#475569"));
-            }
+            AddQuestionAttachments(body, message);
             if (message.WorkBuddyGenerating)
                 body.Children.Add(FollowCompact("WorkBuddy · 生成中", 11.5, "#1D4ED8"));
             else if (!hasReply || message.DeliveryDetail == SharedConversation.GeminiReplyWithoutAttachmentReceipt)
@@ -1034,6 +1057,17 @@ namespace DailyWorkDesk
             question.MaxHeight = 54;
             question.TextTrimming = TextTrimming.CharacterEllipsis;
             content.Children.Add(question);
+            var webAttachments = ConversationWebAttachmentLabels(message);
+            var localAttachments = (message.DisplayFiles ?? new string[0]).Concat(message.Files ?? new string[0])
+                .Select(Path.GetFileName).Where(name => !String.IsNullOrWhiteSpace(name)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var previews = webAttachments.Length > 0 ? webAttachments : localAttachments;
+            if (previews.Length > 0)
+            {
+                var names = String.Join("、", previews);
+                var attachment = FollowText("附件 · " + names, "#475569");
+                attachment.ToolTip = names;
+                content.Children.Add(attachment);
+            }
 
             var footer = new WrapPanel { Margin = new Thickness(0, 3, 0, 0) };
             bool delegated = thread.Followups.Any(messageRow => messageRow.DelegatedBy != null);
@@ -1140,9 +1174,7 @@ namespace DailyWorkDesk
                     question.Children.Add(questionPreview);
                     if (thread.Question.WorkBuddyGenerating)
                         question.Children.Add(FollowCompact("WorkBuddy · 生成中", 11.5, "#1D4ED8"));
-                    AddConversationDisplayFiles(question, thread.Question.DisplayFiles, "已发给 Gemini");
-                    if (thread.Question.Files != null && thread.Question.Files.Length > 0)
-                        question.Children.Add(BuildConversationAttachments(thread.Question, () => BuildResultFiles(thread.Question.Files, 3, true)));
+                    AddQuestionAttachments(question, thread.Question);
                     if (quoted != null) question.Children.Add(BuildConversationReference(quoted));
                     var questionCard = FollowPanel(question);
                     questionCard.Background = SystemParameters.HighContrast ? SystemColors.WindowBrush : CreateBrush("#F1F3F6");
@@ -1358,11 +1390,12 @@ namespace DailyWorkDesk
             return await result.Task.ConfigureAwait(false);
         }
 
-        private Button BuildConversationCopyButton(string original, string label, Func<string, Task<bool>> writeClipboard)
+        private Button BuildConversationCopyButton(string original, string label, Func<string, Task<bool>> writeClipboard, bool taskGroupStyle = false)
         {
-            var button = MakeActionButton("", "#FFFFFF", "#64748B", "#CBD5E1");
+            var button = taskGroupStyle ? TaskGroupButton("", "#202938", "#3A4B63", "#C6D8EF") : MakeActionButton("", "#FFFFFF", "#64748B", "#CBD5E1");
             button.Width = 26;
             button.Height = 24;
+            if (taskGroupStyle) button.MinHeight = 24;
             button.Padding = new Thickness(0);
             button.Margin = new Thickness(6, 0, 0, 4);
             button.VerticalAlignment = VerticalAlignment.Top;
@@ -1401,7 +1434,7 @@ namespace DailyWorkDesk
                     return;
                 }
                 icon.Data = Geometry.Parse("M 2,7.5 L 5.5,11 L 13,3.5");
-                if (!SystemParameters.HighContrast) button.Background = CreateBrush("#F1F3F6");
+                if (!SystemParameters.HighContrast) button.Background = CreateBrush(taskGroupStyle ? "#293B4D" : "#F1F3F6");
                 button.ToolTip = "已复制";
                 AutomationProperties.SetItemStatus(button, "已复制");
                 reset.Stop();

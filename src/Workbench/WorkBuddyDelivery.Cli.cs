@@ -20,6 +20,7 @@ namespace DailyWorkDesk
         private const string CliSendStarted = "WorkBuddy 命令行开始发送 · ";
         private const string CliOutcomeMarker = " · CLI 结束：";
         private const string CliSuccessfulTerminal = " · CLI 已成功终止";
+        internal const string CliFinishedReceiptSuffix = " 回复已核对（原页回复为准）。 · CLI 已成功终止";
         private const string CliReplyBaseline = " · 已见回复：";
         private const string CliProbing = "正在核对 WorkBuddy CLI 可用性，正文尚未投递。";
         private static readonly Regex RequestIdPattern = new Regex(@"\A[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}\z");
@@ -280,8 +281,8 @@ namespace DailyWorkDesk
             var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), folder);
             // A visible model reply is the source of truth for delivery, not the CLI exit code.
             // A timed-out or killed CLI may still have completed the turn on the original page.
-            if (HasModelReply(rows, native, options))
-                queue.AdvanceWorkBuddy(claimed, "待验收", NativePrefix + native + "，" + options.ModelLabel + " 回复已核对（原页回复为准）。");
+            if (HasModelReply(rows, native, options, reply.Success))
+                queue.AdvanceWorkBuddy(claimed, "待验收", NativePrefix + native + "，" + options.ModelLabel + (reply.Success ? CliFinishedReceiptSuffix : " 回复已核对（CLI 终态未确认）。"));
             else
             {
                 // A native receipt already proves the message reached the original conversation.
@@ -316,9 +317,10 @@ namespace DailyWorkDesk
             return ids.Length == 1 && Guid.TryParseExact(ids[0], "D", out value) ? value.ToString("D") : null;
         }
 
-        private static bool HasModelReply(List<ConversationMessage> rows, string native, WorkBuddyOptions options)
+        internal static bool HasModelReply(List<ConversationMessage> rows, string native, WorkBuddyOptions options, bool exactCliCompleted = false)
         {
             return rows != null && rows.Any(row => row.QuestionId == native && row.Author == WorkBuddyHistory.Provider &&
+                (!row.WorkBuddyInterleavedReply || exactCliCompleted) &&
                 options.MatchesModel(row.WorkBuddyEffectiveModel));
         }
 
@@ -363,7 +365,7 @@ namespace DailyWorkDesk
         private static bool FindCli(string home, out string node, out string cli)
         {
             node = cli = null;
-            string official = Environment.GetEnvironmentVariable("DAILY_WORK_DESK_WORKBUDDY_CLI");
+            string official = Environment.GetEnvironmentVariable("DAILYWORKDESK_WORKBUDDY_CLI");
             string systemNode = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"nodejs\node.exe");
             if (File.Exists(official) && File.Exists(systemNode))
             {
@@ -584,3 +586,4 @@ namespace DailyWorkDesk
         private static string TextValue(Dictionary<string, object> bag, string key) { return Field(bag, key) as string; }
     }
 }
+

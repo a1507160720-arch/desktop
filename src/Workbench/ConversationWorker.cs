@@ -34,9 +34,15 @@ namespace DailyWorkDesk
         private DateTime nextGeminiRestore;
         private const string ConfigVariable = "DAILY_WORK_DESK_MCP_CONFIG";
         internal const string BrowserProfileVariable = "DAILY_WORK_DESK_BACKGROUND_PROFILE";
-        private const string StartupName = "DailyWorkDeskPublicSharedConversation";
+        private const string StartupName = "DailyWorkDeskSharedConversation";
         private const string WorkerArgument = "--conversation-worker";
-        private const int GeminiObservationConcurrency = 3;
+        private const int BoundReplyObservationConcurrency = 3;
+        // The DeepSeek web lane is a single-slot queue (maxsize=1) and handles each request
+        // serially with a ~24s deadline. Three concurrent polls every 4s overflow that slot,
+        // so this work's turn always loses with browser-session-busy. Observe DeepSeek with a
+        // dedicated single poll and a longer cadence; Gemini keeps its existing concurrency.
+        private const int DeepSeekObservationConcurrency = 1;
+        private const int DeepSeekObservationIntervalSeconds = 6;
 
         internal ConversationWorker(WorkStore work)
         {
@@ -141,7 +147,10 @@ namespace DailyWorkDesk
                         Sweep(true, true, true, CancellationToken.None);
                         if (!work.IsDemo && !UsesMemberChrome(work))
                             foreach (var item in work.Read(WorkStore.Now.Date).Work)
+                            {
                                 TryCollect(() => ReadGeminiReplies(item.WorkId, chat.GeminiFirstBoundUrlForSettings(item.WorkId)));
+                                TryCollect(() => ReadDeepSeekHistory(item.WorkId, BoundDeepSeekHistoryTarget(item.WorkId)));
+                            }
                         return 0;
                     }
                     using (var stop = new CancellationTokenSource())
@@ -155,8 +164,15 @@ namespace DailyWorkDesk
                         var direct = work.IsDemo ? Task.FromResult(0) :
                             Task.Factory.StartNew(() => directWorker.PollBrowser(stop.Token, true),
                                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                        var deepSeekWorker = new ConversationWorker(work);
+                        var deepSeek = work.IsDemo ? Task.FromResult(0) :
+                            Task.Factory.StartNew(() => deepSeekWorker.PollDeepSeekDirect(stop.Token),
+                                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                         var gemini = work.IsDemo ? Task.FromResult(0) :
-                            Task.Factory.StartNew(() => PollGeminiReplies(stop.Token),
+                            Task.Factory.StartNew(() => PollBoundReplies(stop.Token, false),
+                                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                        var deepSeekHistory = work.IsDemo ? Task.FromResult(0) :
+                            Task.Factory.StartNew(() => PollBoundReplies(stop.Token, true),
                                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                         var buddy = WorkBuddyHistory.Listen(work, stop.Token);
                         var buddyDelivery = WorkBuddyDelivery.Listen(work, stop.Token);
@@ -177,7 +193,7 @@ namespace DailyWorkDesk
                                 TaskCreationOptions.LongRunning, TaskScheduler.Default);
                         try
                         {
-                            while (BackgroundEnabled(work))
+                            while (true)
                             {
                                 Sweep(true, false, false, stop.Token);
                                 Thread.Sleep(TimeSpan.FromSeconds(4));
@@ -188,7 +204,9 @@ namespace DailyWorkDesk
                             stop.Cancel();
                             browser.GetAwaiter().GetResult();
                             direct.GetAwaiter().GetResult();
+                            deepSeek.GetAwaiter().GetResult();
                             gemini.GetAwaiter().GetResult();
+                            deepSeekHistory.GetAwaiter().GetResult();
                             buddy.GetAwaiter().GetResult();
                             buddyDelivery.GetAwaiter().GetResult();
                             buddyReview.GetAwaiter().GetResult();
@@ -196,7 +214,6 @@ namespace DailyWorkDesk
                             dot.GetAwaiter().GetResult();
                         }
                     }
-                    return 0;
                 }
                 finally
                 {
@@ -274,25 +291,35 @@ namespace DailyWorkDesk
             finally { StopBrowserReader(); }
         }
 
-        private sealed class GeminiReplyPoll
+        private sealed class BoundReplyPoll
         {
             internal ConversationWorker Worker;
             internal string WorkId;
             internal Task Reading = Task.FromResult(0);
         }
 
-        private void PollGeminiReplies(CancellationToken stop)
+        private void PollBoundReplies(CancellationToken stop, bool deepSeek)
         {
-            var polls = Enumerable.Range(0, GeminiObservationConcurrency)
-                .Select(_ => new GeminiReplyPoll { Worker = new ConversationWorker(work) }).ToArray();
+            int concurrency = deepSeek ? DeepSeekObservationConcurrency : BoundReplyObservationConcurrency;
+            var polls = Enumerable.Range(0, concurrency)
+                .Select(_ => new BoundReplyPoll { Worker = new ConversationWorker(work) }).ToArray();
             int cursor = 0;
             try
             {
                 while (!stop.IsCancellationRequested)
                 {
                     TryCollect(() => {
-                        if (UsesMemberChrome(work))
+                        if (!deepSeek && UsesMemberChrome(work))
                         {
+                            foreach (var poll in polls.Where(p => p.Reading.IsCompleted)) poll.Worker.StopBrowserReader();
+                            return;
+                        }
+                        if (deepSeek && HasPendingDeepSeekPrepare())
+                        {
+                            // A pending prepare shares the one broker lane with history polling.
+                            // Hold the history connection back so it cannot starve the prepare with
+                            // browser-session-busy. Clicked/awaiting-receipt rows are not pending
+                            // prepares, so receipt collection keeps running.
                             foreach (var poll in polls.Where(p => p.Reading.IsCompleted)) poll.Worker.StopBrowserReader();
                             return;
                         }
@@ -300,7 +327,7 @@ namespace DailyWorkDesk
                         foreach (var item in work.Read(WorkStore.Now.Date).Work.OrderBy(x => x.WorkId, StringComparer.Ordinal))
                             TryCollect(() => {
                                 var id = item.WorkId;
-                                var target = chat.GeminiFirstBoundUrlForSettings(id);
+                                var target = deepSeek ? BoundDeepSeekHistoryTarget(id) : chat.GeminiFirstBoundUrlForSettings(id);
                                 if (target != null) active.Add(new KeyValuePair<string, string>(id, target));
                             });
                         if (active.Count == 0)
@@ -318,14 +345,20 @@ namespace DailyWorkDesk
                                 if (!running.Add(next.Key)) continue;
                                 poll.WorkId = next.Key;
                                 poll.Reading = Task.Run(() => TryCollect(() => {
-                                    poll.Worker.chat.RefreshGeminiListenerState(next.Key);
-                                    poll.Worker.ReadGeminiReplies(next.Key, next.Value);
+                                    if (deepSeek)
+                                        poll.Worker.ReadDeepSeekHistory(next.Key, next.Value);
+                                    else
+                                    {
+                                        poll.Worker.chat.RefreshGeminiListenerState(next.Key);
+                                        poll.Worker.ReadGeminiReplies(next.Key, next.Value);
+                                    }
                                 }));
                                 break;
                             }
                         }
                     });
-                    stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(4));
+                    stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(
+                        deepSeek ? DeepSeekObservationIntervalSeconds : 4));
                 }
             }
             finally
@@ -403,6 +436,8 @@ namespace DailyWorkDesk
                         }
                         else if (collectGemini || !route.Dedicated) TryCollect(() => chat.UseGeminiReceipts(workId, target));
                     }
+                    else if (includeBrowser && agent == "DeepSeek" && route.Dedicated)
+                        continue; // The independent bound-reply observer owns this route.
                     else if (includeBrowser && agent != "Codex" && agent != WorkBuddyHistory.Provider && !work.IsDemo)
                         browserJobs.Add(() => ReadBrowser(workId, agent, target));
                 }
@@ -1035,7 +1070,10 @@ namespace DailyWorkDesk
                     if (restoreGeminiWorkId == null)
                     {
                         GeminiTabLease.OpenDailyWhenAvailable(work, target, () => chat.PrefersDailyGemini(requested, target),
-                            () => OpenDailyOriginal(requested, target, userNavigation: userNavigation));
+                            () => {
+                                if (userNavigation) NavigateDailyBoundPage(requested, provider, target);
+                                else OpenDailyOriginal(requested, target);
+                            });
                     }
                     return;
                 }
@@ -1143,8 +1181,37 @@ namespace DailyWorkDesk
             using (Process.Start(DailyChromeLaunch(chrome, boundTarget))) { }
         }
 
+        private void NavigateDailyBoundPage(string workId, string provider, string target)
+        {
+            if (coordination.WebUrlFor(workId, provider) != target)
+                throw new IOException("工作绑定已更新，请核对后重试。");
+            OpenDailyOriginal(workId, target, userNavigation: true, provider: provider);
+        }
+
+        internal void NavigateDailyDeepSeekOriginal(string workId, string target)
+        {
+            if (work.IsDemo || target == null || Coordination.NormalizeWebUrl("DeepSeek", target) != target)
+                throw new InvalidDataException("日常 Chrome 导航目标无效。");
+            using (var gate = new Mutex(false, @"Local\DailyWorkDesk.NavigateDailyDeepSeekOriginal"))
+            {
+                bool held;
+                try { held = gate.WaitOne(TimeSpan.FromSeconds(35)); }
+                catch (AbandonedMutexException) { held = true; }
+                if (!held) throw new IOException("日常 Chrome 正在打开另一条 DeepSeek 对话，请稍候。");
+                try
+                {
+                    if (coordination.WebUrlFor(workId, "DeepSeek") != target)
+                        throw new IOException("DeepSeek 绑定已更新，请核对后重试。");
+                    // User navigation uses the same exact-target Chrome routine as Gemini.
+                    // It does not claim the background session or write a send receipt.
+                    NavigateDailyBoundPage(workId, "DeepSeek", target);
+                }
+                finally { gate.ReleaseMutex(); }
+            }
+        }
+
         internal void OpenDailyOriginal(string workId, string target, bool reopenAfterClose = false, bool verifyOnly = false,
-            int? singletonCount = null, bool userNavigation = false)
+            int? singletonCount = null, bool userNavigation = false, string provider = "Gemini")
         {
             var profile = BrowserProfile("Gemini");
             var config = BrowserConfig("Gemini");
@@ -1157,7 +1224,7 @@ namespace DailyWorkDesk
                 DateTime? openedAt = null;
                 while (true)
                 {
-                    reader.StandardInput.WriteLine(json.Serialize(new { model = "Gemini", target, workId,
+                    reader.StandardInput.WriteLine(json.Serialize(new { model = provider, target, workId,
                         executable = work.CommandExecutable, openDaily = true, reopenAfterClose, verifyDailyOpen = verifyOnly, singletonCount, userNavigation }));
                     reader.StandardInput.Flush();
                     var read = reader.StandardOutput.ReadLineAsync();
@@ -1171,8 +1238,22 @@ namespace DailyWorkDesk
                     bool absent = result.State == "已确认日常 Chrome 进程未运行";
                     if (userNavigation && (absent || result.State == "daily-original-tab-absent"))
                     {
+                        if (provider == "Gemini")
+                        {
+                            LaunchDailyChrome(target);
+                            return;
+                        }
+                        if (openedAt.HasValue)
+                        {
+                            if (DateTime.UtcNow - openedAt.Value >= TimeSpan.FromSeconds(6))
+                                throw new IOException("已请求打开 DeepSeek，但 Chrome 未核对到原网址；未重复打开。");
+                            Thread.Sleep(600);
+                            continue;
+                        }
                         LaunchDailyChrome(target);
-                        return;
+                        openedAt = DateTime.UtcNow;
+                        Thread.Sleep(1800);
+                        continue;
                     }
                     bool starting = result.State == "已请求启动日常 Chrome，等候核对绑定原页" ||
                         result.State == "等待日常 Chrome 启动并载入绑定原页";
@@ -1351,18 +1432,24 @@ namespace DailyWorkDesk
             }
         }
 
-        private Process GetBrowserReader(string config, string profile, bool probeOnly = false)
+        private Process GetBrowserReader(string config, string profile, bool probeOnly = false, bool deepSeekSession = false)
         {
             string key = probeOnly ? "probe|" + profile : config + "|" + File.GetLastWriteTimeUtc(config).Ticks + "|" + profile;
+            if (deepSeekSession) key = "deepseek|" + key;
             if (browserReader != null && !browserReader.HasExited && browserReaderKey == key) return browserReader;
             StopBrowserReader();
             string python = Environment.GetEnvironmentVariable("DAILY_WORK_DESK_PYTHON") ?? "python.exe";
             string args = Quote(ExtractReaderModule(probeOnly)) + " " + Quote(config) + " " + Quote(profile.TrimEnd(Path.DirectorySeparatorChar));
-            browserReader = Process.Start(new ProcessStartInfo(python, args) {
+            if (deepSeekSession) args = Quote(ExtractReaderModule(false)) + " --deepseek-local-session " +
+                Quote(config) + " " + Quote(profile.TrimEnd(Path.DirectorySeparatorChar)) + " " + Quote(work.CommandExecutable);
+            var readerStart = new ProcessStartInfo(python, args) {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
-            });
+            };
+            // DIAG-MARK deepseek-tail: let the reader write de-identified tail diagnostics into the work data directory.
+            readerStart.EnvironmentVariables["DWD_DATA_DIRECTORY"] = work.DirectoryPath;
+            browserReader = Process.Start(readerStart);
             browserReader.BeginErrorReadLine();
             browserReaderKey = key;
             return browserReader;
@@ -1439,8 +1526,14 @@ namespace DailyWorkDesk
         {
             browserRetry[key] = DateTime.UtcNow.AddSeconds(direct ? 4 : 30);
             if (agent == "Gemini" && (!collectGemini || !CanReadGeminiOriginal(workId, target))) return;
-            chat.Ingest(workId, agent, new ConversationSource { Thread = target, State = state });
+            PublishBrowserState(workId, agent, target, state);
             if (agent == "Gemini") chat.ReportGeminiFirstRead(workId, target, state);
+        }
+
+        // The footer consumes ConversationSource; do not manufacture a history snapshot for a state-only result.
+        private void PublishBrowserState(string workId, string agent, string target, string state)
+        {
+            chat.Ingest(workId, agent, new ConversationSource { Thread = target, State = state });
         }
     }
 }

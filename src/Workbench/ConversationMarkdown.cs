@@ -32,9 +32,10 @@ namespace DailyWorkDesk
         private static readonly FontFamily CodeFont = new FontFamily("Consolas, Microsoft YaHei UI");
         private static readonly FontFamily BodyFont = new FontFamily("Microsoft YaHei UI, Segoe UI");
 
-        internal static FlowDocument Render(string text, string author, Action<Uri> openWeb, Action<RichTextBox> configureCell)
+        internal static FlowDocument Render(string text, string author, Action<Uri> openWeb, Action<RichTextBox> configureCell, bool dark = false)
         {
             var document = new FlowDocument { PagePadding = new Thickness(0), FontFamily = BodyFont, FontSize = 13 };
+            ApplyDarkDocument(document, dark);
             var lines = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
             int cursor = 0;
             while (cursor < lines.Length && String.IsNullOrWhiteSpace(lines[cursor])) cursor++;
@@ -44,12 +45,12 @@ namespace DailyWorkDesk
                 var label = (caption.Success ? caption.Groups[2].Value : lines[cursor]).Trim().TrimEnd('：', ':');
                 if (label == "Gemini 说") cursor++;
             }
-            RenderBlocks(document.Blocks, lines, ref cursor, openWeb, configureCell, 0);
+            RenderBlocks(document.Blocks, lines, ref cursor, openWeb, configureCell, 0, dark);
             return document;
         }
 
         private static void RenderBlocks(BlockCollection blocks, string[] lines, ref int cursor, Action<Uri> openWeb,
-            Action<RichTextBox> configureCell, int quoteDepth)
+            Action<RichTextBox> configureCell, int quoteDepth, bool dark)
         {
             while (cursor < lines.Length)
             {
@@ -65,7 +66,7 @@ namespace DailyWorkDesk
                     while (cursor < lines.Length && !ClosesFence(lines[cursor], marker)) cursor++;
                     var code = new Paragraph(new Run(String.Join("\n", lines, start, cursor - start))) {
                         FontFamily = CodeFont, FontSize = 12.5, Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 3, 0, 8),
-                        Background = SystemParameters.HighContrast ? SystemColors.WindowBrush : ColorBrush(241, 245, 249) };
+                        Background = SystemParameters.HighContrast ? SystemColors.WindowBrush : (dark ? ColorBrush(36, 46, 63) : ColorBrush(241, 245, 249)) };
                     blocks.Add(code);
                     if (cursor < lines.Length) cursor++;
                 }
@@ -81,11 +82,11 @@ namespace DailyWorkDesk
                 else if (Rule.IsMatch(line))
                 {
                     blocks.Add(new Paragraph { Margin = new Thickness(0, 5, 0, 7), LineHeight = 1,
-                        BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = DividerBrush });
+                        BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = DividerBrush(dark) });
                     cursor++;
                 }
                 else if (ReadTable(lines, cursor, out tableHeader, out tableAlignment))
-                    blocks.Add(RenderTable(lines, ref cursor, tableHeader, tableAlignment, openWeb, configureCell));
+                    blocks.Add(RenderTable(lines, ref cursor, tableHeader, tableAlignment, openWeb, configureCell, dark));
                 else if (quoteDepth < 8 && Quote.IsMatch(line))
                 {
                     var quoted = new List<string>();
@@ -93,8 +94,8 @@ namespace DailyWorkDesk
                         quoted.Add(q.Groups[1].Value);
                     int start = 0;
                     var section = new Section { Margin = new Thickness(0, 2, 0, 7), Padding = new Thickness(9, 2, 0, 0),
-                        BorderThickness = new Thickness(2, 0, 0, 0), BorderBrush = DividerBrush };
-                    RenderBlocks(section.Blocks, quoted.ToArray(), ref start, openWeb, configureCell, quoteDepth + 1);
+                        BorderThickness = new Thickness(2, 0, 0, 0), BorderBrush = DividerBrush(dark) };
+                    RenderBlocks(section.Blocks, quoted.ToArray(), ref start, openWeb, configureCell, quoteDepth + 1, dark);
                     blocks.Add(section);
                 }
                 else if (Bullet.IsMatch(line))
@@ -184,7 +185,7 @@ namespace DailyWorkDesk
         }
 
         private static BlockUIContainer RenderTable(string[] lines, ref int cursor, string[] header, string[] alignment,
-            Action<Uri> openWeb, Action<RichTextBox> configureCell)
+            Action<Uri> openWeb, Action<RichTextBox> configureCell, bool dark = false)
         {
             int start = cursor;
             var rows = new List<string[]> { header };
@@ -235,6 +236,7 @@ namespace DailyWorkDesk
                         IsReadOnlyCaretVisible = true, VerticalAlignment = VerticalAlignment.Top, Padding = new Thickness(0),
                         BorderThickness = new Thickness(0), Background = Brushes.Transparent,
                         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
+                    ApplyDarkDocument(body.Document, dark);
                     configureCell(body);
                     var copy = new MenuItem { Header = "复制整张表格的 Markdown" };
                     copy.Click += delegate {
@@ -249,12 +251,12 @@ namespace DailyWorkDesk
                     };
                     body.ContextMenu.Items.Add(copy);
                     body.ContextMenu.Items.Add(reset);
-                    var cell = new Border { Child = body, Padding = new Thickness(7, 5, 7, 5), BorderBrush = DividerBrush,
+                    var cell = new Border { Child = body, Padding = new Thickness(7, 5, 7, 5), BorderBrush = DividerBrush(dark),
                         BorderThickness = new Thickness(col == 0 ? 1 : 0, row == 0 ? 1 : 0, 1, 1) };
                     if (row == 0)
                     {
                         paragraph.FontWeight = FontWeights.Bold;
-                        if (!SystemParameters.HighContrast) cell.Background = ColorBrush(231, 238, 248);
+                        if (!SystemParameters.HighContrast) cell.Background = dark ? ColorBrush(42, 55, 76) : ColorBrush(231, 238, 248);
                     }
                     Grid.SetRow(cell, row);
                     Grid.SetColumn(cell, col);
@@ -360,7 +362,16 @@ namespace DailyWorkDesk
             if (cursor < text.Length) inlines.Add(new Run(text.Substring(cursor)));
         }
 
-        private static Brush DividerBrush { get { return SystemParameters.HighContrast ? SystemColors.WindowTextBrush : ColorBrush(200, 213, 229); } }
+        private static void ApplyDarkDocument(FlowDocument document, bool dark)
+        {
+            if (!dark || SystemParameters.HighContrast) return;
+            document.Foreground = ColorBrush(233, 237, 245);
+            var links = new Style(typeof(Hyperlink));
+            links.Setters.Add(new Setter(Hyperlink.ForegroundProperty, ColorBrush(148, 186, 255)));
+            document.Resources[typeof(Hyperlink)] = links;
+        }
+
+        private static Brush DividerBrush(bool dark) { return SystemParameters.HighContrast ? SystemColors.WindowTextBrush : (dark ? ColorBrush(64, 79, 103) : ColorBrush(200, 213, 229)); }
 
         private static Brush ColorBrush(byte red, byte green, byte blue)
         {
