@@ -110,12 +110,33 @@ namespace DailyWorkDesk
                     };
                     var window = new MainWindow(services, settingsOnly);
                     if (settingsOnly) return application.Run(window);
+                    // Official installation only: bring the long-lived web backend into the
+                    // release lifecycle, then show its real state in the system tray.
+                    WebBackendTray webBackendTray = null;
+                    if (!testWindow && ConversationWorker.BackgroundEnabled(store))
+                    {
+                        string sharedDir = Path.Combine(store.DirectoryPath, "shared-conversations");
+                        try
+                        {
+                            WebBackendDeployment.UpgradeOnLaunch(executable, sharedDir, store.DirectoryPath);
+                        }
+                        catch (Exception upgradeError) { LogRuntimeFailure(upgradeError); }
+                        try
+                        {
+                            webBackendTray = new WebBackendTray(executable, sharedDir);
+                        }
+                        catch (Exception trayError) { LogRuntimeFailure(trayError); }
+                    }
                     ConversationWorker.StartOnOpen(store);
                     using (var listening = new System.Threading.CancellationTokenSource())
                     {
-                        var buddy = ConversationWorker.BackgroundEnabled(store) ? WorkBuddyHistory.Listen(store, listening.Token) : System.Threading.Tasks.Task.FromResult(0);
+                        var buddy = WorkBuddyHistory.Listen(store, listening.Token);
                         try { return application.Run(window); }
-                        finally { listening.Cancel(); buddy.GetAwaiter().GetResult(); }
+                        finally
+                        {
+                            if (webBackendTray != null) webBackendTray.Dispose();
+                            listening.Cancel(); buddy.GetAwaiter().GetResult();
+                        }
                     }
                 }
             }
@@ -372,6 +393,14 @@ namespace DailyWorkDesk
                     Write(Console.OpenStandardOutput(), json.Serialize(new { Scope = "global", WorkId = hasWork ? args[1] : null,
                         Applied = applied != null, Text = applied,
                         AttachmentUpload = buddy ? SharedConversation.WorkBuddyGeminiUploadUsage : null }));
+                    return 0;
+                }
+                if (args[0] == "--recover-absent-daily-chrome" && args.Length == 5 && args[3] == "--deepseek-ticket")
+                {
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(args[4], @"\Awork-[a-f0-9]{32}\z"))
+                        throw new InvalidDataException("DeepSeek 请求编号无效。");
+                    bool requested = new ConversationWorker(store).RecoverDeepSeekBrowserIfAbsent(args[1], args[2], args[4]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(new { Requested = requested }));
                     return 0;
                 }
                 if (args[0] == "--recover-absent-daily-chrome" && (args.Length == 3 || (args.Length == 4 && args[3] == "--open-bound")))
@@ -688,7 +717,7 @@ namespace DailyWorkDesk
                     object result;
                     if (args[0] == "--conversation-worker" && (args.Length == 1 || (args.Length == 2 && args[1] == "--once")))
                     {
-                        if (!ConversationWorker.BackgroundEnabled(store))
+                        if (!store.IsDemo && !ConversationWorker.BackgroundEnabled(store))
                             throw new InvalidOperationException("请先为本工作区启用后台归集。");
                         return new ConversationWorker(store).Run(args.Length == 2);
                     }
@@ -696,6 +725,13 @@ namespace DailyWorkDesk
                         result = new { Messages = conversation.Timeline(args[1]), Disagreements = conversation.Disputes(args[1]) };
                     else if (args[0] == "--conversation-timeline" && args.Length == 3 && args[2] == "--compressed")
                         result = new { Messages = conversation.CompressedTimeline(args[1]), Disagreements = conversation.Disputes(args[1]) };
+                    else if (args[0] == "--conversation-group-post" && args.Length == 3)
+                        result = new WorkGroupLedger(store.DirectoryPath).Snapshot(args[1], args[2], w => conversation.Timeline(w, false), ticket => new DispatchQueue(store).Read().SingleOrDefault(q => q.Id == ticket));
+                    else if (args[0] == "--conversation-group-handoff-preview" && args.Length == 4)
+                        result = new WorkGroupLedger(store.DirectoryPath).PreviewWorkBuddyHandoff(args[1], args[2], args[3],
+                            w => conversation.Timeline(w, false), ticket => new DispatchQueue(store).Read().SingleOrDefault(q => q.Id == ticket));
+                    else if (args[0] == "--conversation-register-gemini-local-files" && args.Length >= 4)
+                        result = conversation.RegisterGeminiLocalFiles(args[1], args[2], args.Skip(3).ToArray());
                     else if (args[0] == "--conversation-gemini-summary" && args.Length == 3)
                     {
                         System.Collections.Generic.Dictionary<string, ConversationMessage> messages;
@@ -739,7 +775,7 @@ namespace DailyWorkDesk
                         conversation.Authorize(args[1]);
                         result = conversation.Policy(args[1]);
                     }
-                    else if ((args[0] == "--conversation-enable" || args[0] == "--conversation-enable-startup") && args.Length <= 3)
+                    else if (args[0] == "--conversation-enable" && args.Length <= 3)
                     {
                         if (args.Length >= 2)
                         {
@@ -753,14 +789,8 @@ namespace DailyWorkDesk
                             if (!Directory.Exists(profile)) throw new DirectoryNotFoundException("找不到静默归集的 Chrome 登录目录。");
                             Environment.SetEnvironmentVariable(ConversationWorker.BrowserProfileVariable, profile);
                         }
-                        bool startWithWindows = args[0] == "--conversation-enable-startup";
-                        ConversationWorker.Enable(store, startWithWindows);
-                        result = new { Enabled = ConversationWorker.BackgroundEnabled(store), StartWithWindows = !store.IsDemo && startWithWindows };
-                    }
-                    else if (args[0] == "--conversation-disable" && args.Length == 1)
-                    {
-                        ConversationWorker.Disable(store);
-                        result = new { Enabled = ConversationWorker.BackgroundEnabled(store) };
+                        conversation.EnableBackground();
+                        result = new { Enabled = !store.IsDemo };
                     }
                     else if ((args[0] == "--conversation-plan" || args[0] == "--conversation-send") && args.Length >= 3 && args.Length <= 6)
                     {
@@ -1115,6 +1145,24 @@ namespace DailyWorkDesk
                     Write(Console.OpenStandardOutput(), json.Serialize(result));
                     return 0;
                 }
+                if (args[0] == "--deepseek-tab-connect" && args.Length == 3)
+                {
+                    var nonce = new ConversationWorker(store).RequestDeepSeekTabAttach(args[1], args[2]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(new { nonce }));
+                    return 0;
+                }
+                if (args[0] == "--deepseek-tab-connect-status" && args.Length == 4)
+                {
+                    var code = new ConversationWorker(store).ReadDeepSeekTabAttachStatus(args[1], args[2], args[3]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(new { code }));
+                    return 0;
+                }
+                if (args[0] == "--deepseek-direct-session" && args.Length == 5)
+                {
+                    var data = new ConversationWorker(store).AuthorizeDeepSeekSession(args[1], args[2], args[3], args[4]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(data));
+                    return 0;
+                }
                 if (args[0].StartsWith("--gemini-", StringComparison.Ordinal) || args[0].StartsWith("--deepseek-", StringComparison.Ordinal))
                 {
                     string provider = args[0].StartsWith("--deepseek-", StringComparison.Ordinal) ? "DeepSeek" : "Gemini";
@@ -1206,7 +1254,10 @@ namespace DailyWorkDesk
                 {
                     var queue = new DispatchQueue(store);
                     object outcome;
-                    if (args[0] == "--dot-task-create" && args.Length == 5)
+                    if (args[0] == "--dot-task-register-document" && args.Length == 6)
+                        outcome = WorkStore.Record(queue.RegisterDotDocument(args[1], args[2], args[3],
+                            DotInputText(args[4], ReplyMarkdown.BodyLimit), args[5]));
+                    else if (args[0] == "--dot-task-create" && args.Length == 5)
                     {
                         var chat = new SharedConversation(store, new Coordination(store), queue);
                         System.Collections.Generic.Dictionary<string, ConversationMessage> originals;
@@ -1226,9 +1277,14 @@ namespace DailyWorkDesk
                         outcome = queue.DotTask(args[1], args[2]);
                     else if (args[0] == "--dot-task-claim" && args.Length == 4)
                         outcome = queue.ClaimDotTask(args[1], args[2], args[3]);
+                    else if (args[0] == "--dot-task-finish-silent" && args.Length == 4)
+                        outcome = queue.FinishTaskGroupDotSilently(args[1], args[2], args[3]);
                     else if (args[0] == "--dot-task-finish" && (args.Length == 5 || args.Length == 6))
                         outcome = queue.FinishDotTask(args[1], args[2], args[3], DotInputText(args[4], ReplyMarkdown.BodyLimit),
                             args.Length == 6 ? args[5] : null);
+                    else if (args[0] == "--dot-task-finish-many" && args.Length >= 7)
+                        outcome = queue.FinishDotTaskFiles(args[1], args[2], args[3],
+                            DotInputText(args[4], ReplyMarkdown.BodyLimit), args.Skip(5).ToArray());
                     else if (args[0] == "--dot-execution-source" && args.Length == 3)
                         outcome = new SharedConversation(store, new Coordination(store), queue).ReadDotExecutionSource(args[1], args[2]);
                     else throw new InvalidDataException("Dot 事项命令或参数不正确。");

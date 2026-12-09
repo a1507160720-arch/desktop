@@ -553,6 +553,7 @@ namespace DailyWorkDesk
         private UIElement BuildWorkBindingRow(string workId, WorkContact contact, Action<WorkContact> updateState)
         {
             var provider = contact.Agent;
+            bool web = provider == "Gemini" || provider == "DeepSeek";
             var body = new StackPanel { Margin = new Thickness(12) };
             var heading = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
             heading.Children.Add(FollowHeading(provider));
@@ -564,14 +565,14 @@ namespace DailyWorkDesk
             body.Children.Add(heading);
             body.Children.Add(FollowCompact("原对话链接或会话编号", 11.5, "#475569"));
             var controls = new WrapPanel { Margin = new Thickness(0, 7, 0, 0) };
-            var open = MakeActionButton(provider == "Gemini" ? "核对或恢复原对话" : "打开对话", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            var open = MakeActionButton(web ? "核对或恢复原对话" : "打开对话", "#EFF6FF", "#1D4ED8", "#BFDBFE");
             var save = MakeActionButton("保存绑定", "#2563EB", "#FFFFFF", "#2563EB");
-            var dailyOpen = provider == "Gemini" ? MakeActionButton("打开原对话", "#FFFFFF", "#1D4ED8", "#BFDBFE") : null;
+            var dailyOpen = web ? MakeActionButton("打开原对话", "#FFFFFF", "#1D4ED8", "#BFDBFE") : null;
             if (dailyOpen != null)
             {
                 dailyOpen.Margin = new Thickness(0, 0, 7, 4);
-                AutomationProperties.SetName(dailyOpen, "在日常 Chrome 打开 Gemini 原对话");
-                dailyOpen.ToolTip = "打开本工作已保存的 Gemini 原页，不发送消息。";
+                AutomationProperties.SetName(dailyOpen, "在日常 Chrome 打开 " + provider + " 原对话");
+                dailyOpen.ToolTip = "打开本工作已保存的原页，不发送消息。";
             }
             foreach (var button in new[] { save, open, dailyOpen }.Where(row => row != null))
             {
@@ -589,9 +590,9 @@ namespace DailyWorkDesk
             Action refresh = delegate { };
             Action<WorkContact> updateBrowserControls = delegate { };
             Action<bool> enableBrowserControls = delegate { };
+            if (web) refresh = AddBoundWebMonitor(body, workId, provider, () => contact);
             if (provider == "Gemini")
             {
-                refresh = AddGeminiBindingMonitor(body, workId, () => contact);
                 var advanced = new StackPanel { Margin = new Thickness(9, 5, 0, 0) };
                 var browserChoice = new ComboBox { ItemsSource = new[] { "跟随全局默认", "日常 Chrome", "专用 Chrome" },
                     Width = 150, Margin = new Thickness(0, 4, 0, 4) };
@@ -692,10 +693,16 @@ namespace DailyWorkDesk
                 open.IsEnabled = binding.Dedicated && !_services.UsesDemoData;
                 if (dailyOpen != null) dailyOpen.IsEnabled = open.IsEnabled && binding.Target != null;
                 status.Text = provider == "WorkBuddy" ? "本机原对话" :
-                    provider == "Gemini" ? "当前通道 · " + (binding.GeminiDaily ? "日常 Chrome" : "专用 Chrome") : "";
+                    web ? "当前通道 · " + (provider == "DeepSeek" || binding.GeminiDaily ? "日常 Chrome" : "专用 Chrome") : "";
                 updateBrowserControls(binding);
             };
             render(contact);
+            if (provider == "DeepSeek")
+            {
+                var dailyInfo = FollowText("DeepSeek 与 Gemini 共用日常 Chrome 授权；DeepSeek 固定使用日常 Chrome。");
+                body.Children.Add(new Expander { Header = "浏览器与全局规程", Content = dailyInfo,
+                    Margin = new Thickness(0, 7, 0, 0) });
+            }
             if (provider == WorkBuddyHistory.Provider)
             {
                 var designReview = new CheckBox { Content = "主动送交 WorkBuddy 设计复核",
@@ -755,10 +762,13 @@ namespace DailyWorkDesk
                 {
                     var bound = read();
                     if (!bound.Dedicated || bound.Target == null || input.Text.Trim() != bound.Target)
-                        throw new InvalidDataException("请先保存本工作的 Gemini 原对话链接。");
+                        throw new InvalidDataException("请先保存本工作的原对话链接。");
                     status.Text = "正在日常 Chrome 打开原对话。";
-                    await Task.Run(() => _services.Coordination.OpenDailyBoundGemini(workId, bound.Target));
-                    status.Text = "已在日常 Chrome 显示 Gemini 原对话。";
+                    await Task.Run(() => {
+                        if (provider == "Gemini") _services.Coordination.OpenDailyBoundGemini(workId, bound.Target);
+                        else _services.Coordination.OpenBoundConversation(workId, provider, expectedTarget: bound.Target);
+                    });
+                    status.Text = "已在日常 Chrome 显示 " + provider + " 原对话。";
                 }
                 catch (Exception error) { status.Text = error.Message; }
                 finally
@@ -789,6 +799,21 @@ namespace DailyWorkDesk
                         status.Text = result.VerifiedUnique ? "已核实唯一的 Gemini 原页。工作台控制连接请看下方状态。"
                             : result.Detail ?? "未核实唯一原页，保留待核对状态。";
                     }
+                    else if (provider == "DeepSeek")
+                    {
+                        status.Text = "正在后台核对绑定原页。";
+                        var worker = new ConversationWorker(_services.WorkspaceStore);
+                        string nonce = await Task.Run(() => worker.RequestDeepSeekTabAttach(workId, bound.Target));
+                        string code = "extension-connecting";
+                        var until = DateTime.UtcNow.AddSeconds(75);
+                        while (code == "extension-connecting" && DateTime.UtcNow < until)
+                        {
+                            await Task.Delay(1250);
+                            code = await Task.Run(() => worker.ReadDeepSeekTabAttachStatus(workId, bound.Target, nonce));
+                        }
+                        status.Text = code == "scope-connected" ? "已核实唯一绑定原页并建立后台连接。"
+                            : ConversationWorker.DeepSeekWaitLabel(code);
+                    }
                     else
                     {
                         await Task.Run(() => _services.Coordination.OpenBoundConversation(workId, provider, expectedTarget: bound.Target));
@@ -801,7 +826,7 @@ namespace DailyWorkDesk
             return body;
         }
 
-        private Action AddGeminiBindingMonitor(StackPanel page, string workId, Func<WorkContact> contact)
+        private Action AddBoundWebMonitor(StackPanel page, string workId, string provider, Func<WorkContact> contact)
         {
             var body = new StackPanel();
             var title = new DockPanel();
@@ -813,7 +838,7 @@ namespace DailyWorkDesk
             title.Children.Add(heading);
             body.Children.Add(title);
             var details = new StackPanel { Margin = new Thickness(0, 6, 0, 2) };
-            AutomationProperties.SetName(details, "Gemini 连接、归集与投递状态");
+            AutomationProperties.SetName(details, provider + " 连接、归集与投递状态");
             AutomationProperties.SetLiveSetting(details, AutomationLiveSetting.Polite);
             body.Children.Add(details);
             IList<KeyValuePair<string, string>> shown = null;
@@ -871,7 +896,7 @@ namespace DailyWorkDesk
                     contact().Target == target && contact().GeminiDaily == daily;
                 try
                 {
-                    var status = await Task.Run(() => ReadGeminiBindingMonitor(workId, target, daily));
+                    var status = await Task.Run(() => ReadBoundWebMonitor(workId, provider, target, daily));
                     if (displayCurrent()) renderStatus(status);
                 }
                 catch (Exception error)
@@ -904,6 +929,27 @@ namespace DailyWorkDesk
         private static KeyValuePair<string, string> GeminiStatusEntry(string label, string value)
         {
             return new KeyValuePair<string, string>(label, value);
+        }
+
+        private IList<KeyValuePair<string, string>> ReadBoundWebMonitor(string workId, string provider, string target, bool daily)
+        {
+            if (provider == "Gemini") return ReadGeminiBindingMonitor(workId, target, daily);
+            if (_services.Coordination.WebUrlFor(workId, provider) != target)
+                return new[] { GeminiStatusEntry("绑定更新", "重新打开此页查看") };
+            var report = ConversationWorker.ReadDeepSeekHistoryStatus(_services.WorkspaceStore, workId, target);
+            var recent = _services.Dispatch.Read().Where(row => row.WorkId == workId && row.Target == target &&
+                row.Destination == provider).OrderByDescending(row => row.UpdatedAt ?? row.CreatedAt, StringComparer.Ordinal).FirstOrDefault();
+            return new[] {
+                GeminiStatusEntry("原页连接", report == null ? "等待后台核对原页" : report.Connection),
+                GeminiStatusEntry("标签操作权", report == null ? "未核实" : report.Control),
+                GeminiStatusEntry("归集状态", report == null ? "等待工作台检查原对话" :
+                    report.Collection + " · " + FormatConversationClock(report.CheckedAt, false)),
+                GeminiStatusEntry("最近同步", report == null || report.SyncedAt == null ? "暂无本版同步记录" :
+                    FormatConversationClock(report.SyncedAt, false)),
+                GeminiStatusEntry("投递", recent == null ? "当前无投递记录" : recent.State),
+                GeminiStatusEntry("发送步骤", recent == null || String.IsNullOrWhiteSpace(recent.Receipt) ?
+                    "暂无投递回执" : ConversationWorker.DeepSeekDeliveryStatus(recent))
+            };
         }
 
         private IList<KeyValuePair<string, string>> ReadGeminiBindingMonitor(string workId, string target, bool daily)

@@ -26,6 +26,18 @@ except ImportError:
     import toml as tomllib
 
 
+def _capture_loaded_module_hash():
+    """Immutable launch identity captured before any file can be replaced."""
+    try:
+        with open(__file__, "rb") as stream:
+            return sha256(stream.read()).hexdigest()
+    except OSError:
+        return None
+
+
+LOADED_MODULE_HASH = _capture_loaded_module_hash()
+
+
 GEMINI_ACTIVE = r"""
   function geminiHasStopControl(){
     return [...document.querySelectorAll('button,[role=button]')].some(button=>
@@ -141,6 +153,10 @@ EXTRACT = r"""(nativeTurns = false) => {
     return ((markdown ? copy.textContent : copy.innerText || copy.textContent) || '').trim();
   }
   const output=[];
+  let deepseekPageRows=false;
+  let deepseekRowsIssue=null;
+  let deepseekStableHistory=null;
+  let deepseekHistoryHighWater=null;
   function append(n, author, renderedText) {
     const text=renderedText ?? clean(n);
     if (!text) return;
@@ -272,6 +288,26 @@ EXTRACT = r"""(nativeTurns = false) => {
       }
     }
   } else if(location.hostname==='chat.deepseek.com'){
+    function appendDeepSeekReply(wrapper, body, assistant){
+      const before = output.length;
+      append(body, 'DeepSeek');
+      if (output.length === before + 1) {
+        const parent = assistant?.closest('[data-parent-message-id]') || wrapper.closest('[data-parent-message-id]');
+        const parentId = parent && parent.getAttribute('data-parent-message-id');
+        if (parentId) output[before].NativeParentId = parentId;
+      }
+    }
+    const deepSeekFileNames = root => {
+      const selector='[data-file-name],[data-testid="attachment-name"],[data-testid="file-name"]';
+      const nodes=[...root.querySelectorAll(selector)].filter(n=>!n.closest('[hidden],[aria-hidden="true"]') &&
+        !n.parentElement?.closest(selector));
+      return nodes.map(n=>(n.getAttribute('data-file-name')||n.textContent||'').trim()).filter(Boolean);
+    };
+    const deepSeekPrompt = root => {
+      const cloned=root.cloneNode(true);
+      cloned.querySelectorAll('[data-testid="attachment"],[data-testid="attachment-chip"],[data-testid="attachment-preview"],[data-file-name],[data-testid="attachment-name"],[data-testid="file-name"]').forEach(n=>n.remove());
+      return clean(cloned);
+    };
     const user='[data-message-author-role="user"],[data-message-role="user"],[data-testid="user-message"],.ds-message-user,.ds-message--user';
     const model='[data-message-author-role="assistant"],[data-message-role="assistant"],[data-testid="assistant-message"],.ds-message-assistant,.ds-message--assistant';
     const wrapper='[data-message-id],.ds-message,[data-testid="chat-message"]';
@@ -285,10 +321,16 @@ EXTRACT = r"""(nativeTurns = false) => {
       const own=n.matches(user)?n:n.querySelector(user);
       const assistant=n.matches(model)?n:n.querySelector(model);
       if(own && assistant) continue;
-      if(own){ append(own,'用户'); recognized=true; continue; }
+      if(own){
+        const names=deepSeekFileNames(n), text=names.length?deepSeekPrompt(own):clean(own);
+        const before=output.length;
+        append(own,'用户',text || (names.length?'附件：'+names.join('、'):''));
+        if(output.length>before && names.length){output[before].AttachmentNames=names;output[before].ReceiptBody=text;}
+        recognized=true; continue;
+      }
       const markdown=n.matches('.ds-markdown')?n:n.querySelector('.ds-markdown');
       if(assistant || markdown) {
-        append((assistant && (assistant.querySelector('.ds-markdown') || assistant)) || markdown, 'DeepSeek');
+        appendDeepSeekReply(n, (assistant && (assistant.querySelector('.ds-markdown') || assistant)) || markdown, assistant);
         recognized=true;
         continue;
       }
@@ -298,12 +340,94 @@ EXTRACT = r"""(nativeTurns = false) => {
         recognized=true;
       }
     }
+    // Provider adapter: normalize the virtualized DeepSeek history without reading through hidden copies.
+    function deepseekStableSegments(rows) {
+      const pairs=[];
+      let question=null;
+      for(const row of rows){
+        if(!row){question=null;continue;}
+        if(row.Author==='用户'){question=row;continue;}
+        if(row.Author==='DeepSeek' && question){
+          pairs.push([question,row]); question=null;
+        } else question=null;
+      }
+      return pairs;
+    }
+    function deepseekVirtualHistory(){
+      const visible=n=>n.getClientRects().length && !n.closest('[hidden],[aria-hidden="true"]') &&
+        !['hidden','collapse'].includes(getComputedStyle(n).visibility);
+      const rowKey='data-virtual-list-item-key';
+      const lists=[...document.querySelectorAll('.ds-virtual-list-visible-items')].filter(n=>
+        visible(n) && [...n.children].some(r=>r.hasAttribute(rowKey)));
+      if(lists.length!==1)return {issue:lists.length?'multiple-history-lists':'no-history-list'};
+      const nodes=[...lists[0].children].filter(x=>x.hasAttribute(rowKey));
+      if(nodes.length<2)return {issue:'history-not-rendered'};
+      const rows=[];
+      let prior=0, highWater=0, partial=false, deferred=false, unordered=false;
+      const seen=new Set();
+      for(let i=0;i<nodes.length;i++){
+        const row=nodes[i], key=row.getAttribute(rowKey);
+        const optimistic=/^-[1-9][0-9]{0,11}$/.test(key);
+        if(seen.has(key) || (!optimistic && !/^[1-9][0-9]{0,11}$/.test(key)))
+          return {issue:'invalid-row-key'};
+        seen.add(key);
+        if(optimistic){
+          // Keep the rendered question for a direct receipt only; never use its key as identity.
+          deferred=true;
+        } else {
+          if(Number(key)<=prior) unordered=true;
+          prior=Number(key);
+          highWater=Math.max(highWater,prior);
+        }
+        const users=row.querySelectorAll('.ds-message.d29f3d7d,[data-message-author-role="user"],[data-message-role="user"]');
+        const models=row.querySelectorAll('.ds-assistant-message-main-content');
+        const outer=xs=>[...xs].filter(n=>![...xs].some(x=>x!==n&&x.contains(n)));
+        const own=outer(users), model=outer(models);
+        if(optimistic && (own.length!==1 || model.length)){rows.push(null);continue;}
+        if(own.length+model.length!==1){
+          if(i===nodes.length-1 && !own.length && !model.length && !clean(row)){partial=true;break;}
+          return {issue:'unknown-row-role'};
+        }
+        const body=own[0]||model[0], author=own.length?'用户':'DeepSeek';
+        const names=own.length?deepSeekFileNames(row):[];
+        const receiptBody=own.length?(names.length?deepSeekPrompt(body):clean(body)):null;
+        const value=own.length?(receiptBody || (names.length?'附件：'+names.join('、'):'')):clean(body,true);
+        if(!value){
+          if(i===nodes.length-1 && model.length){partial=true;break;}
+          return {issue:'row-text-not-rendered'};
+        }
+        rows.push({Id:'DeepSeekPageRow:'+key,Author:author,Text:own.length?value:clean(body),
+                   Markdown:own.length?null:value,Optimistic:optimistic,AttachmentNames:names,ReceiptBody:receiptBody});
+      }
+      if(deferred || unordered){
+        const tail=rows[rows.length-1], prompt=rows[rows.length-2];
+        const candidate=!unordered && !partial && nodes.length===rows.length && prompt?.Optimistic &&
+          tail?.Author==='DeepSeek' && !tail.Optimistic ? [prompt,tail] : null;
+        return {issue:'invalid-row-key', stablePairs:unordered?[]:deepseekStableSegments(rows.map(r=>r?.Optimistic?null:r)), highWater,
+                tailId:tail?.Id||null, candidate, receiptRows:partial?null:rows};
+      }
+      return rows.some(r=>r.Author==='用户')?{rows,partial,highWater:prior}:{issue:'no-user-rows'};
+    }
+    const users=output.filter(r=>r.Author==='用户');
+    if(!users.length || users.some(r=>!r.Id) || new Set(users.map(r=>r.Id)).size!==users.length){
+      const adapted=deepseekVirtualHistory();
+      if(adapted.rows){
+        output.splice(0,output.length,...adapted.rows);
+        recognized=true;
+        deepseekPageRows=true;
+        deepseekHistoryHighWater=adapted.highWater;
+        excludedPartial=excludedPartial||adapted.partial;
+      } else {
+        deepseekRowsIssue=adapted.issue;
+        deepseekStableHistory=adapted.stablePairs?{pairs:adapted.stablePairs,tailId:adapted.tailId,highWater:adapted.highWater,candidate:adapted.candidate,receiptRows:adapted.receiptRows||null}:null;
+      }
+    }
   }
   const active=location.hostname==='gemini.google.com' ? geminiIsGenerating() :
     !!document.querySelector('pending-request,[data-streaming="true"],[data-is-streaming="true"]') ||
     geminiHasStopControl();
   const result={url, recognized, active: active || (location.hostname==='gemini.google.com' && excludedPartial),
-    excludedPartial, partialGeminiReplies, output, receiptHistorySafe, receiptUnsafeThrough, generation,
+    excludedPartial, partialGeminiReplies, output, deepseekPageRows, deepseekRowsIssue, deepseekStableHistory, deepseekHistoryHighWater, receiptHistorySafe, receiptUnsafeThrough, generation,
     nativeClicks:nativeTurns && location.hostname==='gemini.google.com' ?
       window.__dailyWorkDeskNativeClicks?.read() || [] : [],
     pageEpoch:String(performance.timeOrigin),attachmentDiagnostics:attachmentDiagnostics()};
@@ -642,7 +766,7 @@ class Reader:
             self.awaiting_extension = False
         return result
 
-    def call(self, method, params):
+    def call(self, method, params, timeout=12):
         if self.awaiting_extension and method == "tools/call" and params["name"] == "browser_tabs":
             if self.extension_attach_id is None:
                 self.extension_attach_id = self.start_call(method, params)
@@ -650,13 +774,13 @@ class Reader:
             if result is None:
                 raise BrowserNotRunning(MEMBER_APPROVAL_PENDING)
             return result
-        result = self.receive_call(self.start_call(method, params), 12)
+        result = self.receive_call(self.start_call(method, params), timeout)
         if result is None:
             raise TimeoutError("Read-only browser call timed out")
         return result
 
-    def tool(self, name, arguments):
-        result = self.call("tools/call", {"name": name, "arguments": arguments})
+    def tool(self, name, arguments, timeout=12):
+        result = self.call("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
         if result.get("isError"):
             errors = " ".join(x.get("text", "") for x in result.get("content", []) if x.get("type") == "text")
             if MEMBER_RECONNECT in errors:
@@ -4346,22 +4470,51 @@ def gemini_location_guard(expression, target):
             ") throw Error('Bound tab moved');")
 
 
+def deepseek_receipt_evidence(observed):
+    """Collect only explicit native evidence; never infer a receipt from reply text or order."""
+    output = observed.get("output", [])
+    counts = defaultdict(int)
+    for row in output:
+        native_id = row.get("Id")
+        if isinstance(native_id, str) and native_id:
+            counts[native_id] += 1
+    prompts = {row["Id"] for row in output
+               if row.get("Author") == "用户" and counts.get(row.get("Id")) == 1}
+    answers = defaultdict(list)
+    if not observed.get("active") and not observed.get("excludedPartial"):
+        for row in output:
+            native_id = row.get("Id")
+            parent_id = row.get("NativeParentId")
+            if (row.get("Author") == "DeepSeek" and counts.get(native_id) == 1
+                    and isinstance(parent_id, str) and parent_id in prompts):
+                answers[parent_id].append(native_id)
+    return {"NativePromptCount": len(prompts),
+            "VerifiedPairs": [{"PromptId": prompt, "ReplyId": ids[0]}
+                              for prompt, ids in answers.items() if len(ids) == 1]}
+
+
 def snapshot(reader, model, target, passive_daily=False):
-    from hashlib import sha256
     check_target(model, target)
     observed = reader.extract_passive(target) if passive_daily else reader.extract(target)
     if isinstance(observed.get("attachmentDiagnostics"), dict):
         connection = getattr(reader, "reader", reader)
         observed["attachmentDiagnostics"]["RenderingMode"] = getattr(connection, "rendering_mode", None)
         observed["attachmentDiagnostics"]["RenderingCleanupFailed"] = getattr(connection, "rendering_cleanup_failed", False)
+    return normalize_snapshot(observed, model, target)
+
+
+def normalize_snapshot(observed, model, target):
+    from hashlib import sha256
     if observed.get("url") != target:
         return {"Thread": target, "State": "等待原生会话登录或地址核对", "Messages": []}
     if not observed.get("recognized"):
         return {"Thread": target, "State": "等待原生会话历史载入或消息识别", "Messages": [],
                 "PageEpoch": observed.get("pageEpoch"), "AttachmentDiagnostics": observed.get("attachmentDiagnostics")}
+    deepseek_evidence = deepseek_receipt_evidence(observed) if model == "DeepSeek" else None
     occurrences = defaultdict(int)
     result = []
-    for i, n in enumerate(observed.get("output", [])):
+    for i, original in enumerate(observed.get("output", [])):
+        n = dict(original)
         prompt = None
         if model == "Gemini" and n["Author"] == "Gemini":
             if n.pop("PromptIndex", None) != i - 1 or not result or result[-1]["Author"] != "用户":
@@ -4401,19 +4554,27 @@ def snapshot(reader, model, target, passive_daily=False):
             "GenerationProgress": observed.get("generation"),
             "NativeClicks": observed.get("nativeClicks", []),
             "ReceiptHistorySafe": observed.get("receiptHistorySafe", False),
-            "ReceiptUnsafeThrough": observed.get("receiptUnsafeThrough"), "PageEpoch": observed.get("pageEpoch")}
+            "ReceiptUnsafeThrough": observed.get("receiptUnsafeThrough"), "PageEpoch": observed.get("pageEpoch"),
+            **({"DeepSeekReceiptEvidence": deepseek_evidence} if deepseek_evidence is not None else {})}
 
 
-def session_address(config, profile, executable):
+def _session_address_paths(config, profile, executable):
+    """Derive pipe address and key path without touching the filesystem."""
     from hashlib import sha256
     identity = [os.path.normcase(os.path.realpath(p)) for p in (config, profile, executable)]
     root = Path(os.environ["LOCALAPPDATA"]) / "DailyWorkDesk" / "GeminiSession"
     # Keep the standalone approved extension pipe. The CDP broker also owns the shared daily
     # route: its pre-dispatch tab selection runs before it can hot-load the background sender.
-    protocol = "actions-task-tabs-v2"
+    protocol = "actions-task-tabs-v3-shared-providers"
     digest = sha256(json.dumps([protocol, str(root), *identity]).encode()).hexdigest()[:32]
+    return "\\\\.\\pipe\\DailyWorkDesk-Gemini-" + digest, root / (digest + ".key")
+
+
+def session_address(config, profile, executable):
+    """Demand-start path: derive the address and create/load the local session key."""
+    address, key_path = _session_address_paths(config, profile, executable)
+    root = key_path.parent
     root.mkdir(parents=True, exist_ok=True)
-    key_path = root / (digest + ".key")
     if not key_path.exists():
         with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
             f.write(os.urandom(32))
@@ -4426,12 +4587,27 @@ def session_address(config, profile, executable):
     key = key_path.read_bytes()
     if len(key) != 32:
         raise ConfigurationError("Invalid local Gemini session key")
-    return "\\\\.\\pipe\\DailyWorkDesk-Gemini-" + digest, key
+    return address, key
 
 
-def persistent_gemini(config, profile, request):
+def readonly_session_address(config, profile, executable):
+    """Read-only path: derive the address and load an existing key only.
+
+    Never creates a directory, key file or temporary file. A missing or invalid
+    key is reported as (None, None), which the caller maps to "absent".
+    """
+    try:
+        address, key_path = _session_address_paths(config, profile, executable)
+        key = key_path.read_bytes()
+    except (OSError, ValueError, KeyError):
+        return None, None
+    if len(key) != 32:
+        return None, None
+    return address, key
+
+
+def connect_browser_session(config, profile, exe):
     from multiprocessing.connection import Client
-    exe = request["executable"]
     address, key = session_address(config, profile, exe)
     try:
         client = Client(address, family="AF_PIPE", authkey=key)
@@ -4449,7 +4625,63 @@ def persistent_gemini(config, profile, request):
                 if time.monotonic() > end:
                     raise
                 time.sleep(.12)
-    with client:
+    return client
+
+
+def readonly_version_probe(config, profile, executable):
+    """Read-only backend version health check.
+
+    Connects only to an already-running local backend pipe. It never calls
+    connect_browser_session (which may spawn a --gemini-session), never starts a
+    new background process and never opens or navigates Chrome. All waits are
+    bounded, so a busy serialized listener yields "busy" rather than hanging.
+
+    Returns {"Status": "ok"|"busy"|"absent", "ModuleHash": <str|None>}.
+    "busy"/"absent" mean no trustworthy handshake was obtained this instant;
+    they are deliberately distinct from a genuine version mismatch.
+    """
+    from multiprocessing.connection import Client
+    result = {"Status": "absent", "ModuleHash": None}
+    address, key = readonly_session_address(config, profile, executable)
+    if address is None or key is None:
+        return result
+    client = None
+    try:
+        # Direct pipe client: no demand-start, no Popen, no Chrome.
+        try:
+            client = Client(address, family="AF_PIPE", authkey=key)
+        except FileNotFoundError:
+            result["Status"] = "absent"
+            return result
+        except OSError:
+            # Pipe exists but is not accepting this instant (listener busy).
+            result["Status"] = "busy"
+            return result
+        try:
+            client.send_bytes(json.dumps({"kind": "version-probe"}).encode())
+        except (OSError, EOFError):
+            result["Status"] = "busy"
+            return result
+        if not client.poll(3):
+            result["Status"] = "busy"
+            return result
+        try:
+            reply = json.loads(client.recv_bytes(4096))
+        except (OSError, EOFError, ValueError):
+            result["Status"] = "busy"
+            return result
+        result["Status"] = "ok"
+        hash_value = reply.get("ModuleHash")
+        result["ModuleHash"] = hash_value if isinstance(hash_value, str) else None
+        return result
+    finally:
+        if client is not None:
+            try: client.close()
+            except Exception: pass
+
+
+def persistent_gemini(config, profile, request):
+    with connect_browser_session(config, profile, request["executable"]) as client:
         kind, item = "observe", "-"
         if request.get("openDaily"):
             kind = "open-daily"
@@ -6025,9 +6257,9 @@ class DailyWorkSessionRecovery:
                 not actions.expired_direct_receipt_only(request) and
                 not actions.direct_has_claim(direct))
 
-    def open_if_absent(self, actions, profile, request, open_bound=True):
+    def open_if_absent(self, actions, profile, request, open_bound=True, provider="Gemini"):
         now = time.monotonic()
-        work = request["workId"]
+        work = request.get("providerWorkId", request["workId"])
         try:
             actions.check_browser(str(profile))
         except actions.BrowserNotRunning as exc:
@@ -6036,9 +6268,12 @@ class DailyWorkSessionRecovery:
             if now < self.launch_until:
                 raise BrowserNotRunning("task-tab-browser-starting")
             self.launch_until = now + 20
-            check_target("Gemini", request["target"])
-            args = [request["executable"], "--recover-absent-daily-chrome", work,
-                    request["target"]] + (["--open-bound"] if open_bound else [])
+            check_target(provider, request["target"])
+            args = [request["executable"], "--recover-absent-daily-chrome", work, request["target"]]
+            if provider == "DeepSeek":
+                args.extend(("--deepseek-ticket", request["recoveryTicket"]))
+            elif open_bound:
+                args.append("--open-bound")
             # The long-lived Chrome child may inherit the launcher's handles on Windows.
             # Never create a capture pipe here: the next poll verifies browser readiness.
             try:
@@ -6094,17 +6329,30 @@ class DailyTokenTabPort:
         rows = connection.tool("browser_tabs", {"action": "list"})
         return re.findall(r"(?m)^- [0-9]+:[^\r\n]*\((\S+)\)[ \t\r]*$", rows)
 
-    def verify(self, connection, target, allow_prepare):
-        check_target("Gemini", target)
+    @staticmethod
+    def prepare_owned_blank(connection, target):
+        code = ("async p=>{const tabs=p.context().pages();"
+                "if(tabs.length!==1||tabs[0]!==p||p.url()!=='about:blank')"
+                "throw Error('Work tab changed');await p.goto(" + json.dumps(target) +
+                ",{waitUntil:'commit',timeout:8000});}")
+        connection.tool("browser_run_code_unsafe", {"code": code})
+
+    def verify(self, connection, target, allow_prepare, provider="Gemini", before_prepare=None):
+        check_target(provider, target)
+        def same(url):
+            if provider == "Gemini":
+                return same_gemini_conversation(url, target)
+            return url in (target, target + "/")
         urls = self.urls(connection)
+        if len(urls) == 1 and same(urls[0]):
+            return True
         if allow_prepare and urls == ["about:blank"] and not getattr(connection, "bound_prepared", False):
-            code = ("async p=>{if(p.context().pages().length!==1||p.url()!=='about:blank')"
-                    "throw Error('Work tab changed');await p.goto(" + json.dumps(target) +
-                    ",{waitUntil:'commit',timeout:8000});}")
+            if before_prepare is not None:
+                before_prepare(target)
             connection.bound_prepared = True
-            connection.tool("browser_run_code_unsafe", {"code": code})
+            self.prepare_owned_blank(connection, target)
             urls = self.urls(connection)
-        return len(urls) == 1 and same_gemini_conversation(urls[0], target)
+        return len(urls) == 1 and same(urls[0])
 
 
 class DailyTaskTabRouter:
@@ -6137,8 +6385,10 @@ class DailyTaskTabRouter:
             raise ConfigurationError("task-tab-config-invalid")
         return groups.get(request["workId"])
 
-    def resolve(self, actions, request, group, explicit=False, repair=False, recover=False, start=False):
+    def resolve(self, actions, request, group, explicit=False, repair=False, recover=False, start=False,
+                provider="Gemini", before_prepare=None):
         work, target = request["workId"], request["target"]
+        check_target(provider, target)
         revision, token = self.token_port.credential(actions)
         scope = (group, target, revision)
         previous = self.connections.get(work)
@@ -6156,7 +6406,7 @@ class DailyTaskTabRouter:
             if not explicit and time.monotonic() < self.token_retry.get(retry_key, 0):
                 raise BrowserNotRunning("task-tab-token-retry-wait")
             if recover:
-                self.recovery.open_if_absent(actions, self.profile, request, open_bound=False)
+                self.recovery.open_if_absent(actions, self.profile, request, open_bound=False, provider=provider)
             self.token_retry[retry_key] = time.monotonic() + 60
             cfg = actions.daily_chrome_connector(self.config, token)
             connection = actions.Reader(cfg, str(self.profile), group, protect_member_reconnect=True)
@@ -6180,8 +6430,9 @@ class DailyTaskTabRouter:
                     raise BrowserNotRunning("task-tab-token-connection-unconfirmed")
                 raise BrowserNotRunning("task-tab-token-connecting")
         connection.initialize()
-        if not self.token_port.verify(connection, target, allow_prepare=bool(explicit or repair or start or recover or
-                                                        not getattr(connection, "bound_prepared", False))):
+        can_prepare = bool(explicit or repair or start or recover or
+                           (provider == "Gemini" and not getattr(connection, "bound_prepared", False)))
+        if not self.token_port.verify(connection, target, can_prepare, provider=provider, before_prepare=before_prepare):
             raise BrowserNotRunning("task-tab-scope-mismatch · 工作台标签未匹配唯一的绑定原页，未发送")
         connection.bound_prepared = True
         self.recovery.accepted(work)
@@ -6249,6 +6500,11 @@ class DailyTaskTabRouter:
         if previous is not None:
             previous[1].close()
 
+    def reconcile_operation_error(self, actions, work, exc):
+        # Both providers retain a still-owned tab on page errors and reset only a failed connection.
+        if not actions.daily_page_error(self.connections.get(work, (None, None))[1], actions, exc):
+            self.disconnect(work)
+
     HEALTH_INTERVAL_SECONDS = 10 * 60
 
     def health_result(self, request, group, state):
@@ -6288,9 +6544,7 @@ class DailyTaskTabRouter:
         except (BrowserNotRunning, actions.BrowserNotRunning) as exc:
             status = str(exc)
         except (RuntimeError, OSError, TimeoutError) as exc:
-            if not actions.daily_page_error(
-                    self.connections.get(work, (None, None))[1], actions, exc):
-                self.disconnect(work)
+            self.reconcile_operation_error(actions, work, exc)
             status = "task-tab-operation-unconfirmed · 未补发"
         reply = actions.registered_upload_reply(request, status, status.split(" · ", 1)[0])
         reply = reply or {"Thread": target, "State": status, "Messages": [], "DailyBackup": True}
@@ -6324,6 +6578,7 @@ def run_gemini_session(config, profile, executable):
     daily_due = {}
     actions_path, actions = None, None
     renewed = deque(maxlen=128)
+    deepseek = DeepSeekBrokerLane(config, str(daily_profile), executable)
 
     def authorized_request(work, target, kind, item):
         verified = subprocess.run([executable, "--gemini-sidecar-session", work, target, kind, item],
@@ -6394,11 +6649,38 @@ def run_gemini_session(config, profile, executable):
                 client = listener.accept()
             except (AuthenticationError, EOFError, OSError):
                 continue
+            try:
+                if not client.poll(5):
+                    client.close()
+                    continue
+                message = json.loads(client.recv_bytes(8192))
+            except (EOFError, OSError, ValueError):
+                client.close()
+                continue
+            if isinstance(message, dict):
+                # Read-only version handshake: the running backend reports the hash of the
+                # module it actually loaded. No work data, no URL, no authorization needed.
+                if message.get("kind") == "version-probe":
+                    with client:
+                        try:
+                            # Report the identity captured when this process loaded the module,
+                            # never the current contents of a file that may have been replaced.
+                            client.send_bytes(json.dumps({"Kind": "version-probe", "ModuleHash": LOADED_MODULE_HASH}).encode())
+                        except (EOFError, OSError):
+                            pass
+                    continue
+                if message.get("provider") == "DeepSeek" and deepseek.offer(client, message):
+                    continue
+                with client:
+                    try:
+                        client.send_bytes(json.dumps({"Thread": message.get("target"), "Code": "browser-session-busy"
+                                                      if message.get("provider") == "DeepSeek" else "provider-not-supported"}).encode())
+                    except (EOFError, OSError):
+                        pass
+                continue
             with client:
                 try:
-                    if not client.poll(5):
-                        continue
-                    work, target, kind, item = json.loads(client.recv_bytes(8192))
+                    work, target, kind, item = message
                     check_target("Gemini", target)
                     request = authorized_request(work, target, kind, item)
                     try:
@@ -6620,6 +6902,964 @@ def run_gemini_session(config, profile, executable):
                     pass
 
 
+DEEPSEEK_COMPOSER = r"""
+const visible = n => n.getClientRects().length && !n.closest('[hidden],[aria-hidden="true"]');
+const editors = [...document.querySelectorAll('textarea,[contenteditable="true"][role="textbox"]')]
+    .filter(e => visible(e) && !e.disabled && !e.readOnly);
+const val = e => (e.value ?? e.innerText ?? '').replace(/\r\n?/g, '\n');
+const pending = () => !!document.querySelector('pending-request,[data-streaming="true"],[data-is-streaming="true"]')
+    || [...document.querySelectorAll('[aria-label],[title]')].some(e => visible(e) &&
+       /^(停止生成|停止回复|Stop generating|Stop responding)$/i.test(e.getAttribute('aria-label') || e.getAttribute('title') || ''));
+const send = [...document.querySelectorAll('button,[role="button"]')].filter(b => visible(b) &&
+    (/^(发送|发送消息|Send|Send message)$/i.test(b.getAttribute('aria-label') || b.getAttribute('title') || '') ||
+     b.matches('[data-testid="send-button"],[data-testid="send-message-button"],[role="button"].ds-button--primary.ds-button--filled.ds-button--circle')));
+const previewSelector='[data-testid="attachment-preview"],[data-testid="attachment-chip"],[data-testid="file-preview"],[data-testid="attachment-item"],[data-file-name]';
+const attached = [...document.querySelectorAll('input[type=file]')].some(e => e.files && e.files.length) ||
+    [...document.querySelectorAll(previewSelector+',[aria-label],[title]')].some(e => visible(e) &&
+     (!e.closest('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message') &&
+      (e.matches(previewSelector) ||
+       /^(移除附件|删除附件|Remove attachment|Remove file)(?:$|[:： ])/i.test(e.getAttribute('aria-label') || e.getAttribute('title') || ''))));
+function attachmentScope(editor,button){
+    if(!editor||!button)return null;
+    for(let root=editor.parentElement;root&&root!==document.body;root=root.parentElement){
+        if(root.querySelector('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message'))return null;
+        if(root.contains(button)&&[...root.querySelectorAll('input[type=file]')].some(n=>!n.disabled&&!n.webkitdirectory))return root;
+    }
+    return null;
+}
+function attachmentInputs(root,files){
+    if(!root)return [];
+    return [...root.querySelectorAll('input[type=file]')].filter(i=>{
+        if(i.disabled || i.webkitdirectory || i.files?.length || files.length>1&&!i.multiple) return false;
+        const accepts=i.accept.toLowerCase().split(',').map(a=>a.trim()).filter(Boolean);
+        return files.every(f=>!accepts.length||accepts.some(a=>a===f.type||a===f.type.split('/')[0]+'/*'||
+            (a.startsWith('.')&&f.name.toLowerCase().endsWith(a))));
+    });
+}
+function attachmentState(root,files){
+    if(!root)return 'DWD_UPLOAD_UNCONFIRMED';
+    const previews=[...root.querySelectorAll(previewSelector)].filter(n=>visible(n) &&
+      !n.parentElement?.closest(previewSelector) && !n.closest('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message'));
+    const status=[...root.querySelectorAll('[data-upload-state],[data-upload-status],[role=alert],[role=progressbar],[aria-busy=true]')].filter(n=>visible(n)&&
+      !n.closest('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message'));
+    const attr=n=>[n.getAttribute('data-upload-state'),n.getAttribute('data-upload-status')].join(' ');
+    if([...previews,...status].some(n=>/\b(failed|failure|error)\b/i.test(attr(n))||
+        /上传失败|未能上传|upload failed|failed to upload/i.test(n.textContent||'')))return 'DWD_UPLOAD_FAILED';
+    if([...previews,...status].some(n=>/\b(uploading|pending|processing|scanning)\b/i.test(attr(n))||
+        n.matches('[role=progressbar],[aria-busy=true]')))return 'DWD_UPLOAD_BUSY';
+    const names=previews.map(n=>(n.getAttribute('data-file-name')||
+      n.querySelector('[data-file-name]')?.getAttribute('data-file-name')||
+      n.querySelector('[data-testid="attachment-name"],[data-testid="file-name"]')?.textContent||'').trim()).sort();
+    return JSON.stringify(names)===JSON.stringify(files.map(f=>f.name).sort())?'DWD_UPLOAD_READY':'DWD_UPLOAD_UNCONFIRMED';
+}
+"""
+
+
+def deepseek_json_result(raw):
+    value = raw.split("### Result", 1)[1].split("###", 1)[0].strip()
+    return json.loads(value)
+
+
+def deepseek_click_outcome(raw):
+    # Same click vocabulary as Gemini; no transport response is not a confirmed click.
+    if not isinstance(raw, str):
+        return "DWD_CLICK_UNKNOWN"
+    result = raw.split("### Ran", 1)[0]
+    for outcome in ("DWD_CLICKED", "DWD_NOT_CLICKED", "DWD_EARLIER_CLICK", "DWD_SEND_UNAVAILABLE",
+                    "DWD_BOUNDARY_CHANGED", "DWD_DRAFT_CHANGED", "DWD_COMPOSER_UNAVAILABLE",
+                    "DWD_UPLOAD_UNAVAILABLE", "DWD_UPLOAD_UNCONFIRMED", "DWD_UPLOAD_FAILED", "DWD_UPLOAD_DEADLINE"):
+        if ('"' + outcome + '"') in result:
+            return outcome
+    return "DWD_CLICK_UNKNOWN"
+
+
+def web_prompt_matches(row, expected, names):
+    def body(value):
+        return (value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    actual = row.get("AttachmentNames") or []
+    return (sorted(actual) == sorted(names) and
+            body(row.get("ReceiptBody") if row.get("ReceiptBody") is not None else row.get("Text")) == body(expected))
+
+
+def deepseek_direct_tail_rows(observed):
+    """Send/receipt evidence only. The passive history cursor does not consume it."""
+    if observed.get("active") or observed.get("excludedPartial"):
+        return None
+    if observed.get("deepseekRowsIssue") == "invalid-row-key":
+        rows = (observed.get("deepseekStableHistory") or {}).get("receiptRows")
+    elif not observed.get("deepseekRowsIssue") and observed.get("deepseekPageRows"):
+        rows = observed.get("output")
+    else:
+        return None
+    if not isinstance(rows, list) or len(rows) < 2 or not all(isinstance(r, dict) for r in rows):
+        return None
+    ids = [r.get("Id") for r in rows]
+    if any(not isinstance(k, str) or not re.fullmatch(r"DeepSeekPageRow:-?[1-9][0-9]{0,11}", k)
+           for k in ids) or len(set(ids)) != len(rows):
+        return None
+    return rows
+
+
+def deepseek_direct_pair(question, answer):
+    qid, aid = question["Id"], answer["Id"]
+    number = int(aid.split(":")[1])
+    if (question.get("Author") != "用户" or answer.get("Author") != "DeepSeek" or number <= 0
+            or answer.get("Optimistic") or answer.get("NativeParentId") not in (None, "", qid, "用户:" + qid)):
+        return None
+    q = question.get("ReceiptBody") or question.get("Text")
+    a = answer.get("Markdown") or answer.get("Text")
+    if not isinstance(q, str) or not q.strip() or not isinstance(a, str) or not a.strip():
+        return None
+    # Provider's rendered adjacent question+answer; identity uses the positive reply, not the temporary question key.
+    fingerprint = sha256(json.dumps([q, question.get("AttachmentNames") or [], a.strip()],
+                                    ensure_ascii=False).encode("utf-8")).hexdigest()
+    return number, fingerprint, a.strip()
+
+
+def deepseek_direct_tail_baseline(observed):
+    rows = deepseek_direct_tail_rows(observed)
+    if not rows:
+        return None
+    tail = deepseek_direct_pair(rows[-2], rows[-1])
+    if not tail:
+        return None
+    high = max(int(r["Id"].split(":")[1]) for r in rows)
+    return ["DeepSeekTail:%d:%d:%s" % (tail[0], high, tail[1])]
+
+
+def deepseek_direct_tail_reply(observed, baseline, expected, names):
+    rows = deepseek_direct_tail_rows(observed)
+    token = re.fullmatch(r"DeepSeekTail:([1-9][0-9]{0,11}):([1-9][0-9]{0,11}):([a-f0-9]{64})", baseline[0])
+    if not rows or len(rows) < 4 or token is None:
+        return None
+    prev = deepseek_direct_pair(rows[-4], rows[-3])
+    pair = deepseek_direct_pair(rows[-2], rows[-1])
+    if (not prev or not pair or prev[0] != int(token[1]) or prev[1] != token[3]
+            or pair[0] <= int(token[2]) or not web_prompt_matches(rows[-2], expected, names)):
+        return None
+    # Do not take a new answer for an old question whose positive ID is already in the baseline range.
+    qnum = int(rows[-2]["Id"].split(":")[1])
+    if 0 < qnum <= int(token[2]):
+        return None
+    return {"Question": "DeepSeekTurnPrompt:" + str(pair[0]), "AnswerId": rows[-1]["Id"], "Answer": pair[2]}
+
+
+def deepseek_verify_direct_pair(table, attempt, pair, now):
+    # The same answer may be seen once with a temporary question key and once with a final key.
+    signature = ("deepseek-direct-pair", pair["AnswerId"], sha256(pair["Answer"].strip().encode("utf-8")).hexdigest())
+    before = table.get(attempt)
+    if before is None or before[0] != signature:
+        table[attempt] = (signature, now)
+        return False
+    return now - before[1] >= 4
+
+
+def deepseek_clicked_history_pair(observed, expected, names=(), baseline=None, native=None):
+    """Find one completed, fresh native pair; never infer from the answer text."""
+    if (not isinstance(observed, dict) or not isinstance(baseline, list) or not baseline
+            or len(set(baseline)) != len(baseline) or observed.get("active")
+            or observed.get("excludedPartial")):
+        return None
+    def identity(value):
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(r"DeepSeekPageRow:(-?[1-9][0-9]{0,11})", value)
+        return int(match.group(1)) if match else None
+
+    anchors = [identity(key) for key in baseline]
+    if any(key is None or key <= 0 for key in anchors) or anchors != sorted(anchors):
+        return None
+    edge = anchors[-1]
+    pairs = []
+    stable = observed.get("deepseekStableHistory")
+    if isinstance(stable, dict):
+        stable_pairs = [p for p in (stable.get("pairs") or []) if isinstance(p, list) and len(p) == 2]
+        pairs.extend(stable_pairs)
+        tail = stable.get("candidate")
+        # A temporary key is a counter, not a timestamp; anchor to the completed reply.
+        if (observed.get("deepseekRowsIssue") == "invalid-row-key" and not native
+                and isinstance(tail, list) and len(tail) == 2 and all(isinstance(r, dict) for r in tail)):
+            q, a = tail
+            qid, aid = q.get("Id"), a.get("Id")
+            qnum, anum = identity(qid), identity(aid)
+            earlier = [r for p in stable_pairs for r in p if isinstance(r, dict)]
+            prior_ids = [identity(r.get("Id")) for r in earlier]
+            body = a.get("Markdown") or a.get("Text")
+            if (qnum is not None and qnum < 0 and q.get("Optimistic") is True and q.get("Author") == "用户"
+                    and a.get("Author") == "DeepSeek" and a.get("Optimistic") is False
+                    and anum is not None and anum > edge and aid == stable.get("tailId")
+                    and a.get("NativeParentId") in (None, "", qid, "用户:" + qid)
+                    and any(r.get("Id") == baseline[-1] and r.get("Author") == "用户" for r in earlier)
+                    and all(n is not None and 0 < n < anum for n in prior_ids)
+                    and not any((identity(r.get("Id")) or 0) > edge and r.get("Author") == "用户"
+                                and web_prompt_matches(r, expected, names) for r in earlier)
+                    and isinstance(body, str) and body.strip() and web_prompt_matches(q, expected, names)):
+                return {"Question": "DeepSeekTurnPrompt:" + str(anum), "AnswerId": aid, "Answer": body.strip()}
+    if observed.get("deepseekRowsIssue"):
+        return None
+    rows = observed.get("output") or []
+    pairs.extend((q, a) for q, a in zip(rows, rows[1:])
+                 if isinstance(q, dict) and isinstance(a, dict)
+                 and q.get("Author") == "用户" and a.get("Author") == "DeepSeek")
+    matches = set()
+    for q, a in pairs:
+        if (not isinstance(q, dict) or not isinstance(a, dict) or q.get("Author") != "用户"
+                or a.get("Author") != "DeepSeek" or a.get("Optimistic") is True):
+            continue
+        qid, aid = q.get("Id"), a.get("Id")
+        qnum, anum = identity(qid), identity(aid)
+        if qnum is None or anum is None or abs(qnum) <= edge or anum <= abs(qnum):
+            continue
+        if a.get("NativeParentId") not in (None, "", qid, "用户:" + qid):
+            continue
+        normalized = "DeepSeekTurnPrompt:" + str(abs(qnum)) if qnum < 0 else qid
+        if native and native not in (qid, normalized, "DeepSeekTurnPrompt:" + str(abs(qnum))):
+            continue
+        answer = a.get("Markdown") or a.get("Text")
+        if isinstance(answer, str) and answer.strip() and web_prompt_matches(q, expected, names):
+            matches.add((normalized, aid, answer.strip()))
+    if len(matches) != 1:
+        return None
+    qid, aid, answer = next(iter(matches))
+    return {"Question": qid, "AnswerId": aid, "Answer": answer}
+
+
+def deepseek_receipt_recheck_allowed(attempt, table, now=None, window=180.0, interval=5.0, limit=18):
+    """Bounded read-only rechecks: at most `limit` probes across `window` seconds."""
+    now = time.monotonic() if now is None else now
+    started, last, count = table.get(attempt, (now, None, 0))
+    if now - started >= window or count >= limit:
+        # Keep a terminal marker: dropping it would restart a fresh window on the
+        # next poll and defeat the bound.
+        table[attempt] = (started, last, limit + 1)
+        return False
+    if last is not None and now - last < interval:
+        return False
+    table[attempt] = (started, now, count + 1)
+    return True
+
+
+def _ds_drain_tail_diag(channel, key, lines):
+    # DIAG-MARK deepseek-tail: one de-identified line per history round.
+    # Carries only binding/stage flags and virtual row ids; never message content or URL.
+    work = getattr(channel, "_ds_diag_work", "?")
+    try:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        safe = [re.sub(r"[0-9a-f]{16,}", "<hash>", x) for x in lines]
+        entry = "%s %s DIAG-MARK tail %s\n" % (stamp, work, " | ".join(safe))
+        # Prefer the data directory (parent of shared-conversations); env fallback kept for portability.
+        base = Path(__file__).resolve().parent.parent
+        env_dir = os.environ.get("DWD_DATA_DIRECTORY")
+        if not base.is_dir() and env_dir:
+            base = Path(env_dir)
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            with (base / "deepseek-tail-diag.log").open("a", encoding="utf-8") as stream:
+                stream.write(entry)
+        except Exception:
+            with (Path(os.environ.get("TEMP", ".")) / "deepseek-tail-diag.log").open("a", encoding="utf-8") as stream:
+                stream.write(entry)
+    except Exception:
+        pass
+    del lines[:]
+
+
+def deepseek_virtual_delivery(rows, baseline, expected, names=()):
+    # Existing click receipt + exact new text after the last rendered user identity.
+    def seq(value):
+        key = re.fullmatch(r"DeepSeekPageRow:([1-9][0-9]{0,11})", value or "")
+        return int(key.group(1)) if key else 0
+    if not baseline or any(not seq(k) for k in baseline):
+        return None
+    edge = max(map(seq, baseline))
+    matched = [r["Id"] for r in rows if r["Author"] == "用户" and seq(r["Id"]) > edge
+               and web_prompt_matches(r, expected, names)]
+    return matched[0] if len(matched) == 1 else None
+
+
+def deepseek_virtual_reply(rows, question, baseline, clicked, active):
+    # The workbench already verified the exact question and its bound conversation.
+    # Row keys are identities, not dense positions; the adapter supplies DOM order.
+    if not clicked or active or baseline is None:
+        return None
+    key = re.fullmatch(r"DeepSeekPageRow:([1-9][0-9]{0,11})", question or "")
+    if not key or question in baseline or sum(r["Id"] == question for r in rows) != 1:
+        return None
+    at = next((i for i, r in enumerate(rows) if r["Id"] == question and r["Author"] == "用户"), -1)
+    if at < 0 or at + 1 >= len(rows):
+        return None
+    reply = rows[at + 1]
+    answer_key = re.fullmatch(r"DeepSeekPageRow:([1-9][0-9]{0,11})", reply["Id"] or "")
+    if reply["Author"] != "DeepSeek" or not answer_key or int(answer_key.group(1)) <= int(key.group(1)):
+        return None
+    if sum(row["Id"] == reply["Id"] for row in rows) != 1 or not reply.get("Text"):
+        return None
+    return reply
+
+
+def deepseek_passive_pair_candidates(observed):
+    # Separate observation from direct-send receipts. Never use a temporary key as identity.
+    rows = deepseek_direct_tail_rows(observed)
+    if not rows or observed.get("deepseekRowsIssue") != "invalid-row-key":
+        return {}
+    pairs = {}
+    for q, a in zip(rows, rows[1:]):
+        pair = deepseek_direct_pair(q, a)
+        if not pair:
+            continue
+        qnumber = int(q["Id"].split(":")[1])
+        if qnumber > 0 and qnumber >= pair[0]:
+            continue
+        pairs[a["Id"]] = (pair[1], q, a)
+    return pairs
+
+
+def deepseek_confirm_passive_candidates(observed, previous, now):
+    # The positive completed answer ID is scoped to this binding; two genuine turns
+    # remain distinct even if their visible text happens to be identical.
+    candidates = deepseek_passive_pair_candidates(observed)
+    fresh = {aid: (stamp, now) for aid, (stamp, _, _) in candidates.items()}
+    confirmed = {aid for aid, (stamp, _) in fresh.items()
+                 if aid in previous and previous[aid][0] == stamp
+                 and 0 <= now - previous[aid][1] <= 300}
+    return fresh, confirmed
+
+
+def deepseek_passive_history(observed, target, confirmed_pairs=None):
+    # Refuse unreadable or ambiguous histories. This is observation only; native
+    # Workbench dispatch receipts use their own matching path, never these rows.
+    failed = {"Thread": target, "Code": "deepseek-history-unrecognized"}
+    if observed.get("url", "").rstrip("/") != target:
+        return failed
+    partial = observed.get("deepseekStableHistory")
+    high_water = partial.get("highWater") if isinstance(partial, dict) else observed.get("deepseekHistoryHighWater")
+    baseline_safe = (not observed.get("active") and not observed.get("excludedPartial")
+                     and (not partial or bool(partial.get("tailId"))))
+    if observed.get("deepseekRowsIssue"):
+        if observed["deepseekRowsIssue"] != "invalid-row-key" or not isinstance(partial, dict):
+            return dict(failed, Code="history-" + observed["deepseekRowsIssue"])
+        pairs = partial.get("pairs") or []
+        ids = set()
+        safe = []
+        for pair in pairs:
+            if not isinstance(pair,list) or len(pair)!=2 or [x.get("Author") for x in pair] != ["用户","DeepSeek"]:
+                return failed
+            pair_ids = [x.get("Id","") for x in pair]
+            if any(not re.fullmatch(r"DeepSeekPageRow:[1-9][0-9]{0,11}", x) or x in ids for x in pair_ids):
+                return failed
+            if int(pair_ids[0].split(":")[1]) >= int(pair_ids[1].split(":")[1]):
+                return failed
+            ids.update(pair_ids)
+            if (observed.get("active") or observed.get("excludedPartial")) and pair_ids[1] == partial.get("tailId"):
+                continue
+            safe.extend(pair)
+        for aid, (_, prompt, answer) in deepseek_passive_pair_candidates(observed).items():
+            if aid not in (confirmed_pairs or ()) or aid in ids:
+                continue
+            if prompt.get("Optimistic") is True:
+                # Alias the temporary question to its positive answer; existing ingest
+                # reconciles the alias if a formal question ID appears later.
+                qid = "DeepSeekTurnPrompt:" + aid.split(":")[1]
+                prompt = dict(prompt, Id=qid)
+                if answer.get("NativeParentId"):
+                    answer = dict(answer, NativeParentId=qid)
+            else:
+                qid = prompt["Id"]
+            if qid in ids:
+                continue
+            ids.update((qid, aid))
+            safe.extend((prompt, answer))
+        if not safe:
+            return dict(failed, Code="history-awaiting-stable-id")
+        observed = dict(observed, output=safe, recognized=True, deepseekPageRows=True,
+                        deepseekRowsIssue=None, excludedPartial=True)
+    if not observed.get("recognized"):
+        return failed
+    rows = observed.get("output", [])
+    ids = [row.get("Id") for row in rows]
+    if not rows or not all(ids) or len(set(ids)) != len(ids):
+        return dict(failed, Code="deepseek-row-identity-unverified")
+    # Known virtual-row identities are accepted in visible document order;
+    # an explicit native parent is preferable when the website exposes it.
+    data = normalize_snapshot(dict(observed, url=target), "DeepSeek", target)
+    question = ""
+    questions = set()
+    for item in data["Messages"]:
+        if item["Author"] == "用户":
+            question = item["Id"]
+            questions.add(question)
+        elif item["Author"] == "DeepSeek":
+            parent = "用户:" + item["NativeParentId"] if item.get("NativeParentId") else ""
+            item["QuestionId"] = parent if parent in questions else question if observed.get("deepseekPageRows") and not parent else ""
+            question = ""
+    # Keep the frontier independent of the stable-pair subset. An old optimistic
+    # question can later settle below an observed committed reply.
+    cursor_kind = "virtual" if observed.get("deepseekPageRows") else "native"
+    if cursor_kind == "native":
+        if not all(re.fullmatch(r"[1-9][0-9]{0,11}", x) for x in ids):
+            return dict(failed, Code="history-cursor-unverified")
+        numbers = list(map(int, ids))
+        if numbers != sorted(numbers):
+            return dict(failed, Code="history-cursor-unverified")
+        high_water = numbers[-1]
+    if not isinstance(high_water, int) or not 0 < high_water <= 999999999999:
+        return dict(failed, Code="history-cursor-unverified")
+    return {"Thread": target, "Code": "history-observed", "History": data,
+            "HistoryCursor": high_water, "HistoryCursorKind": cursor_kind,
+            "HistoryBaselineSafe": baseline_safe,
+            "Detail": "history-deferred-row-key" if partial else None}
+
+
+class DeepSeekDailyDelivery:
+    def __init__(self, config, profile):
+        self.profile = profile
+        self.tabs = DailyTaskTabRouter(config, profile)
+        self.reply_stability = {}
+        self.invalid_history_seen = {}
+        self.receipt_refreshes = set()
+        self.passive_tail_seen = {}
+        self.click_rechecks = {}
+
+    def close(self):
+        for group in list(self.tabs.connections):
+            self.tabs.disconnect(group)
+
+    def connection(self, group, target, prepare=False, explicit=False, recovery=None):
+        if not is_default_chrome(self.profile) or not re.fullmatch(r"DailyWorkDesk-DeepSeek-[a-zA-Z0-9_-]{1,60}", group):
+            raise BrowserNotRunning("invalid-bound-scope")
+        request = {"workId": group, "target": target}
+        if recovery is not None:
+            request.update(recovery)
+        return self.tabs.resolve(sys.modules[__name__], request, group, explicit=explicit, start=prepare,
+                                 recover=recovery is not None, provider="DeepSeek")
+
+    @staticmethod
+    def observe(reader, target):
+        guard = "if(location.href!==" + json.dumps(target) + "&&location.href!==" + json.dumps(target + "/") + ")return null;"
+        return decode_extraction(reader.tool("browser_evaluate", {"function": "()=>{" + guard + "return (" + EXTRACT + ")();}"}))
+
+    def refresh_receipt_view(self, reader, target, group, req, observed):
+        # Only repair a known on-page send, after the rendered conversation can settle.
+        attempt = req.get("attempt")
+        if not attempt or not req.get("clickConfirmed") or req.get("send") or observed.get("active"):
+            self.invalid_history_seen.pop(group, None)
+            return False
+        epoch = observed.get("pageEpoch")
+        previous, since = self.invalid_history_seen.get(group, (None, 0))
+        now = time.monotonic()
+        if epoch != previous:
+            self.invalid_history_seen[group] = (epoch, now)
+            return False
+        if now - since < 8 or attempt in self.receipt_refreshes:
+            return False
+        js = r"""async p=>{
+            const match=()=>p.context().pages().length===1 && [PARTS].includes(p.url());
+            if(!match())return false;
+            const idle=await p.evaluate(()=>{
+                COMPOSER
+                return editors.length===1&&!val(editors[0])&&!pending()&&!attached&&send.length===1;
+            });
+            if(!idle||!match())return false;
+            await p.reload({waitUntil:"commit",timeout:8000});
+            return match();
+        }"""
+        js = js.replace("PARTS", json.dumps(target) + "," + json.dumps(target + "/"), 1).replace("COMPOSER", DEEPSEEK_COMPOSER, 1)
+        # Do not plan a second navigation when the first returned an unknown result.
+        self.receipt_refreshes.add(attempt)
+        launched = deepseek_json_result(reader.tool("browser_run_code_unsafe", {"code": js})) is True
+        if not launched:
+            self.receipt_refreshes.discard(attempt)
+        return launched
+
+    def run(self, target, req):
+        check_target("DeepSeek", target)
+        group, expected = req["group"], req["body"]
+        result = {"Thread": target, "Code": "history-not-ready"}
+        reader = None
+        try:
+            # Only a new, authorized request can prepare a blank slot. Receipt checks and probes cannot.
+            prepare = bool(req.get("attempt")) and not req.get("send") and req.get("baseline") is None
+            explicit = bool(req.get("openNonce"))
+            recovery = ({"executable": req["executable"], "providerWorkId": req["workId"],
+                         "recoveryTicket": req["attempt"]}
+                        if prepare and req.get("canRecover") is True else None)
+            if req.get("history"):
+                # Reuse the already attached dedicated connection; a listener
+                # cannot request a second extension session or create a blank group.
+                binding = "scope-connected"
+                key = (group, target)
+                previous_tail = self.passive_tail_seen.get(key, {})
+                self._ds_diag_work = req.get("workId", "?")
+                # DIAG-MARK deepseek-tail: record why a candidate can/cannot confirm. No text, no URL.
+                _dsdiag = getattr(self, "_ds_tail_diag", None)
+                if _dsdiag is None:
+                    _dsdiag = self._ds_tail_diag = []
+                _dsdiag.append("enter binding=%s prev=%s" % (binding, "yes" if previous_tail else "no"))
+                try:
+                    reader = self.connection(group, target)
+                    observed = self.observe(reader, target)
+                except BrowserNotRunning as exc:
+                    binding = "observed-existing-page"
+                    code = str(exc).split(" · ", 1)[0]
+                    _dsdiag.append("browser-fallback code=%s" % code)
+                    if code in ("task-tab-token-connecting", "task-tab-token-retry-wait", "task-tab-token-connection-unconfirmed"):
+                        _dsdiag.append("early-return-observation-paused")
+                        _ds_drain_tail_diag(self, key, _dsdiag)
+                        return dict(result, Code=code)
+                    try:
+                        count, raw = ExistingConversationTab(self.profile).read(target, EXTRACT, exact=True, allow_slash=True)
+                        if count != 1:
+                            self.passive_tail_seen.pop(key, None)
+                            _dsdiag.append("early-return bound-tab-mismatch reset")
+                            _ds_drain_tail_diag(self, key, _dsdiag)
+                            return dict(result, Code="bound-tab-mismatch")
+                        observed = decode_extraction(raw)
+                    except (TabNotObservable, ValueError, TypeError):
+                        _dsdiag.append("early-return extraction-failed")
+                        _ds_drain_tail_diag(self, key, _dsdiag)
+                        return dict(result, Code=code)
+                if not observed:
+                    _dsdiag.append("early-return no-observation")
+                    _ds_drain_tail_diag(self, key, _dsdiag)
+                    return dict(result, Code="deepseek-history-unrecognized")
+                if observed.get("url", "").rstrip("/") != target:
+                    self.passive_tail_seen.pop(key, None)
+                    return dict(result, Code="history-binding-mismatch")
+                fresh, confirmed = deepseek_confirm_passive_candidates(observed, previous_tail, time.monotonic())
+                if fresh:
+                    if key not in self.passive_tail_seen and len(self.passive_tail_seen) >= 512:
+                        self.passive_tail_seen.clear()
+                    self.passive_tail_seen[key] = fresh
+                else:
+                    self.passive_tail_seen.pop(key, None)
+                _dsdiag.append("pairs=%s confirmed=%s" % (len(fresh), len(confirmed)))
+                _ds_drain_tail_diag(self, key, _dsdiag)
+                return dict(deepseek_passive_history(observed, target, confirmed), HistoryBinding=binding)
+            if recovery is None:
+                reader = self.connection(group, target, prepare=prepare, explicit=explicit)
+            else:
+                reader = self.connection(group, target, prepare=prepare, explicit=explicit, recovery=recovery)
+            # Like Gemini, successful takeover reports only the unique, authorized URL.
+            # Reading history or confirming send readiness is a separate operation.
+            if explicit:
+                return dict(result, Code="scope-connected")
+            observed = self.observe(reader, target)
+            if not observed or observed.get("url", "").rstrip("/") != target:
+                return dict(result, Code="deepseek-history-unrecognized")
+            saved_baseline = req.get("baseline")
+            tail_mode = (isinstance(saved_baseline, list) and len(saved_baseline) == 1
+                         and isinstance(saved_baseline[0], str) and saved_baseline[0].startswith("DeepSeekTail:"))
+            tail_ids = deepseek_direct_tail_baseline(observed) if tail_mode or (
+                prepare and (observed.get("deepseekPageRows") or observed.get("deepseekRowsIssue") == "invalid-row-key")) else None
+            if tail_mode and not req.get("send"):
+                if req.get("clickConfirmed") is not True:
+                    return dict(result, Code="receipt-unconfirmed", Detail="click-unconfirmed")
+                attempt = req["attempt"]
+                if not deepseek_receipt_recheck_allowed(attempt, self.click_rechecks):
+                    return dict(result, Code="receipt-recheck-pending")
+                pair = deepseek_direct_tail_reply(observed, saved_baseline, expected,
+                                                  [f["Name"] for f in req.get("attachments") or []])
+                if not pair:
+                    return dict(result, Code="receipt-unconfirmed", Detail="anchored-complete-turn-not-observed")
+                if deepseek_verify_direct_pair(self.reply_stability, attempt, pair, time.monotonic()):
+                    return dict(result, Code="reply-verified", **pair)
+                return dict(result, Code="reply-verified-pending", Question=pair["Question"],
+                            Detail="waiting-for-stable-answer")
+            if tail_mode and tail_ids != saved_baseline:
+                return dict(result, Code="DWD_DRAFT_CHANGED", Detail="deepseek-tail-baseline-changed")
+            if observed.get("deepseekRowsIssue") and not tail_ids:
+                if (observed["deepseekRowsIssue"] == "invalid-row-key" and not prepare and not req.get("send")
+                        and req.get("clickConfirmed") is True and req.get("baseline") and not req.get("native")):
+                    attempt = req["attempt"]
+                    if not deepseek_receipt_recheck_allowed(attempt, self.click_rechecks):
+                        return dict(result, Code="receipt-recheck-pending")
+                    pair = deepseek_clicked_history_pair(observed, expected,
+                        [f["Name"] for f in req.get("attachments") or []], req["baseline"])
+                    if pair:
+                        if deepseek_verify_direct_pair(self.reply_stability, attempt, pair, time.monotonic()):
+                            return dict(result, Code="reply-verified", **pair)
+                        return dict(result, Code="reply-verified-pending", Question=pair["Question"],
+                                    Detail="waiting-for-stable-answer")
+                    return dict(result, Code="receipt-unconfirmed", Detail="unique-complete-turn-not-observed")
+                return dict(result, Code="history-" + observed["deepseekRowsIssue"])
+            self.invalid_history_seen.pop(group, None)
+            if not observed.get("recognized") and not tail_ids:
+                return dict(result, Code="deepseek-history-unrecognized")
+            rows = observed.get("output") or []
+            user_ids = tail_ids or [row.get("Id") for row in rows if row.get("Author") == "用户"]
+            if not user_ids or any(not isinstance(i, str) or not i or "\n" in i or "\r" in i for i in user_ids) or len(set(user_ids)) != len(user_ids):
+                return dict(result, Code="deepseek-row-identity-unverified")
+            baseline = req.get("baseline")
+            attachments = req.get("attachments") or []
+            names = [file["Name"] for file in attachments]
+            if req.get("send"):
+                if baseline != user_ids or observed.get("active") or observed.get("excludedPartial"):
+                    return dict(result, Code="DWD_DRAFT_CHANGED")
+                # Both locator scope and destination are rechecked inside one browser operation.
+                files = []
+                if attachments:
+                    # Local input is the same exact-bound authorized manifest Gemini uses, not paths from the page.
+                    if sum(file["Bytes"] for file in attachments) > 50 * 1024 * 1024:
+                        return dict(result, Code="DWD_UPLOAD_UNAVAILABLE", Detail="native-file-payload-limit")
+                    for file in attachments:
+                        path = Path(file["Path"])
+                        if path.is_symlink() or not path.is_file() or path.stat().st_size != file["Bytes"]:
+                            return dict(result, Code="DWD_UPLOAD_UNAVAILABLE", Detail="attachment-file-not-verified")
+                        data = path.read_bytes()
+                        if len(data) != file["Bytes"]:
+                            return dict(result, Code="DWD_UPLOAD_UNAVAILABLE", Detail="attachment-file-not-verified")
+                        files.append({"name": file["Name"], "type": mimetypes.guess_type(file["Name"])[0] or "application/octet-stream",
+                                      "size": len(data), "bytes": base64.b64encode(data).decode("ascii")})
+                payload = json.dumps({"target": target, "text": expected.replace("\r\n", "\n").replace("\r", "\n"),
+                                      "attempt": req["attempt"], "files": files, "deadline": req["deadline"] * 1000,
+                                      "settle": BoundGeminiCommand.attachment_settle_seconds(req) * 1000}, ensure_ascii=True)
+                operation = r"""async p=>{
+                   const v=PAYLOAD;
+                   const bound=()=>p.context().pages().length===1 && [v.target,v.target+'/'].includes(p.url());
+                   if(!bound())return 'DWD_BOUNDARY_CHANGED';
+                   if(Date.now()>=v.deadline)return 'DWD_UPLOAD_DEADLINE';
+                   const editor = await p.evaluateHandle(v=>{
+                       if(![v.target,v.target+'/'].includes(location.href))return null;
+                       COMPOSER
+                       if(editors.length!==1||val(editors[0]).length||pending()||attached||send.length!==1)return null;
+                       return editors[0];
+                   },v);
+                   try {
+                       const field=editor.asElement();
+                       if(!field)return 'DWD_COMPOSER_UNAVAILABLE';
+                       if(v.files.length){
+                           const start=await p.evaluate(v=>{
+                               COMPOSER
+                               if(![v.target,v.target+'/'].includes(location.href)||editors.length!==1||
+                                  send.length!==1||val(editors[0])||pending()||attached)return 'DWD_DRAFT_CHANGED';
+                               const scope=attachmentScope(editors[0],send[0]), inputs=attachmentInputs(scope,v.files);
+                               if(inputs.length!==1)return 'DWD_UPLOAD_UNAVAILABLE';
+                               const input=inputs[0], files=new DataTransfer();
+                               for(const f of v.files){
+                                   const data=Uint8Array.from(atob(f.bytes),c=>c.charCodeAt(0));
+                                   if(data.length!==f.size)return 'DWD_UPLOAD_UNAVAILABLE';
+                                   files.items.add(new File([data],f.name,{type:f.type}));
+                               }
+                               window.__dailyWorkDeskDeepSeekDraft={attempt:v.attempt,editor:editors[0],scope};
+                               input.files=files.files;
+                               if(input.files.length!==v.files.length || [...input.files].some((f,i)=>
+                                    f.name!==v.files[i].name||f.size!==v.files[i].size))return 'DWD_UPLOAD_UNCONFIRMED';
+                               input.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+                               input.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
+                               return 'DWD_UPLOAD_SELECTED';
+                           },v);
+                           if(start!=='DWD_UPLOAD_SELECTED')return start;
+                           let readyAt=null;
+                           while(Date.now()<v.deadline){
+                               if(!bound())return 'DWD_BOUNDARY_CHANGED';
+                               const state=await p.evaluate(v=>{
+                                   COMPOSER
+                                   const own=window.__dailyWorkDeskDeepSeekDraft;
+                                   if(own?.attempt!==v.attempt||editors.length!==1||editors[0]!==own.editor||
+                                      !own.scope.isConnected||pending()||val(own.editor))return 'DWD_DRAFT_CHANGED';
+                                   return attachmentState(own.scope,v.files);
+                               },{attempt:v.attempt,files:v.files.map(f=>({name:f.name}))});
+                               if(state==='DWD_DRAFT_CHANGED'||state==='DWD_UPLOAD_FAILED')return state;
+                               readyAt=state==='DWD_UPLOAD_READY'?(readyAt??Date.now()):null;
+                               if(readyAt!==null&&Date.now()-readyAt>=v.settle)break;
+                               await new Promise(r=>setTimeout(r,350));
+                           }
+                           if(Date.now()>=v.deadline)return 'DWD_UPLOAD_DEADLINE';
+                       }
+                       if(v.text){
+                           try { await field.fill(v.text,{timeout:2500}); }
+                           catch (_) { return 'DWD_NOT_CLICKED'; }
+                       }
+                   } finally { await editor.dispose(); }
+                   if(!bound())return 'DWD_BOUNDARY_CHANGED';
+                   // Re-find the button after reactive rendering. Click once, on the current control.
+                   return await p.evaluate(v=>{
+                       if(![v.target,v.target+'/'].includes(location.href))return 'DWD_BOUNDARY_CHANGED';
+                       COMPOSER
+                       if(Date.now()>=v.deadline)return 'DWD_UPLOAD_DEADLINE';
+                       if(editors.length!==1||val(editors[0])!==v.text||pending())return 'DWD_DRAFT_CHANGED';
+                       if(v.files.length){
+                           const own=window.__dailyWorkDeskDeepSeekDraft;
+                           if(own?.attempt!==v.attempt||editors[0]!==own.editor||!own.scope.isConnected)
+                               return 'DWD_DRAFT_CHANGED';
+                           const state=attachmentState(own.scope,v.files);
+                           if(state!=='DWD_UPLOAD_READY')return state==='DWD_UPLOAD_FAILED'?state:'DWD_UPLOAD_UNCONFIRMED';
+                       } else if(attached) return 'DWD_DRAFT_CHANGED';
+                       const b=send.length===1 ? send[0] : null;
+                       if(!b||!b.isConnected||b.disabled||b.classList.contains('ds-button--disabled')||
+                          b.getAttribute('aria-disabled')==='true')return 'DWD_SEND_UNAVAILABLE';
+                       b.click();
+                       return 'DWD_CLICKED';
+                   },v);
+                }"""
+                raw = reader.tool("browser_run_code_unsafe", {"code": re.sub(r"(?m)^[ \t]*COMPOSER$", lambda _: DEEPSEEK_COMPOSER, operation).replace("PAYLOAD", payload, 1)},
+                                  timeout=max(1, min(45, req["deadline"] - time.time())) if files else 12)
+                return dict(result, Code=deepseek_click_outcome(raw))
+            if baseline is None:
+                guard = "if(![" + json.dumps(target) + "," + json.dumps(target + "/") + "].includes(location.href))return false;"
+                raw = reader.tool("browser_evaluate", {"function": "()=>{" + guard + DEEPSEEK_COMPOSER +
+                    "return editors.length===1&&!val(editors[0])&&!pending()&&!attached&&send.length===1;}"})
+                ready = deepseek_json_result(raw) is True and not observed.get("active") and not observed.get("excludedPartial")
+                return dict(result, Code="ready" if ready else "composer-not-ready", UserIds=user_ids)
+            native = req.get("native")
+            # Trusted only from the local workbench authorization response, never the browser.
+            clicked = req.get("clickConfirmed") is True
+            attempt = req["attempt"]
+            paired = None
+            if clicked and not native:
+                # An already-clicked ticket is reconciled only by bounded read-only
+                # rechecks. Temporary row keys can be missing/replaced; the exact
+                # question/answer pair, never a raw key frontier, decides delivery.
+                if not deepseek_receipt_recheck_allowed(attempt, self.click_rechecks):
+                    return dict(result, Code="receipt-recheck-pending")
+                paired = deepseek_clicked_history_pair(observed, expected, names, baseline, native)
+                if paired is not None:
+                    if deepseek_verify_direct_pair(self.reply_stability, attempt, paired, time.monotonic()):
+                        return dict(result, Code="reply-verified", **paired)
+                    return dict(result, Code="reply-verified-pending", Question=paired["Question"],
+                                Detail="waiting-for-stable-answer")
+            if not native:
+                if not clicked:
+                    return dict(result, Code="receipt-unconfirmed", Detail="click-unconfirmed")
+                if observed.get("deepseekPageRows"):
+                    native = deepseek_virtual_delivery(rows, baseline, expected, names)
+                    if native is None:
+                        return dict(result, Code="receipt-unconfirmed", Detail="unique-new-user-not-matched")
+                else:
+                    if user_ids[:len(baseline)] != baseline or len(user_ids) != len(baseline) + 1:
+                        return dict(result, Code="receipt-unconfirmed", Detail="user-baseline")
+                    native = user_ids[-1]
+            prompts = [row for row in rows if row.get("Author") == "用户" and row.get("Id") == native]
+            if len(prompts) != 1 or not web_prompt_matches(prompts[0], expected, names):
+                if clicked and deepseek_receipt_recheck_allowed(attempt, self.click_rechecks):
+                    paired = deepseek_clicked_history_pair(observed, expected, names, baseline, native)
+                    if paired is not None:
+                        signature = (observed.get("pageEpoch"), paired["Question"], paired["AnswerId"],
+                                     sha256(paired["Answer"].encode("utf-8")).hexdigest())
+                        before = self.reply_stability.get(attempt)
+                        if before is None or before[0] != signature:
+                            self.reply_stability[attempt] = (signature, time.monotonic())
+                            return dict(result, Code="reply-verified-pending", Question=paired["Question"],
+                                        Detail="waiting-for-stable-answer")
+                        if time.monotonic() - before[1] >= 4:
+                            return dict(result, Code="reply-verified", Question=paired["Question"],
+                                        AnswerId=paired["AnswerId"], Answer=paired["Answer"])
+                return dict(result, Code="receipt-unconfirmed", Detail="question-not-matched")
+            result.update(Code="question-verified", Question=native)
+            if observed.get("deepseekPageRows"):
+                # A rendered row key is local evidence, not a native API ID.
+                # The click can survive a session interruption in the workbench receipt.
+                # Preserve the unchanged baseline, adjacent reply and two-poll stability checks.
+                a = deepseek_virtual_reply(rows,native,baseline,clicked,observed.get("active") or observed.get("excludedPartial"))
+                attempt=req["attempt"]
+                if a is None:
+                    self.reply_stability.pop(attempt,None)
+                    if observed.get("active"):
+                        result["Detail"] = "page-active"
+                    elif observed.get("excludedPartial"):
+                        result["Detail"] = "page-partial"
+                    else:
+                        result["Detail"] = "adjacent-answer-not-matched"
+                    return result
+                value=a.get("Markdown") or a["Text"]
+                sig=(observed.get("pageEpoch"),a["Id"],sha256(value.encode()).hexdigest())
+                before=self.reply_stability.get(attempt)
+                if before is None or before[0]!=sig:
+                    self.reply_stability[attempt]=(sig,time.monotonic())
+                    result["Detail"] = "waiting-for-stable-answer"
+                elif time.monotonic()-before[1]>=4:
+                    result.update(Code="reply-verified",AnswerId=a["Id"],Answer=value)
+                return result
+            pairs = deepseek_receipt_evidence(observed)["VerifiedPairs"]
+            matches = [p["ReplyId"] for p in pairs if p["PromptId"] == native]
+            if len(matches) == 1:
+                answer = [row for row in rows if row.get("Author") == "DeepSeek" and row.get("Id") == matches[0]]
+                if len(answer) == 1:
+                    result.update(Code="reply-verified", AnswerId=matches[0], Answer=answer[0].get("Text"))
+            return result
+        except BrowserNotRunning as exc:
+            return dict(result, Code=str(exc))
+        except MemberReconnectRequired as exc:
+            self.tabs.reconcile_operation_error(sys.modules[__name__], group, exc)
+            return dict(result, Code="task-tab-approval-required", Detail="extension-reconnect-required")
+        except (RuntimeError, TimeoutError, OSError, EOFError) as exc:
+            self.tabs.reconcile_operation_error(sys.modules[__name__], group, exc)
+            # Never retry a potentially clicked send here; the worker checks the saved baseline.
+            return dict(result, Code="connection-unavailable",
+                        Detail=("page-" if reader is not None else "attach-") + type(exc).__name__)
+        except (ValueError, TypeError, KeyError, IndexError, BrowserActionError, ConfigurationError, MemberReconnectRequired):
+            return dict(result, Code="connection-unverified")
+
+
+
+class DeepSeekBrokerLane:
+    def __init__(self, config, profile, executable):
+        from collections import deque
+        from threading import Condition, Thread
+        self.adapter = DeepSeekDailyDelivery(config, profile)
+        self.executable = executable
+        # FIX 2026-12-07: the single browser connection stays serial, but prepare/send
+        # work (send/observe/attach/probe) outranks background history polling. A history
+        # request yields while any prepare is queued or running, instead of monopolising
+        # the lane and starving a pending send with browser-session-busy.
+        self._urgent = deque()
+        self._history = deque()
+        self._cv = Condition()
+        self._running = None
+        self.sent_attempts = {}
+        self._log_path = self._lane_log_path()
+        Thread(target=self.loop, daemon=True, name="deepseek-browser-lane").start()
+
+    def _lane_log_path(self):
+        base = Path(__file__).resolve().parent.parent
+        env_dir = os.environ.get("DWD_DATA_DIRECTORY")
+        if env_dir and not base.is_dir():
+            base = Path(env_dir)
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            return base / "deepseek-broker-lane.log"
+        except Exception:
+            return Path(os.environ.get("TEMP", ".")) / "deepseek-broker-lane.log"
+
+    def _trace(self, stage, message, lane, detail=""):
+        # De-identified: only local work/attempt ids, mode, lane, stage and timing.
+        # Never writes the target URL, page text, message body or patient data.
+        try:
+            work = message.get("workId", "?") if isinstance(message, dict) else "?"
+            mode = message.get("mode", "?") if isinstance(message, dict) else "?"
+            attempt = message.get("attempt", "-") if isinstance(message, dict) else "-"
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+            with self._log_path.open("a", encoding="utf-8") as stream:
+                stream.write("%s %s lane=%s stage=%s mode=%s attempt=%s %s\n" % (
+                    stamp, work, lane, stage, mode, attempt, detail))
+        except Exception:
+            pass
+
+    def offer(self, client, message):
+        mode = message.get("mode") if isinstance(message, dict) else None
+        urgent = mode in ("send", "observe", "attach", "probe")
+        with self._cv:
+            if not urgent and (self._urgent or self._running is not None):
+                self._trace("offer", message, "history", "result=yield")
+                return False
+            queue = self._urgent if urgent else self._history
+            lane = "prepare" if urgent else "history"
+            if len(queue) >= (4 if urgent else 1):
+                self._trace("offer", message, lane, "result=full")
+                return False
+            queue.append((client, message))
+            self._trace("offer", message, lane, "result=queued depth=%d" % len(queue))
+            self._cv.notify()
+            return True
+
+    def loop(self):
+        while True:
+            with self._cv:
+                while not self._urgent and not self._history:
+                    self._cv.wait()
+                if self._urgent:
+                    client, message = self._urgent.popleft()
+                    lane = "prepare"
+                else:
+                    client, message = self._history.popleft()
+                    lane = "history"
+                self._running = lane
+            started = time.monotonic()
+            self._trace("dequeued", message, lane, "depth-urgent=%d depth-history=%d" % (
+                len(self._urgent), len(self._history)))
+            try:
+                result = self.handle(message)
+                code = result.get("Code", "?") if isinstance(result, dict) else "?"
+            except Exception as exc:
+                # Guardrail: one unexpected exception must never kill the single lane thread.
+                self._trace("handle-exception", message, lane, "type=%s" % type(exc).__name__)
+                result = {"Thread": message.get("target"), "Code": "browser-session-lane-error"}
+                code = "browser-session-lane-error"
+            finally:
+                with self._cv:
+                    self._running = None
+                    self._cv.notify()
+            self._trace("done", message, lane, "code=%s elapsed=%.2fs" % (code, time.monotonic() - started))
+            with client:
+                try:
+                    client.send_bytes(json.dumps(result, ensure_ascii=True).encode())
+                except (EOFError, OSError):
+                    pass
+
+    def handle(self, message):
+        target = message.get("target")
+        result = {"Thread": target, "Code": "workbench-authorization-unverified"}
+        try:
+            if message.get("provider") != "DeepSeek":
+                return dict(result, Code="provider-not-supported")
+            work, attempt, mode = (message[k] for k in ("workId", "attempt", "mode"))
+            deadline = message["deadline"]
+            def current():
+                return type(deadline) in (int, float) and 0 < deadline - time.time() <= (52 if mode == "send" else 24)
+            if not current():
+                return dict(result, Code="browser-session-deadline")
+            check_target("DeepSeek", target)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", work) or mode not in ("send", "observe", "probe", "attach", "history"):
+                return result
+            patterns = {"send": r"work-[a-f0-9]{32}", "observe": r"work-[a-f0-9]{32}",
+                        "attach": r"[a-f0-9]{32}", "probe": r"-", "history": r"-"}
+            if not re.fullmatch(patterns[mode], attempt):
+                return result
+            now = time.monotonic()
+            self.sent_attempts = {k:t for k,t in self.sent_attempts.items() if now - t < 3600}
+            if mode == "send" and attempt in self.sent_attempts:
+                return dict(result, Code="already-attempted")
+            verify = subprocess.run([self.executable, "--deepseek-direct-session", work, target, attempt, mode],
+                                    capture_output=True, check=True, timeout=12,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            req = json.loads(verify.stdout.decode("utf-8-sig"))
+            if (req.get("target") != target or req.get("workId") != work or
+                    req.get("group") != "DailyWorkDesk-DeepSeek-" + work):
+                return result
+            if not current():
+                return dict(result, Code="browser-session-deadline")
+            if mode == "send":
+                if req.get("send") is not True or req.get("baseline") is None or req.get("attempt") != attempt:
+                    return result
+                self.sent_attempts[attempt] = now
+            elif req.get("send") is True:
+                return result
+            if (mode == "history") != (req.get("history") is True):
+                return result
+            # FIX 2026-12-07: use the local 'deadline' parsed from message above.
+            # 'command' only exists in serve_deepseek(), never in this method; the old
+            # expression raised NameError on every valid request and killed the lane thread.
+            return self.adapter.run(target, dict(req, deadline=deadline))
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, ConfigurationError, subprocess.SubprocessError):
+            return result
+
+
+def serve_deepseek(config, profile, executable):
+    """Workbench client; closing stdin never closes Chrome or the broker."""
+    for line in sys.stdin:
+        target = None
+        try:
+            incoming = json.loads(line)
+            target, work = incoming["target"], incoming["workId"]
+            check_target("DeepSeek", target)
+            command = incoming["deepSeekDirect"]
+            attempt = command["attempt"]
+            mode = ("history" if command.get("history") is True else "attach" if command.get("attach") is True else "probe" if attempt == "-" else
+                    "send" if command.get("send") is True else "observe")
+            with connect_browser_session(config, profile, executable) as client:
+                client.send_bytes(json.dumps({"provider": "DeepSeek", "workId": work, "target": target,
+                                             "attempt": attempt, "mode": mode,
+                                             "deadline": time.time() + (47 if mode == "send" else 19)}).encode())
+                if not client.poll(48 if mode == "send" else 20):
+                    raise TimeoutError("browser broker did not reply")
+                result = json.loads(client.recv_bytes(64 * 1024 * 1024))
+                if not isinstance(result, dict):
+                    raise ValueError("browser broker returned unknown result")
+        except (OSError, RuntimeError, EOFError, ValueError, KeyError, TypeError, ConfigurationError):
+            result = {"Thread": target, "Code": "browser-session-unavailable"}
+        print(json.dumps(result, ensure_ascii=True), flush=True)
+
+
 def serve(config, profile):
     readers = {}
     daily_launch_cooldown = 0
@@ -6648,10 +7888,10 @@ def serve(config, profile):
                         daily_profile = Path(os.environ["LOCALAPPDATA"]) / "Google" / "Chrome" / "User Data"
                         check_browser(str(daily_profile))
                     if request.get("openDaily") and request.get("userNavigation"):
-                        check_target("Gemini", target)
+                        check_target(model, target)
                         # Explicit navigation does not depend on the background extension group.
                         # Verify one exact match before focusing; never close, send, or retry an uncertain open.
-                        hit = daily_tab_operation(str(daily_profile), "Gemini", target, 30,
+                        hit = daily_tab_operation(str(daily_profile), model, target, 30,
                                                   activate=True, auto_foreground=True,
                                                   detail=True, exhaustive=True, keep_activated=True)
                         if hit.get("Activated") and hit.get("Found") == 1:
@@ -6920,6 +8160,27 @@ def run_binding_preflight(target, profile, *flags):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--gemini-session"]:
         run_gemini_session(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--deepseek-local-session"]:
+        serve_deepseek(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--backend-version-probe"]:
+        config, profile, executable = sys.argv[2:5]
+        try:
+            with connect_browser_session(config, profile, executable) as client:
+                client.send_bytes(json.dumps({"kind": "version-probe"}).encode())
+                if not client.poll(5):
+                    print(json.dumps({"Kind": "version-probe", "ModuleHash": None}))
+                else:
+                    reply = json.loads(client.recv_bytes(4096))
+                    print(json.dumps({"Kind": "version-probe", "ModuleHash": reply.get("ModuleHash")}))
+        except Exception:
+            print(json.dumps({"Kind": "version-probe", "ModuleHash": None}))
+    elif sys.argv[1:2] == ["--backend-version-health"]:
+        # Independent read-only health: never starts a backend, never opens Chrome.
+        config, profile, executable = sys.argv[2:5]
+        try:
+            print(json.dumps(readonly_version_probe(config, profile, executable), ensure_ascii=True))
+        except Exception as exc:
+            print(json.dumps({"Status": "absent", "ModuleHash": None, "Error": type(exc).__name__}, ensure_ascii=True))
     elif sys.argv[1:2] == ["--binding-preflight"]:
         run_binding_preflight(*sys.argv[2:])
     elif sys.argv[1:2] == ["--binding-singleton-cdp"]:

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -137,13 +137,13 @@ namespace DailyWorkDesk
         }
 
         internal RequestItem PublishBodyOnly(string workId, string title, string body, IList<RequestFileDraft> files,
-            string root, string reference, string expectedTarget)
+            string root, string reference, string expectedTarget, string groupKey = null)
         {
             string target = BoundDiscussionTarget(workId);
             if (target == null || target != expectedTarget)
                 throw new InvalidDataException("原对话绑定已变更，请从工作台重新确认。");
             return dispatch.Publish(provider, target, title, body, workId, files, files.Count == 0 ? null : target,
-                sharedWorkContext: SharedConversation.BodyOnlyContext(root, reference));
+                sharedWorkContext: SharedConversation.BodyOnlyContext(root, reference), groupKey: groupKey);
         }
 
         private static bool LegacyShared(RequestItem item)
@@ -205,7 +205,7 @@ namespace DailyWorkDesk
             return DateTimeOffset.Parse(item.CreatedAt, System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        private static bool DirectDeadlinePassed(RequestItem item)
+        internal static bool DirectDeadlinePassed(RequestItem item)
         {
             return WorkStore.Now - EnqueuedAt(item) >= GeminiQueueLifetime;
         }
@@ -498,15 +498,33 @@ namespace DailyWorkDesk
 
         private const string DailyBackupClaimPage = "daily-backup";
 
+        internal sealed class BoundAttachment
+        {
+            public string Name { get; set; }
+            public string Path { get; set; }
+            public long Bytes { get; set; }
+        }
+
+        internal static BoundAttachment[] DirectAttachmentManifest(RequestItem item, DispatchQueue dispatch, bool legacyClaim = false)
+        {
+            var files = legacyClaim ? item.Attachments : SendFiles(item);
+            if (files.Count == 0) return new BoundAttachment[0];
+            if (item.Target != item.AttachmentShareUrl || files.Any(f => f == null || f.StorageKey == null ||
+                !RequestAttachment.KeyPattern.IsMatch(f.StorageKey) || String.IsNullOrWhiteSpace(f.Name) ||
+                Path.GetFileName(f.Name) != f.Name || f.Bytes < 0) ||
+                files.Select(f => f.StorageKey.Split('/')[0]).Distinct(StringComparer.Ordinal).Count() != 1)
+                throw new InvalidDataException("本轮附件未获绑定原页授权。");
+            string folder = dispatch.AttachmentFolder(item);
+            return files.Select(f => new BoundAttachment { Name = f.Name, Path = Path.Combine(folder,
+                Path.GetFileName(f.StorageKey)), Bytes = f.Bytes }).ToArray();
+        }
+
         internal object DirectPayload(RequestItem item)
         {
             string marker = ClaimPath(item.Id);
             var lines = ReadClaim(item.Id);
             bool oldClaim = LegacyShared(item) && lines.Length != 0 && lines.ElementAtOrDefault(2) != "body-only";
-            var files = oldClaim ? item.Attachments : SendFiles(item);
-            if (files.Count != 0 && (item.Target != item.AttachmentShareUrl ||
-                files.Any(f => !RequestAttachment.KeyPattern.IsMatch(f.StorageKey))))
-                throw new InvalidDataException("本轮附件未获绑定原页授权。");
+            var files = DirectAttachmentManifest(item, dispatch, oldClaim);
             DateTimeOffset receiptTime;
             return new { item.Id, Text = item.Body, ReplaceDraftText = IsDirect(item), Anchor = lines.FirstOrDefault(),
                 SendDeadlineMilliseconds = item.GeminiQuestionReceipt == null
@@ -518,8 +536,7 @@ namespace DailyWorkDesk
                     !SharedConversation.TryBeijingTime(item.UpdatedAt, out receiptTime) ? (long?)null : receiptTime.ToUnixTimeSeconds(),
                 ClickNativeId = lines.ElementAtOrDefault(5),
                 QuestionId = item.GeminiQuestionReceipt,
-                Attachments = files.Select(f => new { f.Name, Path = Path.Combine(dispatch.AttachmentFolder(item),
-                    Path.GetFileName(f.StorageKey)) }).ToArray() };
+                Attachments = files };
         }
 
         internal object ClaimShared(string id, string anchor = null, string previewImageFlags = null, string attempt = null,
@@ -592,14 +609,14 @@ namespace DailyWorkDesk
         }
 
         internal RequestItem PublishGeminiReply(string workId, string title, string body, IList<RequestFileDraft> files,
-            string root, string expectedTarget)
+            string root, string expectedTarget, string groupKey = null)
         {
             var conversation = new SharedConversation(work, coordination, dispatch);
             if (provider != "Gemini" || expectedTarget == null || expectedTarget != RequireTarget(workId) ||
                 expectedTarget != conversation.GeminiDiscussionTarget(workId))
                 throw new InvalidDataException("Gemini 原对话绑定已变化。");
             return dispatch.Publish(provider, expectedTarget, title, body, workId, files,
-                files.Count == 0 ? null : expectedTarget, geminiReplyRoot: root, geminiDirect: true);
+                files.Count == 0 ? null : expectedTarget, geminiReplyRoot: root, geminiDirect: true, groupKey: groupKey);
         }
 
         internal bool ReleaseDirectUnclicked(string id, string attempt)
@@ -720,11 +737,17 @@ namespace DailyWorkDesk
                     throw new InvalidDataException("原对话绑定已变化。");
                 if (LegacyShared(item) && String.IsNullOrWhiteSpace(item.Body))
                     return dispatch.Update(id, "受阻", LegacyAttachmentOnly);
+                bool deepSeek = provider == "DeepSeek";
+                if (deepSeek && target != BoundDiscussionTarget(item.WorkId))
+                    return dispatch.Update(id, "受阻", "DeepSeek 独立原对话尚未绑定，未发送。");
                 bool sharedGemini = dedicated && shared;
-                if ((direct && dedicated) || sharedGemini)
+                if (deepSeek || (direct && dedicated) || sharedGemini)
                 {
                     if (DirectDeadlinePassed(item)) return dispatch.Update(id, "已取消", DirectExpired);
-                    return dispatch.Update(id, "处理中", DirectQueue, target);
+                    var files = DirectAttachmentManifest(item, dispatch);
+                    if (String.IsNullOrWhiteSpace(item.Body) && files.Length == 0)
+                        return dispatch.Update(id, "受阻", "没有获准发送的正文或附件，未投递。");
+                    return dispatch.Update(id, "处理中", deepSeek ? ConversationWorker.DeepSeekQueue : DirectQueue, target);
                 }
                 var route = coordination.CodexRouteFor(item.WorkId);
                 if (route == null || !File.Exists(route.CodexExe))
@@ -768,13 +791,36 @@ namespace DailyWorkDesk
 
         internal RequestItem Finish(string id, string reply, string geminiNativeReplyId = null)
         {
+            return FinishCore(id, reply, geminiNativeReplyId, null);
+        }
+
+        internal RequestItem FinishVerifiedDeepSeek(string id, string reply, string target, string questionReceipt)
+        {
+            // Only called after the original page verified both adjacent native entries.
+            if (provider != "DeepSeek" || String.IsNullOrWhiteSpace(questionReceipt))
+                throw new InvalidDataException("DeepSeek 原页问题回执未核实。");
+            return FinishCore(id, reply, null, item => item.Destination == provider &&
+                item.Target == target && item.State == "已转交" && item.Receipt == questionReceipt);
+        }
+
+        private RequestItem FinishCore(string id, string reply, string geminiNativeReplyId,
+            Func<RequestItem, bool> verifiedDeepSeek)
+        {
             return Coordination.WithTicketLock(id, () =>
             {
                 var item = Find(id);
                 bool received = item.State == "待验收" || item.State == "完成";
                 if (!received && (item.State != "已转交" || item.Target == null))
                     throw new InvalidDataException("请先登记网页投递回执。");
+                bool nativeDeepSeek = verifiedDeepSeek != null && verifiedDeepSeek(item);
+                if (verifiedDeepSeek != null && !nativeDeepSeek)
+                    throw new InvalidDataException("DeepSeek 原请求或问题回执已更新，未写回。");
                 var feedback = dispatch.ReadFeedback(item.WorkId).FirstOrDefault(e => e.Project == provider && e.Next == id);
+                if (nativeDeepSeek && feedback != null &&
+                    (feedback.Link != item.Target || !String.Equals(
+                        ReplyMarkdown.FullEventText(work.DirectoryPath, feedback).Trim().Replace("\r\n", "\n"),
+                        reply.Trim().Replace("\r\n", "\n"), StringComparison.Ordinal)))
+                    throw new InvalidDataException("已有不同的 DeepSeek 回填，保留原记录。");
                 if (feedback == null && !received)
                 {
                     dispatch.AddFeedback(item.WorkId, provider, reply, provider + " 原对话", item.Target, id, geminiNativeReplyId);
@@ -788,9 +834,9 @@ namespace DailyWorkDesk
                         chat.RegisterExplicitDisagreement(item.WorkId, item.SharedWorkContext, feedback.EventId, feedback.Note);
                 }
                 if (!received) item = dispatch.Update(id, "待验收", "已收到 " + provider + " 回复，可在当前工作卡查看。");
-                if (provider == "Gemini" && item.State == "待验收" &&
-                    dispatch.VerifiedGeminiFeedback(new[] { item }).ContainsKey(item.Id))
-                    return dispatch.Update(id, "完成", "Gemini 原页回复已核实并关联原请求。");
+                if (item.State == "待验收" && (nativeDeepSeek ||
+                    (provider == "Gemini" && dispatch.VerifiedGeminiFeedback(new[] { item }).ContainsKey(item.Id))))
+                    return dispatch.Update(id, "完成", provider + " 原页回复已核实并关联原请求。");
                 return item;
             });
         }

@@ -59,6 +59,7 @@ namespace DailyWorkDesk
         public string DataDirectory { get { return store.DirectoryPath; } }
         internal bool UsesSharedData { get; private set; }
         internal bool UsesDemoData { get { return store.IsDemo; } }
+        internal WorkStore WorkspaceStore { get { return store; } }
         internal DispatchQueue Dispatch { get; private set; }
         internal Coordination Coordination { get; private set; }
         internal SharedConversation Conversation { get; private set; }
@@ -181,20 +182,26 @@ namespace DailyWorkDesk
         {
             string checkedAt;
             var snapshot = DotWork(item, out checkedAt);
-            if (snapshot == null) return Conversation.CodexOutputs(item.WorkId, history);
+            if (snapshot == null) return AttachDotDocuments(Conversation.CodexOutputs(item.WorkId, history), history);
             var projection = new CodexOutputProjection { WorkId = item.WorkId, State = snapshot.CodexState,
                 DotCheckedAt = checkedAt, DotWork = snapshot };
-            if (snapshot.Documents == null) return projection;
+            if (snapshot.Documents == null) return AttachDotDocuments(projection, history);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var node in snapshot.Documents)
             {
                 if (node == null || String.IsNullOrEmpty(node.ReplyId) || node.Artifacts == null || node.Available == null ||
                     node.Artifacts.Length != node.Available.Length || node.Artifacts.Any(file => file == null || String.IsNullOrEmpty(file.Path)) ||
                     !seen.Add(node.ReplyId)) continue;
-                projection.Replies.Add(new ConversationMessage { Id = node.ReplyId, RecordedAt = node.RecordedAt,
+                projection.Replies.Add(new ConversationMessage { Id = node.ReplyId, Author = "Codex", RecordedAt = node.RecordedAt,
                     ObservedOnly = node.ObservedOnly, Text = node.Summary, CodexArtifacts = node.Artifacts,
                     ArtifactRequirement = node.Requirement, ArtifactStageEventId = node.StageEventId });
             }
+            return AttachDotDocuments(projection, history);
+        }
+
+        private CodexOutputProjection AttachDotDocuments(CodexOutputProjection projection, IList<WorkEvent> history)
+        {
+            Conversation.AppendDotDocuments(projection, history);
             return projection;
         }
 
@@ -294,7 +301,7 @@ namespace DailyWorkDesk
             if (changed != null) changed(this, new WorkbenchChangedEventArgs(fromPolling));
         }
 
-        private string ReadRevision() { return store.Revision() + "|" + Dispatch.Revision() + "|" + Coordination.Revision() + "|" + Coordination.WorkSetupRevision() + "|" + GeminiBinding.Revision() + "|" + Gemini.VisualRevision() + "|" + DeepSeek.VisualRevision() + "|" + Conversation.Revision() + "|" + Pins.Revision() + "|" + ReadReceipts.Revision() + "|" + ArtifactTitle.Revision(store.DirectoryPath) + "|" + DotWorkbench.Revision(store.DirectoryPath) + "|" + PendingInbox.Revision(store.DirectoryPath) + "|" + pendingExpiryRevision; }
+        private string ReadRevision() { return store.Revision() + "|" + Dispatch.Revision() + "|" + Coordination.Revision() + "|" + Coordination.WorkSetupRevision() + "|" + GeminiBinding.Revision() + "|" + Gemini.VisualRevision() + "|" + DeepSeek.VisualRevision() + "|" + Conversation.Revision() + "|" + Pins.Revision() + "|" + ReadReceipts.Revision() + "|" + ArtifactTitle.Revision(store.DirectoryPath) + "|" + DotWorkbench.Revision(store.DirectoryPath) + "|" + PendingInbox.Revision(store.DirectoryPath) + "|" + pendingExpiryRevision + "|" + DispatchQueue.DotDocumentsRevision(store.DirectoryPath); }
 
         public void Dispose()
         {

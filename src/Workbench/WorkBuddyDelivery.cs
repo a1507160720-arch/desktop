@@ -233,7 +233,7 @@ namespace DailyWorkDesk
                     }
                     continue;
                 }
-                if (reserved.Contains(item.Target) || blocked.Contains(item.Target))
+                if (!TryReserveQueueHead(reserved, blocked, item.Target))
                 {
                     Wait(item, SameConversationWait);
                     continue;
@@ -252,13 +252,14 @@ namespace DailyWorkDesk
                     queue.AdvanceWorkBuddy(item, "受阻", "原对话、项目目录或工作绑定已变化，消息未发出。");
                     continue;
                 }
-                if (!IsIdle(session.Status))
+                WorkBuddyRuntimeSettings runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+                var readiness = WorkBuddyReadinessPolicy.Check(session, path, item.Target, runtime, item.WorkId, requests);
+                if (!WorkBuddyReadinessPolicy.MaySend(readiness))
                 {
-                    Wait(item, "等待绑定的 WorkBuddy 原对话空闲。");
+                    Wait(item, WorkBuddyReadinessPolicy.HoldReason(readiness));
                     continue;
                 }
                 WorkBuddyOptions options = WorkBuddyOptions.Read(work.DirectoryPath);
-                WorkBuddyRuntimeSettings runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
                 string node, cli;
                 if (!FindCli(home, out node, out cli) || !Ready(node, cli, options, stop))
                 {
@@ -274,7 +275,8 @@ namespace DailyWorkDesk
                 }
                 var current = history.OpenDeliverySession(owner, item.Target, out path);
                 if (stop.IsCancellationRequested) return;
-                if (current == null || !IsIdle(current.Status)) continue;
+                var lastReadiness = WorkBuddyReadinessPolicy.Check(current, path, item.Target, runtime, item.WorkId, queue.Read());
+                if (!WorkBuddyReadinessPolicy.MaySend(lastReadiness)) { Wait(item, WorkBuddyReadinessPolicy.HoldReason(lastReadiness)); continue; }
                 if (!ReviewDeliveryAllowed(item))
                 {
                     queue.AdvanceWorkBuddy(item, "受阻", DesignReviewPermissionChanged);
@@ -283,8 +285,10 @@ namespace DailyWorkDesk
                 var claim = NewRequestId();
                 if (!PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), item)) continue;
                 if (!queue.AdvanceWorkBuddy(item, "处理中", ClaimPrefix + claim + options.Stamp)) continue;
+                if (lastReadiness == WorkBuddyReadiness.NativeTurnEnded)
+                    WorkBuddyRuntime.Record(work.DirectoryPath, "native_turn_ended", item.Id);
                 StartDelivery(item, node, cli, current.Directory, path, claim, options, stop);
-                reserved.Add(item.Target);
+
             }
         }
 
@@ -397,12 +401,15 @@ namespace DailyWorkDesk
             {
                 WorkEvent owner;
                 string path;
+                lock (activeLock) if (activeTargets.Contains(item.Target)) continue;
                 if (!activeWorks.TryGetValue(item.WorkId, out owner)) continue;
                 var session = history.OpenDeliverySession(owner, item.Target, out path);
                 if (session == null || path == null) continue;
                 var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
                 var options = item.WorkBuddyOptions ?? WorkBuddyOptions.Read(work.DirectoryPath);
-                if (!HasModelReply(rows, item.WorkBuddyNativeQuestionId, options)) continue;
+                bool exactCliCompleted = item.WorkBuddyClaim != null &&
+                    (item.Receipt ?? "").Contains(CliSuccessfulTerminal);
+                if (!HasModelReply(rows, item.WorkBuddyNativeQuestionId, options, exactCliCompleted)) continue;
                 queue.AdvanceWorkBuddy(item, "待验收", NativePrefix + item.WorkBuddyNativeQuestionId +
                     "，" + options.ModelLabel + " 回复已核对（跨对话独立复核）。");
             }
@@ -414,6 +421,13 @@ namespace DailyWorkDesk
         {
             try { return gate.WaitOne(milliseconds); }
             catch (AbandonedMutexException) { return true; }
+        }
+
+        // Reserve the oldest eligible item before probing. Probe completion between
+        // two items must not allow a later item in the same conversation to jump ahead.
+        internal static bool TryReserveQueueHead(HashSet<string> reserved, HashSet<string> blocked, string target)
+        {
+            return !blocked.Contains(target) && reserved.Add(target);
         }
 
         private void Wait(RequestItem item, string status)
@@ -432,3 +446,4 @@ namespace DailyWorkDesk
         }
     }
 }
+

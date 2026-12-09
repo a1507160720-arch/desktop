@@ -25,6 +25,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Gemini binding recovery regressions failed.' }
     }
     finally { Pop-Location }
+    $regression = Join-Path $folder 'Regression.exe'
+    & (Join-Path $root 'build.ps1') -Regression -OutputPath $regression
+    Push-Location $folder
+    try {
+        foreach ($case in @('--task-group-regression', '--dot-notice-regression', '--dot-multiple-attachment-regression',
+                '--workbuddy-readiness-regression', '--workbuddy-interleaved-regression', '--web-backend-identity-regression')) {
+            & $regression $case
+            if ($LASTEXITCODE -ne 0) { throw "Regression failed: $case" }
+        }
+    } finally { Pop-Location }
     if ($DesktopSmoke) {
         & (Join-Path $PSScriptRoot 'Test-OfflineStartup.ps1') -Executable $candidate -ScratchRoot $parent
     }

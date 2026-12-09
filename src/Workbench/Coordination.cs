@@ -302,6 +302,11 @@ namespace DailyWorkDesk
             if (expectedGeminiDaily.HasValue && contact.GeminiDaily != expectedGeminiDaily.Value)
                 throw new InvalidDataException("Gemini 浏览器通道已更新，请核对后重试。");
             if (background && provider != "Gemini") throw new InvalidDataException("后台恢复仅适用于 Gemini 绑定原对话。");
+            if (provider == "DeepSeek")
+            {
+                new ConversationWorker(work).NavigateDailyDeepSeekOriginal(workId, contact.Target);
+                return;
+            }
             if (provider == "Gemini" && RequiresManagedGeminiControl(workId))
             {
                 if (contact.GeminiDaily) throw new InvalidDataException("该工作只允许专用后台控制。");
@@ -992,11 +997,12 @@ namespace DailyWorkDesk
             return RegisterAssistantCore(workId, title, body, attachments, attachmentShareUrl, summaryDraft, summaryTarget, false);
         }
 
-        internal CoordinationTicket RegisterSharedAssistant(string workId, string title, string body, IList<RequestFileDraft> files, string sharedContext)
+        internal CoordinationTicket RegisterSharedAssistant(string workId, string title, string body, IList<RequestFileDraft> files, string sharedContext, string expectedTarget = null)
         {
             var route = CodexRouteFor(workId);
             if (route == null || workId == null || !work.Read(WorkStore.Now.Date).Work.Any(item => item.WorkId == workId))
                 throw new InvalidDataException("请先为工作绑定 Codex 对话。");
+            if (expectedTarget != null && !String.Equals("codex://threads/" + route.ThreadId, expectedTarget, StringComparison.Ordinal)) throw new InvalidDataException("Codex 会话绑定已变化，未发送。");
             return SaveTicket(route, workId, workId, workId, title, body, files, sharedWorkContext: sharedContext);
         }
 

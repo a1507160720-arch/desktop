@@ -17,15 +17,15 @@ namespace DailyWorkDesk
         internal static readonly IDotWakeNotifier Current = new SlackDotWakeNotifier();
         private static readonly object Gate = new object();
         private static string latest = "尚无通知记录";
-        private static readonly Regex Endpoint = new Regex(@"\Ahttps://hooks\.slack\.com/services/T[A-Z0-9]{8,15}/B[A-Z0-9]{8,15}/[A-Za-z0-9]+\z", RegexOptions.CultureInvariant);
-        private static byte[] BuildPayload()
+        private static readonly Regex Endpoint = new Regex(@"\Ahttps://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+\z", RegexOptions.CultureInvariant);
+        private static byte[] WakePayload()
         {
-            string dotMember = Environment.GetEnvironmentVariable("DAILY_WORK_DESK_SLACK_DOT_MEMBER");
-            string text = Regex.IsMatch(dotMember ?? "", @"\A[UW][A-Z0-9]{8,15}\z", RegexOptions.CultureInvariant)
-                ? "<@" + dotMember + "> DWD-WAKE" : "DWD-WAKE";
+            string recipient = (Environment.GetEnvironmentVariable("DAILY_WORK_DESK_SLACK_DOT_MEMBER") ?? "").Trim();
+            string text = Regex.IsMatch(recipient, @"\A[UW][A-Z0-9]{8,}\z", RegexOptions.CultureInvariant)
+                ? "<@" + recipient + "> DWD-WAKE" : "DWD-WAKE";
             return Encoding.UTF8.GetBytes("{\"text\":\"" + text + "\"}");
         }
-        private static string PathName { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DailyWorkDeskPublic", "dot-slack-wake.dat"); } }
+        private static string PathName { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DailyWorkDesk", "dot-slack-wake.dat"); } }
         internal static bool Configured { get { return File.Exists(PathName); } }
         internal static string Latest { get { lock (Gate) return latest; } }
 
@@ -59,8 +59,7 @@ namespace DailyWorkDesk
                     request.ContentType = "application/json";
                     request.AllowAutoRedirect = false;
                     request.Timeout = request.ReadWriteTimeout = 6000;
-                    byte[] payload = BuildPayload();
-                    request.ContentLength = payload.Length;
+                    var payload = WakePayload(); request.ContentLength = payload.Length;
                     using (var stream = request.GetRequestStream()) stream.Write(payload, 0, payload.Length);
                     using (var response = (HttpWebResponse)request.GetResponse())
                     using (var reader = new StreamReader(response.GetResponseStream()))
@@ -77,6 +76,45 @@ namespace DailyWorkDesk
                 }
                 catch (Exception) { Record(id, "Slack 通知失败，等待定时领取"); }
             });
+        }
+    }
+
+
+    // Text belongs to the local workbench, not to the Slack notifier or other members.
+    internal static class TaskGroupDotNotice
+    {
+        internal const int Limit = 2000;
+        internal const string DefaultText = "你是工作台T3code的中转站，用户请求中可能会提到需要你去执行的操作，如果有，按用户要求去做，如果没有，静默。";
+        internal const string Separator = "\n\nDot 须知事项：\n";
+        private static readonly object Gate = new object();
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        private static string NoticePath(string data) { return Path.Combine(data, "t3code-dot-notice.txt"); }
+        internal static string Read(string data)
+        {
+            try { return File.ReadAllText(NoticePath(data), Utf8); }
+            catch (FileNotFoundException) { return DefaultText; }
+            catch (DirectoryNotFoundException) { return DefaultText; }
+        }
+        internal static void Save(string data, string value)
+        {
+            value = (value ?? "").Trim().Replace("\r\n", "\n").Replace("\r", "\n");
+            if (value.Length > Limit) throw new InvalidDataException("Dot 须知事项最多 " + Limit + " 字。");
+            lock (Gate)
+            {
+                Directory.CreateDirectory(data);
+                string path = NoticePath(data), temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, value, Utf8);
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+        }
+        internal static string Compose(string userBody, string notice)
+        {
+            return String.IsNullOrEmpty(notice) ? userBody : userBody + Separator + notice;
         }
     }
 
@@ -108,7 +146,42 @@ namespace DailyWorkDesk
             };
             refresh.Click += delegate { redraw(); };
             row.Children.Add(save); row.Children.Add(disable); row.Children.Add(refresh);
-            p.Children.Add(row); p.Children.Add(status); redraw(); return p;
+
+            p.Children.Add(row); p.Children.Add(status); redraw();
+            var heading = FollowHeading("Dot 须知事项");
+            heading.Margin = new Thickness(0, 22, 0, 0);
+            p.Children.Add(heading);
+            p.Children.Add(FollowText("保存后，T3code 新消息发给 Dot 时会在用户原文后附上这段。不会发给 Slack 或其他成员；留空保存即不附带。", "#526075"));
+            var editor = new TextBox {
+                Margin = new Thickness(0, 8, 0, 8), MinHeight = 96, MaxHeight = 150,
+                AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxLength = TaskGroupDotNotice.Limit
+            };
+            AutomationProperties.SetName(editor, "Dot 须知事项");
+            var noticeStatus = FollowText("", "#526075");
+            bool loaded = true;
+            try { editor.Text = TaskGroupDotNotice.Read(_services.DataDirectory); }
+            catch (Exception) { loaded = false; noticeStatus.Text = "无法读取现有须知，未改动配置。"; }
+            var noticeRow = new StackPanel { Orientation = Orientation.Horizontal };
+            var saveNotice = MakeActionButton("保存须知", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            var resetNotice = MakeActionButton("恢复默认文本", "#FFFFFF", "#334155", "#CBD5E1");
+            saveNotice.IsEnabled = resetNotice.IsEnabled = loaded && !_services.UsesDemoData;
+            editor.IsReadOnly = !saveNotice.IsEnabled;
+            saveNotice.Click += delegate {
+                try {
+                    TaskGroupDotNotice.Save(_services.DataDirectory, editor.Text);
+                    editor.Text = TaskGroupDotNotice.Read(_services.DataDirectory);
+                    noticeStatus.Text = "已保存，下次发送生效。";
+                }
+                catch (Exception) { noticeStatus.Text = "未能保存，原设置未变。"; }
+            };
+            resetNotice.Click += delegate {
+                editor.Text = TaskGroupDotNotice.DefaultText;
+                noticeStatus.Text = "已填入默认文本，点击「保存须知」后生效。";
+            };
+            noticeRow.Children.Add(saveNotice); noticeRow.Children.Add(resetNotice);
+            p.Children.Add(editor); p.Children.Add(noticeRow); p.Children.Add(noticeStatus);
+            return p;
         }
     }
 }

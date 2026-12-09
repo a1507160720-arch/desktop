@@ -39,12 +39,12 @@ namespace DailyWorkDesk
                 if (newest.CodexArtifacts.Length > 2)
                 {
                     var more = MakeActionButton("另有 " + (newest.CodexArtifacts.Length - 2) + " 个", "#FFFFFF", "#1D4ED8", "#BFDBFE");
-                    more.Click += (_, __) => OpenDocumentReply(projection.WorkId, newest.Id, more);
+                    more.Click += (_, __) => OpenTimelineReply(projection.WorkId, newest, more);
                     files.Children.Add(more);
                 }
                 panel.Children.Add(files);
             }
-            var timeline = DeferredDetail("Codex 文档时间轴" + (projection.Replies.Count == 0 ? "" : " · " + projection.Replies.Count + " 节点"),
+            var timeline = DeferredDetail("文档时间轴" + (projection.Replies.Count == 0 ? "" : " · " + projection.Replies.Count + " 节点"),
                 () => BuildCodexDocumentNodes(projection));
             timeline.Expanded += delegate { _openBoardDocumentTimelines.Add(projection.WorkId); };
             timeline.Collapsed += delegate { _openBoardDocumentTimelines.Remove(projection.WorkId); };
@@ -62,11 +62,11 @@ namespace DailyWorkDesk
             if (!showAll && projection.Replies.Count > RecentDocumentNodeCount)
             {
                 var all = MakeActionButton("全部文档节点 (" + projection.Replies.Count + ")", "#FFFFFF", "#1D4ED8", "#CBD5E1");
-                all.Click += delegate { ShowFollowDetail("Codex 文档时间轴", BuildCodexDocumentNodes(projection, true)); };
+                all.Click += delegate { ShowFollowDetail("文档时间轴", BuildCodexDocumentNodes(projection, true)); };
                 DockPanel.SetDock(all, Dock.Right);
                 header.Children.Add(all);
             }
-            var title = FollowCompact("Codex 文档时间轴", 13, "#1D4ED8");
+            var title = FollowCompact("文档时间轴", 13, "#1D4ED8");
             title.FontWeight = FontWeights.SemiBold;
             header.Children.Add(title);
             body.Children.Add(header);
@@ -112,22 +112,23 @@ namespace DailyWorkDesk
                 int column = i - first;
                 rail.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 TextBlock label;
-                var marker = BuildDocumentTimelinePoint(number, clock, i > first, i + 1 < ordered.Count, out label);
+                bool dot = reply.Author == "Dot";
+                var marker = BuildDocumentTimelinePoint(number, clock, i > first, i + 1 < ordered.Count, dot, out label);
                 Grid.SetColumn(marker, column);
                 rail.Children.Add(marker);
                 string description = null;
                 {
-                    var approved = ReadApprovedArtifactLabel(projection, reply);
+                    var approved = dot ? null : ReadApprovedArtifactLabel(projection, reply);
                     description = ArtifactTitle.Compose(approved ?? ArtifactTitle.LocalRequirement(reply.ArtifactRequirement));
-                    var source = approved == null ? "本地短标题，未使用 DeepSeek" : "DeepSeek 已确认";
+                    var source = dot ? reply.Source : (approved == null ? "本地短标题，未使用 DeepSeek" : "DeepSeek 已确认");
                     AutomationProperties.SetItemStatus(marker, source);
                     marker.ToolTip = new TextBlock { MaxWidth = 420, TextWrapping = TextWrapping.Wrap,
                         Text = source + Environment.NewLine + "完整描述：" +
                             FullDocumentNodeLabel(reply.ArtifactRequirement) };
-                    label.Text = description;
-                    AutomationProperties.SetName(marker, "文档时间节点 " + number + "，" + clock + "，" + description);
+                    label.Text = dot ? "Dot · " + description : description;
+                    AutomationProperties.SetName(marker, "文档时间节点 " + number + "，" + clock + "，" + label.Text);
                 }
-                marker.Click += (sender, args) => OpenDocumentReply(projection.WorkId, reply.Id, marker);
+                marker.Click += (sender, args) => OpenTimelineReply(projection.WorkId, reply, marker);
                 var node = BuildInlineArtifactFiles(projection, reply);
                 Grid.SetColumn(node, column);
                 Grid.SetRow(node, 1);
@@ -155,6 +156,20 @@ namespace DailyWorkDesk
                 args.Handled = true;
                 timeline.ScrollToHorizontalOffset(timeline.HorizontalOffset - args.Delta);
             }
+        }
+
+        private void OpenTimelineReply(string workId, ConversationMessage reply, FrameworkElement origin)
+        {
+            if (reply.Author == "Dot" && reply.Source == "Dot 私聊交付")
+            {
+                var detail = new StackPanel();
+                detail.Children.Add(FollowCompact("来源：Dot 私聊交付 · " + FormatConversationClock(reply.RecordedAt, false), 12, "#146848"));
+                detail.Children.Add(new TextBlock { Text = reply.Text, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) });
+                foreach (var artifact in reply.CodexArtifacts) detail.Children.Add(BuildArtifactFileButton(artifact));
+                ShowFollowDetail("Dot 交付登记", detail);
+                return;
+            }
+            OpenDocumentReply(workId, reply.Id, origin);
         }
 
         private void OpenDocumentReply(string workId, string replyId, FrameworkElement origin)
@@ -203,15 +218,17 @@ namespace DailyWorkDesk
                 tilePanel.Children.Add(BuildArtifactFileButton(artifact));
             row.Children.Add(tilePanel);
             var footer = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-            var detail = MakeActionButton("查看原回复", "#FFFFFF", "#1D4ED8", "#CBD5E1");
-            detail.Click += (sender, args) => OpenDocumentReply(projection.WorkId, node.Id, detail);
+            bool dot = node.Author == "Dot";
+            if (dot) footer.Children.Add(FollowCompact(node.Source, 11, "#146848"));
+            var detail = MakeActionButton(dot && node.Source == "Dot 私聊交付" ? "查看交付登记" : "查看原回复", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+            detail.Click += (sender, args) => OpenTimelineReply(projection.WorkId, node, detail);
             footer.Children.Add(detail);
             row.Children.Add(footer);
             var panel = FollowPanel(row);
             panel.VerticalAlignment = VerticalAlignment.Top;
             panel.Margin = new Thickness(3, 6, 3, 0);
-            panel.Background = CreateBrush("#F8FAFC");
-            AutomationProperties.SetName(panel, "Codex 返回文档节点");
+            panel.Background = CreateBrush(dot ? "#F0FDF4" : "#F8FAFC");
+            AutomationProperties.SetName(panel, dot ? "Dot 交付文档节点" : "Codex 返回文档节点");
             return panel;
         }
 
@@ -254,7 +271,7 @@ namespace DailyWorkDesk
         private const int RecentDocumentNodeCount = 5;
         private const double DocumentColumnWidth = 140;
 
-        private Button BuildDocumentTimelinePoint(int index, string clock, bool before, bool after, out TextBlock title)
+        private Button BuildDocumentTimelinePoint(int index, string clock, bool before, bool after, bool dot, out TextBlock title)
         {
             var body = new StackPanel();
             var date = FollowCompact(clock, 11, "#475569");
@@ -273,7 +290,7 @@ namespace DailyWorkDesk
                 axis.Children.Add(line);
             }
             var point = new Grid { Width = 25, Height = 25 };
-            var circle = new Ellipse { Fill = CreateBrush(after ? "#6F8FB4" : "#1D4ED8"), Stroke = Brushes.White,
+            var circle = new Ellipse { Fill = CreateBrush(dot ? "#15803D" : (after ? "#6F8FB4" : "#1D4ED8")), Stroke = Brushes.White,
                 StrokeThickness = 1.7, SnapsToDevicePixels = true };
             point.Children.Add(circle);
             string number = index.ToString(CultureInfo.InvariantCulture);
@@ -297,23 +314,22 @@ namespace DailyWorkDesk
             button.VerticalAlignment = VerticalAlignment.Top;
             return button;
         }
-        private static UIElement BuildDocumentFileLabel(string name, bool available, FrameworkElement preview = null,
-            bool webLink = false, bool fullWidth = false, string unavailable = "文件不可用")
+        private static FrameworkElement BuildDocumentFileIcon(string name, bool webLink, out string type, out string color)
         {
             var extension = webLink ? ".html" : FilePath.GetExtension(name).ToLowerInvariant();
-            string color, pale, emblem, kind;
+            string pale, emblem, kind;
             switch (extension)
             {
-                case ".docx": case ".wps":
+                case ".doc": case ".docx": case ".wps":
                     color = "#245EAA"; pale = "#E8F2FF"; kind = "文字文档";
                     emblem = "M 7,10 H 15 M 7,13 H 15 M 7,16 H 12"; break;
-                case ".xlsx": case ".et": case ".csv":
+                case ".xls": case ".xlsx": case ".et": case ".csv":
                     color = "#146848"; pale = "#E7F7EC"; kind = "表格";
                     emblem = "M 6.5,10 H 15.5 V 17 H 6.5 Z M 6.5,13.5 H 15.5 M 11,10 V 17"; break;
                 case ".pdf":
                     color = "#A73B44"; pale = "#FCEEF0"; kind = "PDF";
                     emblem = "M 6.5,17 C 9.5,16 10.5,9 10.6,9 C 10.6,12 12.6,15.5 15.5,15.2 C 13,13.5 8.8,14.6 6.5,17 Z"; break;
-                case ".pptx": case ".dps":
+                case ".ppt": case ".pptx": case ".dps":
                     color = "#A34B15"; pale = "#FFF1E7"; kind = "演示文稿";
                     emblem = "M 6.5,10 H 15.5 V 15 H 6.5 Z M 11,15 V 18 M 9,18 H 13"; break;
                 case ".html": case ".htm":
@@ -343,8 +359,17 @@ namespace DailyWorkDesk
                 Stroke = CreateBrush(color), StrokeThickness = 1.1, StrokeLineJoin = PenLineJoin.Round,
                 StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
             AutomationProperties.SetName(icon, kind + "矢量图标");
-            var badge = new Border { Width = 29, Height = 29, CornerRadius = new CornerRadius(6),
+            type = webLink ? kind : extension.TrimStart('.').ToUpperInvariant();
+            if (type.Length == 0) type = kind;
+            return new Border { Width = 29, Height = 29, CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(3.5), Background = CreateBrush(pale), Child = icon };
+        }
+
+        private static UIElement BuildDocumentFileLabel(string name, bool available, FrameworkElement preview = null,
+            bool webLink = false, bool fullWidth = false, string unavailable = "文件不可用")
+        {
+            string type, color;
+            var badge = BuildDocumentFileIcon(name, webLink, out type, out color);
             var row = new DockPanel { LastChildFill = true };
             var mark = preview ?? badge;
             mark.Margin = new Thickness(0, 0, 9, 0);
@@ -353,8 +378,7 @@ namespace DailyWorkDesk
             var labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             labels.Children.Add(new TextBlock { Text = name, MaxWidth = fullWidth ? Double.PositiveInfinity : 325, TextWrapping = TextWrapping.Wrap,
                 Foreground = CreateBrush("#142742"), FontSize = 12, FontWeight = FontWeights.SemiBold });
-            string type = webLink ? kind : extension.TrimStart('.').ToUpperInvariant();
-            labels.Children.Add(new TextBlock { Text = (type.Length != 0 ? type : kind) + (available ? "" : " · " + unavailable),
+            labels.Children.Add(new TextBlock { Text = type + (available ? "" : " · " + unavailable),
                 Foreground = CreateBrush(available ? color : "#8E2536"), FontSize = 10.5 });
             row.Children.Add(labels);
             return row;

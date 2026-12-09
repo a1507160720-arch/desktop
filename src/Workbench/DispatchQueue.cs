@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -207,7 +207,8 @@ namespace DailyWorkDesk
             {
                 RequestItem request = null;
                 if (item.Next != null) byId.TryGetValue(item.Next, out request);
-                if (!dotExecutionDelivery && request != null && IsDotTask(request))
+                if (!dotExecutionDelivery && (item.EventId.StartsWith(DotExternalPrefix, StringComparison.Ordinal) ||
+                    (request != null && IsDotTask(request))))
                     throw new InvalidDataException("Dot 执行事项须用领取凭证登记回复。");
                 if (item.GeminiNativeReplyId != null && (!nativeGeminiReceipt || request == null ||
                     request.GeminiQuestionReceipt == null || request.Target != item.Link))
@@ -278,7 +279,7 @@ namespace DailyWorkDesk
         internal RequestItem Publish(string destination, string target, string title, string body, string workId,
             IList<RequestFileDraft> attachments = null, string attachmentShareUrl = null, string summaryDraft = null, string mentionContext = null,
             string sharedWorkContext = null, string assistantAction = null, string geminiReplyRoot = null, bool geminiDirect = false,
-            string assignmentKey = null, WorkBuddyAttachmentHandoff workBuddyAttachmentHandoff = null)
+            string assignmentKey = null, WorkBuddyAttachmentHandoff workBuddyAttachmentHandoff = null, string groupKey = null)
         {
             if (!Destinations.Contains(destination)) throw new InvalidDataException("请选择接手方。");
             if (workId == DotChatWorkId && (!IsDotChatEnvelope(destination, workId, sharedWorkContext) ||
@@ -287,6 +288,8 @@ namespace DailyWorkDesk
             if (!String.IsNullOrWhiteSpace(workId) && workId != DotChatWorkId &&
                 !work.Read(WorkStore.Now.Date).Work.Any(candidate => candidate.WorkId == workId))
                 throw new InvalidDataException("关联工作不存在。");
+            if (groupKey != null && assignmentKey != null)
+                throw new InvalidDataException("群聊投递不能复用委派编号。");
             bool designReview = destination == WorkBuddyHistory.Provider && WorkBuddyDelivery.IsDesignReviewId(assignmentKey);
             bool flagAssignment = destination == WorkBuddyHistory.Provider &&
                 SharedConversation.IsWorkBuddyFlagAssignment(assignmentKey, title, sharedWorkContext);
@@ -324,8 +327,8 @@ namespace DailyWorkDesk
             };
             if (attachments == null || attachments.Count == 0)
             {
-                var saved = requests.Save(entry, assignmentKey);
-                return NotifyAfterDirectDotEnqueue(ToItem(saved, saved), assignmentKey);
+                var saved = requests.Save(entry, assignmentKey, groupKey);
+                return NotifyAfterDirectDotEnqueue(ToItem(saved, saved), assignmentKey ?? groupKey);
             }
 
             string batch = Guid.NewGuid().ToString("N");
@@ -356,10 +359,10 @@ namespace DailyWorkDesk
                             StorageKey = batch + "/" + storedName, Bytes = file.Length });
                     }
                 }
-                var saved = requests.Save(entry, assignmentKey);
+                var saved = requests.Save(entry, assignmentKey, groupKey);
                 if (assignmentKey != null && (saved.RequestAttachments == null || !saved.RequestAttachments.Any(a => a.StorageKey.StartsWith(batch + "/", StringComparison.Ordinal))))
                     Directory.Delete(folder, true);
-                return NotifyAfterDirectDotEnqueue(ToItem(saved, saved), assignmentKey);
+                return NotifyAfterDirectDotEnqueue(ToItem(saved, saved), assignmentKey ?? groupKey);
             }
             catch
             {

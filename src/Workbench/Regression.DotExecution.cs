@@ -59,6 +59,32 @@ namespace DailyWorkDesk
             var threads = chat.Threads(work.WorkId);
             Assert(threads.Single(t => t.Question.Id == root).Replies.Single().Id == receipt.EventId &&
                 !threads.Single(t => t.Question.Id == unrelated).Replies.Any(), "Dot result returns to the original question after reload");
+            var nativeProjection = chat.CodexOutputs(work.WorkId);
+            chat.AppendDotDocuments(nativeProjection, null);
+            Assert(nativeProjection.Replies.Single().Id == receipt.EventId &&
+                nativeProjection.Replies.Single().Author == "Dot" &&
+                CodexArtifacts.OpenablePath(nativeProjection.Replies.Single().CodexArtifacts.Single(), dir) == delivered,
+                "a real claimed Dot archive contributes one Dot timeline node");
+            var outside = Path.Combine(Root, "dot-private-delivery.txt");
+            File.WriteAllText(outside, "delivered private file");
+            string time = WorkStore.Now.AddSeconds(-1).ToString("o");
+            var registered = queue.RegisterDotDocument(work.WorkId, "chat.delivery.1", time, "Private delivery", outside);
+            Assert(queue.RegisterDotDocument(work.WorkId, "chat.delivery.1", time, "Private delivery", outside).EventId == registered.EventId &&
+                !chat.Threads(work.WorkId).Any(t => t.Replies.Any(r => r.Id == registered.EventId)) &&
+                !queue.ReadFeedback(work.WorkId).Any(r => r.EventId == registered.EventId),
+                "explicit private delivery has a stable id and never creates a work question");
+            var combined = chat.CodexOutputs(work.WorkId);
+            chat.AppendDotDocuments(combined, null);
+            Assert(combined.Replies.Count == 2 && combined.Replies.Any(r => r.Id == registered.EventId && r.Author == "Dot"),
+                "the same timeline shows private and claimed deliveries");
+            Assert(!queue.DotDocumentReplies("work-other", combined.Replies).Any(), "Dot deliveries do not cross work boundaries");
+            File.WriteAllText(outside, "different bytes");
+            rejects(() => queue.RegisterDotDocument(work.WorkId, "chat.delivery.1", time, "Private delivery", outside));
+            File.WriteAllText(new Uri(registered.Link).LocalPath, "changed archive");
+            var afterTamper = chat.CodexOutputs(work.WorkId);
+            chat.AppendDotDocuments(afterTamper, null);
+            Assert(afterTamper.Replies.Count == 1 && afterTamper.Replies[0].Id == receipt.EventId,
+                "changed private archive cannot masquerade as the delivered file");
             File.WriteAllText(file, "不同文件版本");
             rejects(() => queue.FinishDotTask(work.WorkId, id, winner, explanation, file));
             rejects(() => queue.FinishDotTask(work.WorkId, id, winner, "不同结果", file));

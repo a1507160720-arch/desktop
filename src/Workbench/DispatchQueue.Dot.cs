@@ -12,6 +12,48 @@ namespace DailyWorkDesk
 {
     internal sealed partial class DispatchQueue
     {
+        internal const string TaskGroupDotPreamble = TaskGroupDotNotice.DefaultText;
+        private const string TaskGroupDotContext = "dailyworkdesk:t3code:dot-relay:v1";
+        private const string TaskGroupDotNoticeContext = "dailyworkdesk:t3code:dot-relay:v2:";
+        private const string TaskGroupDotSilentReceipt = "Dot 已阅，无需回复。";
+
+        internal RequestItem PublishTaskGroupDot(GroupPost post, GroupDelivery route, string title, IList<RequestFileDraft> files)
+        {
+            if (route.Member != DotDestination || route.Target != "task-dot:" + post.WorkId ||
+                route.Ticket != WorkGroupLedger.QueueKey(post, route))
+                throw new InvalidDataException("Dot 群聊投递不属于当前任务。");
+            string notice = TaskGroupDotNotice.Read(work.DirectoryPath);
+            if (notice.Length > TaskGroupDotNotice.Limit) throw new InvalidDataException("Dot 须知事项超过长度限制，请先到设置中保存有效文本。");
+            return Publish(DotDestination, null, title, post.Body, post.WorkId,
+                files, sharedWorkContext: TaskGroupDotNoticeContext + notice, groupKey: route.Ticket);
+        }
+
+        internal static bool IsTaskGroupDotRelay(RequestItem item)
+        {
+            return item != null && item.Destination == DotDestination && IsDirectDotId(item.Id) &&
+                (((item.SharedWorkContext ?? "").StartsWith(TaskGroupDotNoticeContext, StringComparison.Ordinal)) ||
+                 (item.SharedWorkContext == TaskGroupDotContext &&
+                  (item.Body ?? "").StartsWith(TaskGroupDotPreamble + "\n\n", StringComparison.Ordinal)));
+        }
+
+        internal RequestItem FinishTaskGroupDotSilently(string workId, string id, string token)
+        {
+            string claimId = DotClaimId(id, token);
+            return WithDotTaskLock(id, () => {
+                var task = DotTask(workId, id);
+                if (!IsTaskGroupDotRelay(task) ||
+                    !requests.Events().Any(r => r.WorkId == id && r.EventId == claimId))
+                    throw new InvalidDataException("仅凭当前群聊 Dot 领取凭证，才能静默完成该事项。");
+                if (task.State == "完成" && task.Receipt == TaskGroupDotSilentReceipt) return task;
+                if (task.State != "处理中" && (task.State != "待验收" || task.Receipt != TaskGroupDotSilentReceipt))
+                    throw new InvalidDataException("该事项已经有答复，或不处于可静默完成的状态。");
+                if (ReadFeedback(workId).Any(e => e.Next == id && e.Project == DotDestination))
+                    throw new InvalidDataException("该事项已有可见回复。");
+                if (task.State == "处理中") task = UpdateCore(id, "待验收", TaskGroupDotSilentReceipt);
+                return UpdateCore(id, "完成", TaskGroupDotSilentReceipt);
+            });
+        }
+
         internal const string DotChatWorkId = "workbench-dot-chat";
         private const string DotChatRoot = "dot-direct-inbox";
         private const string DotChatContext = SharedConversation.Envelope + "\n回复串：" + DotChatRoot;
@@ -54,7 +96,13 @@ namespace DailyWorkDesk
 
         private object ReadDirectDotInput(RequestItem request)
         {
-            return new { request.Id, request.WorkId, request.Body, request.State, request.CreatedAt,
+            bool relay = IsTaskGroupDotRelay(request);
+            bool legacy = relay && request.SharedWorkContext == TaskGroupDotContext;
+            string userBody = !relay ? null : legacy ? request.Body.Substring((TaskGroupDotPreamble + "\n\n").Length) : request.Body;
+            string notice = !relay ? null : legacy ? TaskGroupDotPreamble : request.SharedWorkContext.Substring(TaskGroupDotNoticeContext.Length);
+            string body = !relay || legacy ? request.Body : TaskGroupDotNotice.Compose(userBody, notice);
+            return new { request.Id, request.WorkId, Body = body, request.State, request.CreatedAt, TaskGroupRelay = relay,
+                TaskGroupRelayVersion = !relay ? 0 : legacy ? 1 : 2, UserBody = userBody, DotNotice = notice,
                 Files = request.Attachments.Select(file => {
                     if (!RequestAttachment.KeyPattern.IsMatch(file.StorageKey))
                         throw new InvalidDataException("Dot 附件索引无效。");
@@ -102,7 +150,7 @@ namespace DailyWorkDesk
             return item != null && item.Destination == DotDestination && IsDirectDotId(item.Id) &&
                 !String.IsNullOrWhiteSpace(item.WorkId) && item.WorkId != DotChatWorkId &&
                 String.IsNullOrEmpty(item.Target) &&
-                (String.IsNullOrEmpty(item.SharedWorkContext) ||
+                (String.IsNullOrEmpty(item.SharedWorkContext) || IsTaskGroupDotRelay(item) ||
                  SharedConversation.RecordedThreadRoot(item.SharedWorkContext) != null);
         }
 
@@ -207,7 +255,7 @@ namespace DailyWorkDesk
             var cutoff = PendingInbox.Read(work.DirectoryPath);
             return Read().Where(r => IsDotTask(r) && r.State == Pending && PendingInbox.CanDispatch(cutoff, r) &&
                 (workId == null || workId == r.WorkId)).OrderBy(r => r.CreatedAt, StringComparer.Ordinal)
-                .Select(r => new { r.Id, r.WorkId, r.Title, r.CreatedAt, GeminiUploadBatch = GeminiUploadAuditBatch(r) });
+                .Select(r => new { r.Id, r.WorkId, r.Title, r.CreatedAt, GeminiUploadBatch = GeminiUploadAuditBatch(r), TaskGroupRelay = IsTaskGroupDotRelay(r) });
         }
 
         internal RequestItem DotTask(string workId, string id)
@@ -311,24 +359,116 @@ namespace DailyWorkDesk
             });
         }
 
+        private const int DotDeliveryFileLimit = 20;
+        private const string DotDeliveryIndex = ".dot-delivery-files.json";
+
+        // The original feedback row is the commit record. A sidecar is only read for that exact row,
+        // and its first attachment must also be the existing legacy link (rollback-safe).
+        internal static string[] DotDeliveryLinks(string dataDirectory, WorkEvent entry)
+        {
+            if (entry == null || entry.Project != DotDestination || entry.Source != "Dot 领取交付" ||
+                entry.EventId != "result-" + entry.Next || !Regex.IsMatch(entry.Next ?? "", @"\Awork-[a-f0-9]{32}\z") ||
+                String.IsNullOrWhiteSpace(entry.Link)) return new string[0];
+            try
+            {
+                string directory = Path.GetFullPath(Path.Combine(dataDirectory, "dot-deliveries", entry.Next));
+                string first = new Uri(WorkLink.Normalize(entry.Link)).LocalPath;
+                if (!String.Equals(Path.GetDirectoryName(first), directory, StringComparison.OrdinalIgnoreCase)) return new string[0];
+                var single = new[] { entry.Link };
+                string index = Path.Combine(directory, DotDeliveryIndex);
+                if (!File.Exists(index) || new FileInfo(index).Length > 24000) return single;
+                try
+                {
+                    var names = new System.Web.Script.Serialization.JavaScriptSerializer()
+                        .Deserialize<string[]>(File.ReadAllText(index, Encoding.UTF8));
+                    if (names == null || names.Length < 2 || names.Length > DotDeliveryFileLimit ||
+                        names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length ||
+                        !String.Equals(Path.GetFileName(first), names[0], StringComparison.OrdinalIgnoreCase) ||
+                        names.Any(n => String.IsNullOrWhiteSpace(n) || n != Path.GetFileName(n) ||
+                            n.Equals(DotDeliveryIndex, StringComparison.OrdinalIgnoreCase))) return single;
+                    return names.Select(n => WorkLink.Normalize(Path.Combine(directory, n))).ToArray();
+                }
+                catch (ArgumentException) { return single; }
+                catch (InvalidOperationException) { return single; }
+                catch (IOException) { return single; }
+                catch (UnauthorizedAccessException) { return single; }
+            }
+            catch (ArgumentException) { return new string[0]; }
+            catch (IOException) { return new string[0]; }
+            catch (UnauthorizedAccessException) { return new string[0]; }
+        }
+
+        private void SaveDotDeliveryIndex(string id, string[] links, string[] names)
+        {
+            if (links.Length < 2) return;
+            string index = Path.Combine(Path.GetDirectoryName(new Uri(links[0]).LocalPath), DotDeliveryIndex);
+            string body = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(names);
+            if (File.Exists(index))
+            {
+                if (File.ReadAllText(index, Encoding.UTF8) != body)
+                    throw new InvalidDataException("此原帖已有不同的 Dot 附件清单。");
+                return;
+            }
+            string tmp = index + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(body);
+                    output.Write(bytes, 0, bytes.Length);
+                    output.Flush(true);
+                }
+                File.Move(tmp, index);
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+
         internal RequestItem FinishDotTask(string workId, string id, string token, string body, string path)
         {
+            return FinishDotTaskFiles(workId, id, token, body, path == null ? new string[0] : new[] { path });
+        }
+
+        internal RequestItem FinishDotTaskFiles(string workId, string id, string token, string body, string[] paths)
+        {
+            if (paths == null || paths.Length > DotDeliveryFileLimit)
+                throw new InvalidDataException("Dot 每条回帖最多交付 20 个文件。");
             if (String.IsNullOrWhiteSpace(body) || body.Length > ReplyMarkdown.BodyLimit) throw new InvalidDataException("请输入有效的 Dot 执行结果。");
             string claimId = DotClaimId(id, token);
             return WithDotTaskLock(id, () => {
                 var task = DotTask(workId, id);
                 if (task.State == "已取消" || !requests.Events().Any(r => r.WorkId == id && r.EventId == claimId))
                     throw new InvalidDataException("Dot 交付须持有此工作的有效领取凭证。");
-                if (path == null && !IsDirectDotTask(task))
+                if (paths.Length == 0 && !IsDirectDotTask(task))
                     throw new InvalidDataException("此执行事项需要交付文件。");
-                if (IsReplySummaryTask(task)) return FinishReplySummary(task, path);
+                if (IsReplySummaryTask(task))
+                {
+                    if (paths.Length != 1) throw new InvalidDataException("Dot 摘要只接收一个摘要文档。");
+                    return FinishReplySummary(task, paths[0]);
+                }
+                if (paths.Length > 1 && !Regex.IsMatch(id, @"\Awork-[a-f0-9]{32}\z"))
+                    throw new InvalidDataException("多附件需要同一条工作台原请求。");
+                string[] names = paths.Select(path => {
+                    var source = new Uri(WorkLink.Normalize(path));
+                    if (!source.IsFile || new DriveInfo(Path.GetPathRoot(source.LocalPath)).DriveType == DriveType.Network ||
+                        !File.Exists(source.LocalPath) || new FileInfo(source.LocalPath).Length == 0)
+                        throw new InvalidDataException("Dot 交付文件必须是非空本机文档。");
+                    return Path.GetFileName(source.LocalPath);
+                }).ToArray();
+                if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length ||
+                    names.Any(n => n.Equals(DotDeliveryIndex, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("同一回帖的附件名称不得重复或占用保留名称。");
                 string eventId = "result-" + id;
                 var prior = ReadFeedback(workId).SingleOrDefault(e => e.EventId == eventId);
                 if (prior != null && (ReplyMarkdown.FullEventText(work.DirectoryPath, prior) != body ||
-                    !String.Equals(prior.Link == null ? null : Path.GetFileName(new Uri(prior.Link).LocalPath),
-                        path == null ? null : Path.GetFileName(new Uri(WorkLink.Normalize(path)).LocalPath),
-                        StringComparison.OrdinalIgnoreCase))) throw new InvalidDataException("同一 Dot 回执已记录不同结果。");
-                string link = path == null ? null : ArchiveDotFile(id, path);
+                    !(prior.Link == null ? new string[0] :
+                      prior.Next != null && Regex.IsMatch(prior.Next, @"\Awork-[a-f0-9]{32}\z") ?
+                        DotDeliveryLinks(work.DirectoryPath, prior).Select(x => Path.GetFileName(new Uri(x).LocalPath)).ToArray() :
+                        new[] { Path.GetFileName(new Uri(prior.Link).LocalPath) })
+                    .SequenceEqual(names, StringComparer.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("同一 Dot 回执已记录不同结果。");
+                string[] links = paths.Select(path => ArchiveDotFile(id, path)).ToArray();
+                SaveDotDeliveryIndex(id, links, names);
+                string link = links.FirstOrDefault();
                 if (prior == null)
                 {
                     var entry = new WorkEvent { EventId = eventId, WorkId = workId, Project = DotDestination,

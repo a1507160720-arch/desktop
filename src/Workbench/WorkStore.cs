@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -34,11 +34,12 @@ namespace DailyWorkDesk
         private List<WorkEvent> cachedRows;
 
         internal WorkStore(string directory, string[] states = null, int noteLimit = 600, bool requestLog = false,
-            bool preserveRequestBody = false, string executable = null, bool demo = false)
+            bool preserveRequestBody = false, string executable = null, bool demo = false, bool dotDocumentLedger = false)
         {
             this.states = states ?? States;
             this.noteLimit = noteLimit;
             this.requestLog = requestLog;
+            DotDocumentLedger = dotDocumentLedger;
             this.preserveRequestBody = preserveRequestBody;
             DirectoryPath = Path.GetFullPath(directory);
             CommandExecutable = executable ?? Path.Combine(Path.GetDirectoryName(DirectoryPath) ?? DirectoryPath, AppDomain.CurrentDomain.FriendlyName);
@@ -48,6 +49,7 @@ namespace DailyWorkDesk
                 mutexName = "Local\\DailyWorkDesk." + BitConverter.ToString(sha.ComputeHash(Utf8.GetBytes(path.ToUpperInvariant()))).Replace("-", "");
         }
 
+        private bool DotDocumentLedger { get; set; }
         internal string DirectoryPath { get; private set; }
         internal string CommandExecutable { get; private set; }
         internal bool IsDemo { get; private set; }
@@ -196,7 +198,7 @@ namespace DailyWorkDesk
             var row = value as Dictionary<string, object>;
             if (row == null || row.Keys.Any(key => key != "link" && key != "milestone_details" &&
                 !(!requestLog && (key == "version_label" || key == "evidence_link" || key == "progress_percent")) &&
-                !(states.Contains(Coordination.Resolved) && key == "return_document_sha256") &&
+                !((states.Contains(Coordination.Resolved) || DotDocumentLedger) && key == "return_document_sha256") &&
                 !(states.Contains("反馈") && key == "gemini_native_reply") && !(requestLog && (key == "request_attachments" || key == "assistant_summary" || key == "mention_context" ||
                     key == "shared_work_context" || key == "assistant_action" || key == "gemini_reply_root" || key == "gemini_direct")) && !Fields.Contains(key)) ||
                 Fields.Any(field => !row.ContainsKey(field)))
@@ -230,7 +232,8 @@ namespace DailyWorkDesk
             row.TryGetValue("return_document_sha256", out documentHash);
             var returnHash = documentHash as string;
             if (documentHash != null && (returnHash == null || !System.Text.RegularExpressions.Regex.IsMatch(returnHash, @"\A[0-9A-F]{64}\z") ||
-                !Equals(row["status"], Coordination.Resolved) || link == null))
+                (!Equals(row["status"], Coordination.Resolved) && !(DotDocumentLedger && Equals(row["status"], "反馈") &&
+                    Equals(row["project"], "Dot") && ((row["id"] as string) ?? "").StartsWith(DispatchQueue.DotExternalPrefix, StringComparison.Ordinal))) || link == null))
                 throw new InvalidDataException("返回文档版本记录无效。");
             object action;
             if (row.TryGetValue("assistant_action", out action) &&
@@ -447,12 +450,31 @@ namespace DailyWorkDesk
             });
         }
 
-        internal WorkEvent Save(WorkEvent draft, string assignmentKey = null)
+        internal WorkEvent Save(WorkEvent draft, string assignmentKey = null, string groupKey = null)
         {
             if (draft == null) throw new ArgumentNullException("draft");
             return Transaction(rows => {
                 var record = Record(draft);
-                if (assignmentKey != null)
+                if (groupKey != null)
+                {
+                    if (!requestLog || assignmentKey != null || draft.WorkId != null ||
+                        !Regex.IsMatch(groupKey, @"\Awork-[0-9a-f]{32}\z") ||
+                        !(new[] {"Dot", "WorkBuddy", "Gemini", "DeepSeek"}).Contains(draft.Project))
+                        throw new InvalidDataException("无效的群聊请求编号。");
+                    var existing = rows.FirstOrDefault(row => row.WorkId == groupKey);
+                    if (existing != null)
+                    {
+                        if ((existing.RequestAttachments != null && existing.RequestAttachments.Count != 0) ||
+                            (draft.RequestAttachments != null && draft.RequestAttachments.Count != 0))
+                            throw new InvalidDataException("附件投递已登记。请核对原记录，不重复发送。");
+                        if (existing.Project != draft.Project || existing.Source != draft.Source ||
+                            existing.Next != draft.Next || existing.Note != draft.Note)
+                            throw new InvalidDataException("群聊编号对应的原请求不一致。");
+                        return existing;
+                    }
+                    record["work_id"] = groupKey;
+                }
+                else if (assignmentKey != null)
                 {
                     if (!requestLog || draft.WorkId != null || draft.Project != WorkBuddyHistory.Provider ||
                         !Regex.IsMatch(assignmentKey, @"\Awb-(?:assignment|review)-[0-9a-f]{64}\z")) throw new InvalidDataException("无效的委派编号。");

@@ -162,9 +162,11 @@ namespace DailyWorkDesk
             }), true);
         }
 
+        private const string NamedAttachmentDragFormat = "DailyWorkDesk.LocalAttachmentDrag";
+
         private static bool IsAttachmentDrop(IDataObject data)
         {
-            return data != null && (data.GetDataPresent(DataFormats.FileDrop, false) ||
+            return data != null && (data.GetDataPresent(NamedAttachmentDragFormat, false) || data.GetDataPresent(DataFormats.FileDrop, false) ||
                 data.GetDataPresent(DataFormats.Bitmap));
         }
 
@@ -172,7 +174,13 @@ namespace DailyWorkDesk
         {
             try
             {
-                if (data.GetDataPresent(DataFormats.FileDrop, false))
+                if (data.GetDataPresent(NamedAttachmentDragFormat, false))
+                {
+                    var file = data.GetData(NamedAttachmentDragFormat, false) as RequestFileDraft;
+                    if (file != null && !String.IsNullOrWhiteSpace(file.Name) && !String.IsNullOrWhiteSpace(file.SourcePath))
+                        return AddLocalAttachments(attachments, new[] { new RequestFileDraft { Name = file.Name, SourcePath = file.SourcePath } }, notice);
+                }
+                else if (data.GetDataPresent(DataFormats.FileDrop, false))
                 {
                     var paths = data.GetData(DataFormats.FileDrop, false) as string[];
                     if (paths != null && paths.Length > 0)
@@ -215,7 +223,7 @@ namespace DailyWorkDesk
             return added;
         }
 
-        private static void EnableAttachmentDrag(FrameworkElement source, string path, byte[] bytes = null, Func<bool> available = null)
+        private static void EnableAttachmentDrag(FrameworkElement source, string path, byte[] bytes = null, Func<bool> available = null, string displayName = null)
         {
             Point? start = null;
             source.PreviewMouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs args) { start = args.GetPosition(source); };
@@ -228,7 +236,7 @@ namespace DailyWorkDesk
                 start = null;
                 if (!source.IsEnabled || (available != null && !available())) return;
                 DataObject data;
-                if (File.Exists(path)) data = new DataObject(DataFormats.FileDrop, new[] { path });
+                if (File.Exists(path)) data = AttachmentDragData(path, displayName);
                 else if (bytes != null)
                 {
                     var bitmap = DecodeAttachmentBitmap(null, bytes, Int32.MaxValue);
@@ -240,6 +248,13 @@ namespace DailyWorkDesk
                 Mouse.Capture(null);
                 DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
             };
+        }
+
+        private static DataObject AttachmentDragData(string path, string displayName)
+        {
+            if (String.IsNullOrWhiteSpace(displayName))
+                return new DataObject(DataFormats.FileDrop, new[] { path });
+            return new DataObject(NamedAttachmentDragFormat, new RequestFileDraft { SourcePath = path, Name = displayName });
         }
 
         private static Expander DeferredDetail(object header, Func<UIElement> build)
