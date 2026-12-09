@@ -69,10 +69,14 @@ namespace DailyWorkDesk
             var folder = Folder(post.WorkId);
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, post.Id + ".json");
-            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(temp, new JavaScriptSerializer().Serialize(post), new UTF8Encoding(false));
-            if (File.Exists(path)) File.Replace(temp, path, null);
-            else File.Move(temp, path);
+            var temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllText(temp, new JavaScriptSerializer().Serialize(post), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
         }
         internal List<GroupPost> Read(string workId, int? limit = 100)
         {

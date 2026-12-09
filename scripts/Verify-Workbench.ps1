@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $parent = (Resolve-Path -LiteralPath $ScratchRoot).Path.TrimEnd('\')
-$folder = Join-Path $parent ('DailyWorkDesk-workbench-check-' + [Guid]::NewGuid().ToString('N'))
+$folder = Join-Path $parent ('DWD-verify-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($folder)
 try {
     $candidate = Join-Path $folder 'DailyWorkDesk.exe'
@@ -42,7 +42,7 @@ try {
 finally {
     $absolute = [IO.Path]::GetFullPath($folder)
     if ([IO.Path]::GetDirectoryName($absolute) -eq $parent -and
-        [IO.Path]::GetFileName($absolute) -match '^DailyWorkDesk-workbench-check-[0-9a-f]{32}$') {
+        [IO.Path]::GetFileName($absolute) -match '^DWD-verify-[0-9a-f]{32}$') {
         Remove-Item -LiteralPath $absolute -Recurse -Force
     }
 }

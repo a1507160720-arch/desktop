@@ -102,7 +102,7 @@ namespace DailyWorkDesk
 
         private static int RunTaskGroupRegression(bool multiOnly = false)
         {
-            var path=Path.Combine(Root,"t3group-fixture-"+Guid.NewGuid().ToString("N"));
+            var path=Path.Combine(Root,"tg-"+Guid.NewGuid().ToString("N").Substring(0,16));
             var store=new WorkStore(path, demo:true);
             var item=Sample(0);store.ImportEvent(item,null);
             var work=store.Read(WorkStore.Now.Date).Work.First().WorkId;
