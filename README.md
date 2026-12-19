@@ -1,13 +1,33 @@
 # 每日工作台 · DailyWorkDeskDesktop
 
-Windows x64 桌面工作台。每个工作有独立的 T3code 群聊、成员绑定、知识库和历史记录。数据保存在本机。本文对应 main 分支，旧版便携包的入口可能不同。
+Windows x64 桌面工作台。每个工作有独立的 T3code 群聊、成员绑定、知识库和历史记录。数据保存在本机。以下步骤适用于 v0.4.0。
 
 ## 安装与启动
 
-在可写目录检出源码，使用 Windows PowerShell 或 PowerShell 7 构建。需要 .NET Framework 4.8。已有旧版的用户请先退出主窗口并备份整个 `data` 目录，再替换程序。
+### 直接使用 Windows 便携包
+
+1. 在 [v0.4.0 发布页](https://github.com/a1507160720-arch/desktop/releases/tag/v0.4.0) 下载 `DailyWorkDeskDesktop-v0.4.0-win-x64.zip` 和同名的 `.sha256` 校验文件。需要 Windows x64 和 .NET Framework 4.8。
+2. 在下载目录打开 PowerShell，核对压缩包。两行输出的散列值应一致。
+
+   ```powershell
+   Get-FileHash .\DailyWorkDeskDesktop-v0.4.0-win-x64.zip -Algorithm SHA256
+   Get-Content .\DailyWorkDeskDesktop-v0.4.0-win-x64.zip.sha256
+   ```
+3. 将 ZIP 解压到有写入权限的文件夹，再双击 `DailyWorkDesk.exe`。GitHub 自动生成的 Source code 压缩包只包含源码。
+
+### 从旧版升级
+
+1. 另存重要草稿，检查排队中的消息和在途回执，再退出旧版窗口。关闭窗口后，后台进程可能仍在运行。
+2. 如果启用过后台，先停用旧安装的开机启动。支持停用命令的版本可在旧目录运行 `.\DailyWorkDesk.exe --conversation-disable`。v0.3.0 未提供该命令，如后台仍在运行，保存所有工作后注销 Windows 并重新登录。确认旧目录的工作台进程已退出。
+3. 备份旧程序和整个 `data` 目录。将 ZIP 解压到独立目录，把备份中的 `data` 复制到新程序旁。**首次打开新版前**，在新目录运行 `.\DailyWorkDesk.exe --conversation-disable`，清除副本中可能保留的后台启用标记。
+4. 打开新版，核对工作、绑定和未决请求。确认没有重复投递后，再按需启用新目录的后台归集。保留备份，避免在新旧安装中同时处理同一批消息。
+
+### 从源码构建
+
+在可写目录检出对应的发布标签，使用 Windows PowerShell 或 PowerShell 7 构建。
 
 ```powershell
-git clone https://github.com/a1507160720-arch/desktop.git
+git clone --branch v0.4.0 https://github.com/a1507160720-arch/desktop.git
 Set-Location desktop
 .\build.ps1
 .\DailyWorkDesk.exe
@@ -19,7 +39,7 @@ Set-Location desktop
 
 ## 从 T3code 开始
 
-打开工作台后，左上角的 **T3code** 直接进入群聊。一个工作对应一个群。先选工作，再绑定成员，最后核对收件人。需要查看进度或文件时，点 T3code 旁的箭头展开工作空间。收起后不会改变群聊里的草稿。工作助手和 Dot 不再占用主导航。
+打开工作台后，左上角的 **T3code** 直接进入群聊。一个工作对应一个群。先选工作，再绑定成员，最后核对收件人。工作空间默认收起，左侧上方选群聊，下方查看成员和知识库。拖动右边界可调整整栏宽度，拖动中间的横线可调整上下比例。红色数字代表未读消息，悬停可查看完整群名。点 T3code 旁的箭头展开工作空间，收起后保留当前群和草稿。工作助手和 Dot 不再占用主导航。
 
 ### 第一次使用
 
@@ -46,7 +66,7 @@ Set-Location desktop
 ### 读消息、看监控和拖文件
 
 - 切群时先核对标题，等「正在核对成员」消失再选收件人。切回原群可继续编辑草稿。退出程序前另存重要草稿。
-- 点左栏「群监控」查看当前群的记录、未读提示与设置。展开一条记录查看分派和回执，可从记录回到原帖。切群会关闭面板。
+- 点顶栏「群监控」查看当前群的记录、未读提示与设置。展开工作空间后，入口随 T3code 移到左栏。展开一条记录查看分派和回执，可从记录回到原帖。切群会关闭面板。
 - 从「任务知识库」的最近文件或「管理知识库」的文件列表，把文件卡拖到**同一群**的输入框。单击卡片查看文件。拖入只会添加草稿附件，请核对文件版本后手动发送。若无法拖动，先保存或撤销未发布的编辑，再确认群名、文件状态与重复附件。
 
 ## 连接与故障排查
@@ -105,7 +125,7 @@ Codex 需在本机安装并登录。群聊按收件人选择投递。网页模�
 
 工作台对话设置：对话历史的高度和宽度可调，并会记住上次的设置。公开版不附带生产数据、凭据或绑定。Dot 的 Slack 唤醒仅在配置专用 Webhook 后发 DWD-WAKE，可用 DAILY_WORK_DESK_SLACK_DOT_MEMBER 指定 Dot 成员 ID，不发送正文或附件。恢复时按绑定网址识别同一对话，确认旧页关闭后才重开。具有草稿、附件或正在输出的页面会保留，工作台中的来源入口使用受管连接。
 
-如 WorkBuddy CLI 安装在非默认位置，可用 DAILYWORKDESK_WORKBUDDY_CLI 指向已安装入口。
+工作台通常从系统注册的 WorkBuddy 安装目录查找 CLI。需要自定义时，将 `DAILYWORKDESK_WORKBUDDY_CLI` 指向 CLI 入口脚本，并确保系统 Node.js 位于 `%ProgramFiles%\nodejs\node.exe`。
 
 准备本机 Python 3.11 或更高版本、Node.js、Playwright MCP 和已登录的日常 Chrome。使用本机 TOML 中的 `[mcp_servers.playwright_gemini]` 配置。`command` 指向你的 Node.js 可执行文件，`args` 的首项为 Playwright MCP `cli.js` 的绝对路径。日常 Chrome 模式还需要 Playwright 浏览器连接扩展，首次连接时按浏览器提示授权。可使用 `DAILY_WORK_DESK_PYTHON` 指定本机 Python。
 
@@ -113,8 +133,8 @@ Codex 需在本机安装并登录。群聊按收件人选择投递。网页模�
 .\DailyWorkDesk.exe --conversation-enable '<本机 MCP 配置>' '<本机 Chrome 用户数据目录>'
 ```
 
-在工作台的「绑定对话」中为当前工作设置 Gemini 原网址，再从「归集设置」连接日常 Chrome。显式使用 `--conversation-enable-startup` 可登记此安装的 Windows 开机启动项。使用 `--conversation-disable` 停用本工作区的后台归集，并移除指向此安装的启动项。账号、授权与绑定保存在本机。WorkBuddy CLI 可由系统安装信息发现，也可使用 `DAILY_WORK_DESK_WORKBUDDY_CLI` 指定安装入口。
+在工作台的「绑定对话」中为当前工作设置 Gemini 原网址，再从「归集设置」连接日常 Chrome。显式使用 `--conversation-enable-startup` 可登记此安装的 Windows 开机启动项。使用 `--conversation-disable` 停用本工作区的后台归集，并移除指向此安装的启动项。账号、授权与绑定保存在本机。
 
-运行 `scripts/Test-PublicSources.ps1` 可检查公开源码范围。`scripts/New-WindowsPackage.ps1` 用于重建 v0.1 离线便携包。启动检查采样核对进程树和 TCP 连接，并比较启动项。断网操作可另用演示工作区验证。
+运行 `scripts/Test-PublicSources.ps1` 可检查公开源码范围。`scripts/New-WindowsPackage.ps1` 在 `dist` 中生成 Windows 便携包和 SHA-256 校验文件。默认在独立目录启动程序，采样检查子进程、外部 TCP 连接和启动项。已有工作台窗口时，使用 `-CommandLineOnly` 只核对空工作区读取和启动项，桌面启动检查由 GitHub 的 Windows 环境执行。
 
 许可证为 [MIT](LICENSE)。系统组件及设计参考见 [第三方说明](THIRD_PARTY_NOTICES.md)。

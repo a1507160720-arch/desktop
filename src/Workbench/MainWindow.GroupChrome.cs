@@ -7,33 +7,52 @@ using System.Windows.Media;
 
 namespace DailyWorkDesk
 {
-    // Layout is independent of roster and message state. All sizes are device-independent.
+    // Only a collapsed T3code workspace moves its navigation into the header.
+    // The released space is reserved for the group list and feed, not auto-opening files.
+    internal static class WorkspaceLayout
+    {
+        internal const double RailWidth = 204;
+        internal static bool InHeader(bool groupView, bool expanded) { return groupView && !expanded; }
+    }
+
+    // Width is the actual group viewport in DIP. Explicit splitter sizes take priority.
     internal sealed class GroupPaneLayout
     {
         internal const double MinFeed=330, MinMembers=158, MinFiles=196;
+        internal const double AutoFilesWidth=870;
         internal readonly bool Inline, CanDock;
         internal readonly double Members, Files, MaxMembers, MaxFiles;
-        internal GroupPaneLayout(double width, bool? filesRequested, double? preferredMembers, double? preferredFiles)
+
+        internal GroupPaneLayout(double width, bool? filesRequested, double? preferredMembers,
+            double? preferredFiles, bool navigationInHeader=false)
         {
+            double referenceWidth=width-(navigationInHeader?WorkspaceLayout.RailWidth:0);
+            bool wide=referenceWidth>=AutoFilesWidth;
             CanDock=width>=MinMembers+MinFeed+MinFiles;
-            Inline=CanDock && (filesRequested ?? width>=870);
+            Inline=CanDock && (filesRequested ?? wide);
             double available=width-MinFeed;
-            MaxMembers=Math.Max(MinMembers,Math.Min(315,Math.Min(width*.34,available-(Inline?MinFiles:0))));
-            Members=Math.Max(MinMembers,Math.Min(MaxMembers,preferredMembers ?? (width<870?196:228)));
+            double normal=wide?228:196;
+            double target=navigationInHeader?normal+128:normal;
+            double limit=navigationInHeader?Math.Min(460,width*.4):Math.Min(315,width*.34);
+            MaxMembers=Math.Max(MinMembers,Math.Min(limit,available-(Inline?MinFiles:0)));
+            Members=Math.Max(MinMembers,Math.Min(MaxMembers,preferredMembers ?? target));
             MaxFiles=Inline?Math.Max(MinFiles,Math.Min(445,Math.Min(width*.43,available-Members))):0;
-            Files=Inline?Math.Max(MinFiles,Math.Min(MaxFiles,preferredFiles ?? (width<1040?226:272))):0;
+            Files=Inline?Math.Max(MinFiles,Math.Min(MaxFiles,preferredFiles ?? (referenceWidth<1040?226:272))):0;
         }
     }
 
     public partial class MainWindow
     {
-        private static void BindGroupPanes(Grid layout, ColumnDefinition leftColumn, ColumnDefinition rightColumn,
+        private void BindGroupPanes(Grid layout, ColumnDefinition leftColumn, ColumnDefinition rightColumn,
             FrameworkElement right, GridSplitter leftGrip, GridSplitter rightGrip, FrameworkElement badge, Button toggle, Button expanded)
         {
             bool? requested=null;
-            double? preferredLeft=null,preferredRight=null;
+            double? preferredRail=null,preferredHeader=null,preferredRight=null;
+            GroupPaneLayout panes=null;
             Action arrange=delegate {
-                var panes=new GroupPaneLayout(layout.ActualWidth,requested,preferredLeft,preferredRight);
+                if (layout.ActualWidth<=0) return;
+                bool header=GroupNavigationInHeader;
+                panes=new GroupPaneLayout(layout.ActualWidth,requested,header?preferredHeader:preferredRail,preferredRight,header);
                 leftColumn.MinWidth=GroupPaneLayout.MinMembers;
                 leftColumn.MaxWidth=panes.MaxMembers;
                 leftColumn.Width=new GridLength(panes.Members);
@@ -47,11 +66,16 @@ namespace DailyWorkDesk
                 toggle.ToolTip=panes.Inline?"收起群聊文件":panes.CanDock?"显示群聊文件":"打开群聊文件";
                 AutomationProperties.SetName(toggle,(string)toggle.ToolTip);
             };
-            leftGrip.DragCompleted+=delegate { preferredLeft=leftColumn.ActualWidth; arrange(); };
+            leftGrip.DragCompleted+=delegate {
+                if(GroupNavigationInHeader) preferredHeader=leftColumn.ActualWidth;
+                else preferredRail=leftColumn.ActualWidth;
+                arrange();
+            };
             rightGrip.DragCompleted+=delegate { preferredRight=rightColumn.ActualWidth; arrange(); };
+            layout.Loaded+=delegate { arrange(); };
             layout.SizeChanged+=delegate { arrange(); };
             toggle.Click+=delegate {
-                if (layout.ActualWidth<GroupPaneLayout.MinMembers+GroupPaneLayout.MinFiles+GroupPaneLayout.MinFeed)
+                if (panes==null || !panes.CanDock)
                 {
                     expanded.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     return;
@@ -59,6 +83,35 @@ namespace DailyWorkDesk
                 requested=right.Visibility!=Visibility.Visible;
                 arrange();
             };
+        }
+
+        // Keep all three actions keyboard-accessible, including on a manually narrowed rail.
+        private static Grid GroupMembersHeader(TextBlock title, Button bindings, Button manage, Button add)
+        {
+            var header=new Grid { Margin=new Thickness(14,9,10,7) };
+            header.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
+            header.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition());
+            for(int i=0;i<3;i++) header.ColumnDefinitions.Add(new ColumnDefinition { Width=GridLength.Auto });
+            title.VerticalAlignment=VerticalAlignment.Center;
+            title.TextTrimming=TextTrimming.CharacterEllipsis;
+            header.Children.Add(title);
+            header.Children.Add(bindings);
+            Grid.SetColumn(manage,2);
+            Grid.SetColumn(add,3);
+            header.Children.Add(manage);
+            header.Children.Add(add);
+            Action<bool> place = inline => {
+                Grid.SetRow(bindings,inline?0:1);
+                Grid.SetColumn(bindings,inline?1:0);
+                Grid.SetColumnSpan(bindings,inline?1:4);
+                bindings.Margin=inline ? new Thickness(3,0,3,0) : new Thickness(0,4,0,0);
+            };
+            place(false);
+            header.SizeChanged+=delegate(object sender,SizeChangedEventArgs e) {
+                if(e.WidthChanged) place(e.NewSize.Width>=244);
+            };
+            return header;
         }
 
         private static FrameworkElement GroupWelcome(bool selected)
@@ -106,6 +159,12 @@ namespace DailyWorkDesk
             items.Setters.Add(new Setter(Control.TemplateProperty,template));
             items.Setters.Add(new Setter(FrameworkElement.CursorProperty,Cursors.Hand));
             items.Setters.Add(new Setter(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Title")));
+            // A recycling list can retain the previous, wider extent after a rail resize.
+            // Bound each row to the visible viewport so its badge stays left of the scrollbar.
+            items.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Left));
+            items.Setters.Add(new Setter(FrameworkElement.WidthProperty,new System.Windows.Data.Binding("ActualWidth") {
+                RelativeSource=new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor,
+                    typeof(ScrollContentPresenter),1), FallbackValue=Double.NaN }));
             items.Setters.Add(new Setter(FrameworkElement.MinHeightProperty,33.0));
             items.Setters.Add(new Setter(FrameworkElement.MarginProperty,new Thickness(0,1,0,1)));
             items.Setters.Add(new Setter(Control.ForegroundProperty,CreateBrush(WorkspacePalette.Ink)));

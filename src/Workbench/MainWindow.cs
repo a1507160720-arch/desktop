@@ -39,6 +39,11 @@ namespace DailyWorkDesk
         private Button _addGroupWork;
         private StackPanel _workspaceChildren;
         private Button _workspaceToggle;
+        private Action<bool> _placeNavigation;
+        private bool GroupNavigationInHeader
+        {
+            get { return WorkspaceLayout.InHeader(_currentView == TaskGroupView, _workspaceChildren.Visibility == Visibility.Visible); }
+        }
         private Button[] _navButtons;
         private Button[] _redNavBadges;
         private Button[] _yellowNavBadges;
@@ -151,19 +156,19 @@ namespace DailyWorkDesk
         private void BuildShell()
         {
             Grid rootGrid = new Grid { Background = CreateBrush(WorkspacePalette.Surface) };
-            rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(204) });
-            rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rootGrid.ColumnDefinitions.Add(new ColumnDefinition());
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            rootGrid.RowDefinitions.Add(new RowDefinition());
 
-            Border sidebar = BuildSidebar();
-            Grid.SetColumn(sidebar, 0);
+            var rightPane = new DockPanel();
+            Grid.SetRow(rightPane, 1);
+            var sidebar = BuildSidebar(rightPane);
             rootGrid.Children.Add(sidebar);
-
-            DockPanel rightPane = new DockPanel();
-            rightPane.LastChildFill = true;
-
-            Border toolbar = BuildToolbar();
-            DockPanel.SetDock(toolbar, Dock.Top);
-            rightPane.Children.Add(toolbar);
+            var toolbar = BuildToolbar();
+            Grid.SetColumn(toolbar, 1);
+            rootGrid.Children.Add(toolbar);
+            SetWorkspaceExpanded(false);
 
             _bannerBorder = BuildBanner();
             DockPanel.SetDock(_bannerBorder, Dock.Top);
@@ -181,13 +186,12 @@ namespace DailyWorkDesk
                 HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
             rightPane.Children.Add(_contentHost);
 
-            Grid.SetColumn(rightPane, 1);
             rootGrid.Children.Add(rightPane);
 
             Content = rootGrid;
         }
 
-        private Border BuildSidebar()
+        private Border BuildSidebar(DockPanel content)
         {
             var side = new Border { Background = CreateBrush(WorkspacePalette.Rail), Padding = new Thickness(11,18,11,12) };
             var dock = new DockPanel();
@@ -216,9 +220,33 @@ namespace DailyWorkDesk
             DockPanel.SetDock(_workspaceChildren, Dock.Top);
             tools.Children.Add(_workspaceChildren);
             tools.Children.Add(BuildT3MonitorLauncher());
-            SetWorkspaceExpanded(false);
-            dock.Children.Add(new ScrollViewer { Content = tools, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+            var commands = new ScrollViewer { Content = tools, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            dock.Children.Add(commands);
+
+            // Keep both launchers and the composer in the same visual tree across layout changes.
+            _placeNavigation = inHeader => {
+                Grid.SetRowSpan(side, inHeader ? 1 : 2);
+                Grid.SetColumn(content, inHeader ? 0 : 1);
+                Grid.SetColumnSpan(content, inHeader ? 2 : 1);
+                _headerTitleText.Visibility = inHeader ? Visibility.Collapsed : Visibility.Visible;
+                side.Width = inHeader ? Double.NaN : WorkspaceLayout.RailWidth;
+                side.Background = CreateBrush(inHeader ? WorkspacePalette.Paper : WorkspacePalette.Rail);
+                side.BorderBrush = CreateBrush(WorkspacePalette.Line);
+                side.BorderThickness = new Thickness(0,0,0,inHeader ? 1 : 0);
+                side.Padding = inHeader ? new Thickness(12,6,0,6) : new Thickness(11,18,11,12);
+                DockPanel.SetDock(topBrand, inHeader ? Dock.Left : Dock.Top);
+                topBrand.Orientation = inHeader ? Orientation.Horizontal : Orientation.Vertical;
+                topBrand.Margin = inHeader ? new Thickness(0,0,12,0) : new Thickness(0,0,0,7);
+                topBrand.VerticalAlignment = VerticalAlignment.Center;
+                _taskGroupNav.Height = inHeader ? 38 : 45;
+                _taskGroupNav.Padding = new Thickness(7,0,inHeader ? 10 : 4,0);
+                _workspaceToggle.Height = inHeader ? 38 : 40;
+                _workspaceToggle.Background = inHeader ? CreateBrush(NavSelection) : Brushes.Transparent;
+                commands.VerticalScrollBarVisibility = inHeader ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+                commands.VerticalAlignment = inHeader ? VerticalAlignment.Center : VerticalAlignment.Stretch;
+                _monitorSidebar.PlaceLauncher(inHeader);
+            };
             side.Child = dock;
             return side;
         }
@@ -259,6 +287,7 @@ namespace DailyWorkDesk
             _workspaceToggle.ToolTip = action;
             AutomationProperties.SetName(_workspaceToggle, action);
             AutomationProperties.SetItemStatus(_workspaceToggle, expanded ? "已展开" : "已收起");
+            _placeNavigation(GroupNavigationInHeader);
             if (expanded) RefreshNavBadges();
         }
 
@@ -631,6 +660,7 @@ namespace DailyWorkDesk
             }
             if (viewIndex != 3) _followWorkId = null;
             if (viewIndex == TaskGroupView) _followReturnView = TaskGroupView;
+            bool returningToChat = viewIndex == TaskGroupView && _currentView != TaskGroupView;
             _currentView = viewIndex;
             _headerTitleText.Text = NavLabels[viewIndex];
             _addGroupWork.Visibility = viewIndex == TaskGroupView ? Visibility.Visible : Visibility.Collapsed;
@@ -648,8 +678,10 @@ namespace DailyWorkDesk
                 _navButtons[i].Foreground = active ? Brushes.White : CreateBrush(NavInk);
                 _navButtons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             }
-            if (_workspaceChildren.Visibility != Visibility.Visible && Array.IndexOf(SidebarViews, sidebarSelection) >= 0)
+            if (returningToChat) SetWorkspaceExpanded(false);
+            else if (_workspaceChildren.Visibility != Visibility.Visible && Array.IndexOf(SidebarViews, sidebarSelection) >= 0)
                 SetWorkspaceExpanded(true);
+            else _placeNavigation(GroupNavigationInHeader);
             AutomationProperties.SetItemStatus(_taskGroupNav, sidebarSelection == TaskGroupView ? "当前视图" : "");
             SetTaskGroupSelected(sidebarSelection == TaskGroupView);
 

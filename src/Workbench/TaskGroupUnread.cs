@@ -12,7 +12,8 @@ namespace DailyWorkDesk
         internal TaskGroupUnreadPickerRow(WorkEvent work) { Work = work; }
         public string WorkId { get { return Work.WorkId; } }
         public string Name { get { return Work.Title; } }
-        public string CountLabel { get { return unread == 0 ? "" : Format(unread) + " 未读"; } }
+        public string Badge { get { return unread == 0 ? "" : Format(unread); } }
+        public string CountLabel { get { return unread == 0 ? "" : Badge + " 未读"; } }
         public string Title { get { return unread == 0 ? Name : Name + "   ·   " + CountLabel; } }
         internal static string Format(int count) { return count > 99 ? "99+" : count.ToString(); }
         public event PropertyChangedEventHandler PropertyChanged;
@@ -54,7 +55,11 @@ namespace DailyWorkDesk
             if (unread == value) return;
             unread = value;
             var changed = PropertyChanged;
-            if (changed != null) { changed(this, new PropertyChangedEventArgs("Title")); changed(this, new PropertyChangedEventArgs("CountLabel")); }
+            if (changed != null) {
+                changed(this, new PropertyChangedEventArgs("Title"));
+                changed(this, new PropertyChangedEventArgs("CountLabel"));
+                changed(this, new PropertyChangedEventArgs("Badge"));
+            }
         }
     }
     internal sealed class TaskGroupUnread

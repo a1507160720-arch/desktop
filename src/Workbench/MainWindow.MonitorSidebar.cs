@@ -53,11 +53,26 @@ namespace DailyWorkDesk
                     surface.Height=Math.Min(640,owner.ActualHeight*.72);};
                 surface.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Escape){Close();Launcher.Focus();e.Handled=true;}};
                 Launcher.Click+=delegate{
-                    if(owner._currentView!=TaskGroupView)owner.SwitchView(TaskGroupView);
+                    if(owner._currentView!=TaskGroupView) {
+                        owner.SwitchView(TaskGroupView);
+                        owner.UpdateLayout();
+                    }
                     panel.IsOpen=true;
                 };
                 owner.Deactivated+=delegate{Close();};
                 Reset();
+            }
+            internal void PlaceLauncher(bool inHeader)
+            {
+                var placement = inHeader ? PlacementMode.Bottom : PlacementMode.Right;
+                if (panel.Placement != placement) Close();
+                panel.Placement = placement;
+                Launcher.Background = CreateBrush(inHeader ? WorkspacePalette.Surface : WorkspacePalette.Rail);
+                Launcher.BorderBrush = CreateBrush(inHeader ? WorkspacePalette.Line : WorkspacePalette.Rail);
+                Launcher.Foreground = CreateBrush(inHeader ? WorkspacePalette.Ink : NavInk);
+                Launcher.Height = inHeader ? 30 : Double.NaN;
+                Launcher.Margin = new Thickness(0,inHeader ? 0 : 5,0,0);
+                Launcher.Cursor = System.Windows.Input.Cursors.Hand;
             }
             internal void SetSettings(Button settings)
             {
