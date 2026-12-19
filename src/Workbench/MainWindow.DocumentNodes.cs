@@ -314,14 +314,21 @@ namespace DailyWorkDesk
             button.VerticalAlignment = VerticalAlignment.Top;
             return button;
         }
-        private static FrameworkElement BuildDocumentFileIcon(string name, bool webLink, out string type, out string color)
+        private static FrameworkElement BuildDocumentFileIcon(string name, bool webLink, out string type, out string color, bool galleryIcon = false)
         {
             var extension = webLink ? ".html" : FilePath.GetExtension(name).ToLowerInvariant();
             string pale, emblem, kind;
+            if (galleryIcon)
+            {
+                if (".svg .ico .heic .avif".Split(' ').Contains(extension)) extension = ".png";
+                else if (".zip .rar .7z .tar .gz .bz2 .xz .tgz".Split(' ').Contains(extension)) extension = "gallery-archive";
+                else if (".mp4 .mov .mkv .wav .mp3 .m4a .flac .webm".Split(' ').Contains(extension)) extension = "gallery-media";
+            }
+            var displayExtension = webLink ? ".html" : FilePath.GetExtension(name).ToLowerInvariant();
             switch (extension)
             {
                 case ".doc": case ".docx": case ".wps":
-                    color = "#245EAA"; pale = "#E8F2FF"; kind = "文字文档";
+                    color = galleryIcon ? "#B93847" : "#245EAA"; pale = galleryIcon ? "#FCEEF0" : "#E8F2FF"; kind = "文字文档";
                     emblem = "M 7,10 H 15 M 7,13 H 15 M 7,16 H 12"; break;
                 case ".xls": case ".xlsx": case ".et": case ".csv":
                     color = "#146848"; pale = "#E7F7EC"; kind = "表格";
@@ -336,8 +343,14 @@ namespace DailyWorkDesk
                     color = "#22566B"; pale = "#E9F5FB"; kind = "网页";
                     emblem = "M 9.2,11 L 6.5,13.5 L 9.2,16 M 12.8,11 L 15.5,13.5 L 12.8,16 M 11.7,10 L 10.3,17"; break;
                 case ".png": case ".jpg": case ".jpeg": case ".gif": case ".bmp": case ".tif": case ".tiff": case ".webp":
-                    color = "#146848"; pale = "#E7F7EC"; kind = "图片";
+                    color = galleryIcon ? "#1C57A1" : "#146848"; pale = galleryIcon ? "#E8F2FF" : "#E7F7EC"; kind = "图片";
                     emblem = "M 6,17 L 9,12 L 11,14 L 13,11 L 16,17 Z"; break;
+                case "gallery-archive":
+                    color = "#A4612F"; pale = "#FFF0E2"; kind = "压缩包";
+                    emblem = "M 11,5 H 12.5 M 11,8 H 12.5 M 11,11 H 12.5 M 11,14 H 12.5 M 10,17 H 13"; break;
+                case "gallery-media":
+                    color = "#7450A1"; pale = "#F3EEFE"; kind = "媒体";
+                    emblem = "M 9,10 L 15,13.5 L 9,17 Z"; break;
                 case ".md":
                     color = "#375481"; pale = "#EDF1FE"; kind = "Markdown";
                     emblem = "M 6.7,16.4 V 10.5 L 9.3,13.2 L 11.9,10.5 V 16.4 M 14.6,10.5 V 16.8 M 13.4,15.5 L 14.6,16.8 L 15.8,15.5"; break;
@@ -359,7 +372,7 @@ namespace DailyWorkDesk
                 Stroke = CreateBrush(color), StrokeThickness = 1.1, StrokeLineJoin = PenLineJoin.Round,
                 StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
             AutomationProperties.SetName(icon, kind + "矢量图标");
-            type = webLink ? kind : extension.TrimStart('.').ToUpperInvariant();
+            type = webLink ? kind : displayExtension.TrimStart('.').ToUpperInvariant();
             if (type.Length == 0) type = kind;
             return new Border { Width = 29, Height = 29, CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(3.5), Background = CreateBrush(pale), Child = icon };

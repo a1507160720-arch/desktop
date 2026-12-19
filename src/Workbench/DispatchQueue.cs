@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -46,6 +46,29 @@ namespace DailyWorkDesk
         internal string Name;
         internal string SourcePath;
         internal byte[] ImageBytes;
+        internal FileStream GroupSnapshot;
+        internal string PinnedDigest;
+
+        internal void CopyTo(Stream file)
+        {
+            if (PinnedDigest!=null && GroupSnapshot==null)
+                throw new InvalidDataException("知识附件尚未按所选版本核验。");
+            if (ImageBytes!=null) { file.Write(ImageBytes,0,ImageBytes.Length); return; }
+            if (GroupSnapshot!=null) {
+                lock (GroupSnapshot) {
+                    GroupSnapshot.Position=0;
+                    GroupSnapshot.CopyTo(file);
+                }
+                return;
+            }
+            using (var source=OpenSource(SourcePath)) {
+                long length=source.Length;
+                DateTime modified=File.GetLastWriteTimeUtc(SourcePath);
+                source.CopyTo(file);
+                if (file.Length!=length || source.Length!=length || File.GetLastWriteTimeUtc(SourcePath)!=modified)
+                    throw new IOException("「" + Name + "」在复制时发生变化。请在保存完成后重试。");
+            }
+        }
 
         internal static FileStream OpenSource(string path)
         {
@@ -60,11 +83,12 @@ namespace DailyWorkDesk
 
     internal sealed partial class DispatchQueue
     {
+        internal const int RequestBodyLimit = 4000;
         internal const string DotDestination = "Dot";
         internal static readonly string[] Destinations = { DotDestination, "Gemini", "DeepSeek", "Codex", WorkBuddyHistory.Provider };
         internal static readonly System.Collections.ObjectModel.ReadOnlyCollection<string> States =
             Array.AsReadOnly(new[] { "待转交", "已转交", "处理中", "待验收", "完成", "受阻", "已取消" });
-        private const string Pending = "待转交";
+        internal const string Pending = "待转交";
         // Older workers only claim the persisted pending state.
         private const string WorkBuddyVersionHolding = "受阻";
         private const string WorkBuddyDesignReviewHoldingReceipt = "等待支持设计复核的工作台投递。\n";
@@ -88,12 +112,13 @@ namespace DailyWorkDesk
             this.work = work;
             string directory = storageRoot ?? work.DirectoryPath;
             requests = new WorkStore(Path.Combine(directory, "requests"), Transitions.Keys.ToArray(),
-                preserveBody ? Coordination.AssistantBodyLimit : 4000, true, preserveBody);
+                preserveBody ? Coordination.AssistantBodyLimit : RequestBodyLimit, true, preserveBody);
             feedback = new WorkStore(Path.Combine(directory, "feedback"), new[] { "反馈" }, 4000);
         }
 
         internal string Revision() { return requests.Revision() + "|" + feedback.Revision(); }
         internal string RequestRevision() { return requests.Revision(); }
+        internal string FeedbackRevision() { return feedback.Revision(); }
 
         internal List<WorkEvent> ReadFeedback(string workId)
         {
@@ -303,7 +328,9 @@ namespace DailyWorkDesk
             {
                 var route = new Coordination(work).Route();
                 var binding = WorkBindings.WorkBuddyContact(route, workId);
-                if (!binding.Dedicated || binding.Target != target || WorkBindings.WorkBuddyId(target) == null)
+                var scoped = new RequestItem { Id = groupKey, WorkId = workId, Target = target, Destination = destination };
+                if (!new BotTargets(work,new Coordination(work)).Matches(scoped,binding.Dedicated ? binding.Target : null) ||
+                    WorkBindings.WorkBuddyId(target) == null)
                     throw new InvalidDataException("WorkBuddy 绑定已更新，请核对原对话后重试。");
                 bool withAttachments = attachments != null && attachments.Count > 0;
                 if (designReview && (withAttachments || !Coordination.HasWorkBuddyDesignReviewGrant(route, workId, target,
@@ -345,15 +372,7 @@ namespace DailyWorkDesk
                     string storedName = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + extension;
                     using (var file = new FileStream(Path.Combine(folder, storedName), FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        if (draft.ImageBytes != null) file.Write(draft.ImageBytes, 0, draft.ImageBytes.Length);
-                        else using (var source = RequestFileDraft.OpenSource(draft.SourcePath))
-                        {
-                            long length = source.Length;
-                            DateTime modified = File.GetLastWriteTimeUtc(draft.SourcePath);
-                            source.CopyTo(file);
-                            if (file.Length != length || source.Length != length || File.GetLastWriteTimeUtc(draft.SourcePath) != modified)
-                                throw new IOException("「" + draft.Name + "」在复制时发生变化。请在保存完成后重试。");
-                        }
+                        draft.CopyTo(file);
                         file.Flush(true);
                         entry.RequestAttachments.Add(new RequestAttachment { Name = draft.Name,
                             StorageKey = batch + "/" + storedName, Bytes = file.Length });
@@ -389,6 +408,29 @@ namespace DailyWorkDesk
                     return UpdateCore(id, state, receipt, null, false);
                 });
             return UpdateCore(id, state, receipt, geminiTarget, authorizeFiles);
+        }
+
+        // The CLI may start well after its claim. Hold both the membership and request locks
+        // from the last identity check through the pipe write, never while waiting for a reply.
+        internal bool TryWriteClaimedWorkBuddy(RequestItem expected, string claim, Func<RequestItem,bool> write)
+        {
+            if (expected == null || expected.Destination != WorkBuddyHistory.Provider ||
+                String.IsNullOrEmpty(claim) || expected.WorkBuddyClaim != claim || expected.State != "处理中") return false;
+            bool accepted = false;
+            WorkBots.WithBindingLock(() => {
+                accepted = WithDotTaskLock(expected.Id, () => {
+                    var live = Read().SingleOrDefault(r => r.Id == expected.Id);
+                    if (live == null || live.Destination != expected.Destination || live.WorkId != expected.WorkId ||
+                        live.Target != expected.Target || live.WorkBuddyClaim != claim || live.State != expected.State ||
+                        live.Receipt != expected.Receipt || live.UpdatedAt != expected.UpdatedAt || live.Body != expected.Body ||
+                        live.Delivered || live.WorkBuddyNativeQuestionId != null) return false;
+                    var coord = new Coordination(work);
+                    var primary = WorkBindings.WorkBuddyContact(coord.Route(),live.WorkId);
+                    if (!new BotTargets(work,coord).Matches(live,primary.Dedicated ? primary.Target : null)) return false;
+                    return write(live);
+                });
+            });
+            return accepted;
         }
 
         internal bool AdvanceWorkBuddy(RequestItem expected, string state, string receipt)

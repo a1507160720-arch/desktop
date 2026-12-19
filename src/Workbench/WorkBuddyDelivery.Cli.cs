@@ -38,7 +38,7 @@ namespace DailyWorkDesk
         // result can never skip auth injection on the next real delivery.
         private string ProbeStamp(WorkBuddyOptions options)
         {
-            string stamp = options.Stamp;
+            string stamp = new WorkBuddyOptions(options.Model,options.Permission).Stamp;
             try
             {
                 var runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
@@ -62,6 +62,7 @@ namespace DailyWorkDesk
                     verifiedUntil = probeAfter = DateTimeOffset.MinValue;
                 }
                 var now = DateTimeOffset.UtcNow;
+                if (QuotaHold(stamp) != null) return false;
                 if (now < verifiedUntil) return true;
                 if (now < probeAfter || probePending) return false;
                 probePending = true;
@@ -122,7 +123,13 @@ namespace DailyWorkDesk
                                     ok = false;
                                     WorkBuddyRuntime.Record(work.DirectoryPath, "probe_error", error.GetType().Name);
                                 }
-                                if (ok)
+                                if (!ok && proof != null && proof.Failure != null && proof.Failure.Limited && !proof.NeedsLogin)
+                                {
+                                    PauseQuota(stamp,proof.Failure);
+                                    probeAfter = DateTimeOffset.MinValue;
+                                    probeStatus = QuotaHold(stamp);
+                                }
+                                else if (ok)
                                 {
                                     verifiedUntil = DateTimeOffset.UtcNow.AddMinutes(valid);
                                     probeStatus = null;
@@ -159,9 +166,10 @@ namespace DailyWorkDesk
             WorkBuddyOptions options, CancellationToken stop)
         {
             var claimed = queue.Read().Single(entry => entry.Id == item.Id);
+            if (claimed.WorkBuddyClaim != id || claimed.State != "处理中" || claimed.WorkId != item.WorkId ||
+                claimed.Target != item.Target || claimed.Body != item.Body) return;
             bool trackSend = SharedConversation.IsWorkBuddyFlagAssignment(item);
-            if (trackSend && (claimed.WorkBuddyClaim != id ||
-                !queue.AdvanceWorkBuddy(claimed, "处理中", CliSendCheckpoint(id, false)))) return;
+            if (trackSend && !queue.AdvanceWorkBuddy(claimed, "处理中", CliSendCheckpoint(id, false))) return;
             if (trackSend) claimed = queue.Read().Single(entry => entry.Id == item.Id);
             string hold = AssignmentHold(claimed);
             if (hold != null)
@@ -170,15 +178,37 @@ namespace DailyWorkDesk
                 return;
             }
             string native = null;
-            Action reconcileReceipt = () => {
+            var account = ProbeStamp(options);
+            long seenLength = -1, seenStamp = -1;
+            Action<CliReply> reconcileReceipt = progress => {
                 // Cross-conversation observation runs on every tick, even after this message
                 // already has its native receipt. Otherwise the early return below would stop
                 // promoting other conversations for the whole time this CLI stays blocked.
                 ObserveWaitingCli(item);
-                if (native != null) return;
-                try { native = CheckNative(path, item.Target, folder, id); }
+                var file = new FileInfo(path);
+                if (!file.Exists || (seenLength == file.Length && seenStamp == file.LastWriteTimeUtc.Ticks)) return;
+                bool first = native == null;
+                try
+                {
+                    var logRows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target),folder);
+                    if (logRows == null) return;
+                    if (first) native = NativeForRequest(logRows,id);
+                    var issue = NativeFailure(logRows,native,id);
+                    if (issue != null) progress.Track(issue,true);
+                    if (native != null && options.CanSwitch)
+                    {
+                        var answer = logRows.LastOrDefault(r => MatchesAnswer(r,native,options,id));
+                        if (answer != null && WorkBuddyOptions.IsPaidFlash(answer.WorkBuddyEffectiveModel))
+                            progress.Progress(DateTimeOffset.UtcNow,true);
+                        else if (seenLength >= 0 && file.Length > seenLength && progress.Failure != null &&
+                            logRows.LastOrDefault(r => r.Author == "用户" && r.Id == native) == logRows.LastOrDefault(r => r.Author == "用户"))
+                            progress.Progress(DateTimeOffset.UtcNow,false);
+                    }
+                    seenLength = file.Length;
+                    seenStamp = file.LastWriteTimeUtc.Ticks;
+                }
                 catch (IOException) { return; }
-                if (native != null && queue.AdvanceWorkBuddy(claimed, "处理中", NativePrefix + native + DeliveredAwaitingReply))
+                if (first && native != null && queue.AdvanceWorkBuddy(claimed, "处理中", NativePrefix + native + DeliveredAwaitingReply))
                     claimed = queue.Read().Single(entry => entry.Id == item.Id);
             };
             bool textOnly = IsAutomaticAssignment(item) &&
@@ -253,17 +283,48 @@ namespace DailyWorkDesk
                 queue.AdvanceWorkBuddy(claimed, "受阻", hold + " 本次领取未发送。");
                 return;
             }
-            Func<bool> beginSend = null;
-            if (trackSend)
-                beginSend = () => {
-                    if (!queue.AdvanceWorkBuddy(claimed, "处理中", CliSendCheckpoint(id, true)))
-                        return false;
+            Func<Action,bool> guardedWrite = write => queue.TryWriteClaimedWorkBuddy(claimed,id,live => {
+                var owner = work.Read(WorkStore.Now.Date).Work.SingleOrDefault(w => w.WorkId == live.WorkId);
+                string log;
+                if (owner == null || stop.IsCancellationRequested) return false;
+                var session = history.OpenDeliverySession(owner,live,out log);
+                if (session == null || !WorkBuddyHistory.SameFolder(session.Directory,folder) ||
+                    !String.Equals(log,path,StringComparison.OrdinalIgnoreCase) || stop.IsCancellationRequested) return false;
+                var config = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+                if (WorkBuddyQueuePolicy.Expired(live,WorkStore.Now,config.QueueMinutes))
+                {
+                    queue.AdvanceWorkBuddy(live,"已取消",WorkBuddyQueuePolicy.ExpiredReceipt);
+                    return false;
+                }
+                var configured = WorkBuddyOptions.Read(work.DirectoryPath);
+                string reason;
+                var selected = AvailableRoute(configured,config,out reason);
+                if (!options.StillAuthorized(configured,config) || account != ProbeStamp(options) ||
+                    selected == null || selected.Stamp != options.Stamp) return false;
+                if (trackSend)
+                {
+                    if (!queue.AdvanceWorkBuddy(live, "处理中", CliSendCheckpoint(id, true))) return false;
                     claimed = queue.Read().Single(entry => entry.Id == item.Id);
-                    return true;
-                };
+                }
+                if (WorkBuddyQueuePolicy.Expired(claimed,WorkStore.Now,config.QueueMinutes))
+                {
+                    queue.AdvanceWorkBuddy(claimed,"已取消",WorkBuddyQueuePolicy.ExpiredReceipt);
+                    return false;
+                }
+                write();
+                return true;
+            });
             CliReply reply = Execute(node, cli, folder, WorkBindings.WorkBuddyId(item.Target), id, outbound, options, stop,
-                TimeSpan.FromMinutes(15), reconcileReceipt, images, textOnly: textOnly, beginSend: beginSend);
-            reconcileReceipt();
+                TimeSpan.FromMinutes(15), reconcileReceipt, images, textOnly: textOnly, guardedWrite: guardedWrite);
+            if (reply.Termination == "send_rejected")
+            {
+                queue.AdvanceWorkBuddy(claimed,"受阻","WorkBuddy 领取状态、成员或原对话已变化，本次未发送。");
+                return;
+            }
+            reconcileReceipt(reply);
+            if (reply.FreeLimit != null) PauseQuota(account,reply.FreeLimit);
+            if (reply.PaidObserved && reply.Failure != null && reply.Failure.Limited)
+                account = ProbeStamp(new WorkBuddyOptions(WorkBuddyOptions.PaidFlash, options.Permission));
             if (reply.NeedsLogin)
             {
                 lock (probeLock)
@@ -275,14 +336,23 @@ namespace DailyWorkDesk
 
             if (native == null)
             {
-                queue.AdvanceWorkBuddy(claimed, "受阻", UnknownPrefix + "，请核查原对话。" + reply.Diagnostic);
+                if (reply.Failure != null && reply.Failure.Limited)
+                    StopWaiting(claimed,null,reply.Failure,reply.Diagnostic,account);
+                else
+                    queue.AdvanceWorkBuddy(claimed, "受阻", UnknownPrefix + "，请核查原对话。" + reply.Diagnostic);
                 return;
             }
             var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), folder);
             // A visible model reply is the source of truth for delivery, not the CLI exit code.
             // A timed-out or killed CLI may still have completed the turn on the original page.
-            if (HasModelReply(rows, native, options, reply.Success))
-                queue.AdvanceWorkBuddy(claimed, "待验收", NativePrefix + native + "，" + options.ModelLabel + (reply.Success ? CliFinishedReceiptSuffix : " 回复已核对（CLI 终态未确认）。"));
+            var terminal = NativeFailure(rows,native,id) ?? reply.Failure;
+            if (NativeForRequest(rows,id) == native && HasModelReply(rows, native, options, reply.Success))
+            {
+                var label = ConfirmedLabel(rows,native,options);
+                queue.AdvanceWorkBuddy(claimed, "待验收", NativePrefix + native + "，" + label + (reply.Success ? CliFinishedReceiptSuffix : " 回复已核对（CLI 终态未确认）。"));
+            }
+            else if (terminal != null)
+                StopWaiting(claimed,native,terminal,reply.Diagnostic + CliReplyBaseline + ModelReplyBaseline(rows,native,options),account);
             else
             {
                 // A native receipt already proves the message reached the original conversation.
@@ -319,9 +389,12 @@ namespace DailyWorkDesk
 
         internal static bool HasModelReply(List<ConversationMessage> rows, string native, WorkBuddyOptions options, bool exactCliCompleted = false)
         {
-            return rows != null && rows.Any(row => row.QuestionId == native && row.Author == WorkBuddyHistory.Provider &&
-                (!row.WorkBuddyInterleavedReply || exactCliCompleted) &&
-                options.MatchesModel(row.WorkBuddyEffectiveModel));
+            if (rows == null || String.IsNullOrEmpty(native)) return false;
+            var user = rows.FirstOrDefault(r => r.Id == native && r.Author == "用户");
+            if (user != null && user.WorkBuddyFailure != null) return false;
+            string claim = user == null ? null : user.WorkBuddyRequestId;
+            if (options.PaidRouteAuthorized && (String.IsNullOrEmpty(claim) || NativeForRequest(rows,claim) != native)) return false;
+            return rows.Any(row => (!row.WorkBuddyInterleavedReply || exactCliCompleted) && MatchesAnswer(row,native,options,claim));
         }
 
         internal static WorkBuddyOptions ClaimOptions(string receipt, string legacyPermission)
@@ -396,6 +469,52 @@ namespace DailyWorkDesk
             internal int? ExitCode;
             internal string Termination = "not_started";
             internal bool StandardErrorSeen, ModelError, RateLimited, ConnectionError;
+            private readonly object state = new object();
+            internal volatile WorkBuddyFailure Failure, FreeLimit;
+            private long lastProgress, seenNativeError, paidAt;
+            internal bool PaidObserved { get { lock (state) return paidAt != 0; } }
+
+            internal void Track(WorkBuddyFailure issue, bool native = false)
+            {
+                if (issue == null) return;
+                lock (state)
+                {
+                    if (native && issue.Occurred.UtcTicks <= seenNativeError) return;
+                    if (native) seenNativeError = issue.Occurred.UtcTicks;
+                    if (issue.Limited && options.CanSwitch && (paidAt == 0 || issue.Occurred.UtcTicks <= paidAt) &&
+                        (FreeLimit == null || (!FreeLimit.ResetAt.HasValue && issue.ResetAt.HasValue))) FreeLimit = issue;
+                    if ((Finished && Succeeded) || (paidAt != 0 && issue.Occurred.UtcTicks <= paidAt)) return;
+                    if (Failure == null || (issue.Limited && (!Failure.Limited ||
+                        (!Failure.ResetAt.HasValue && issue.ResetAt.HasValue)))) Failure = issue;
+                    if (issue.Limited) RateLimited = true;
+                }
+            }
+
+            internal void Progress(DateTimeOffset now, bool paid, bool completed = false)
+            {
+                lock (state)
+                {
+                    lastProgress = now.UtcTicks;
+                    if (paid && options.CanSwitch && paidAt == 0) paidAt = now.UtcTicks;
+                    else if (!completed) return;
+                    // Keep the original quota evidence for the next turn, never use it
+                    // to stop the fallback turn after the paid model has taken over.
+                    Failure = null;
+                    RateLimited = ModelError = false;
+                }
+            }
+
+            internal bool StopForLimit(DateTimeOffset now, int waitSeconds)
+            {
+                lock (state)
+                {
+                    if (Failure == null || !Failure.Limited || (Finished && Succeeded)) return false;
+                    if (!options.CanSwitch || Finished || paidAt != 0) return true;
+                    long since = Math.Max(Failure.Occurred.UtcTicks, lastProgress);
+                    return now.UtcTicks - since >= TimeSpan.FromSeconds(waitSeconds).Ticks;
+                }
+            }
+
             private readonly WorkBuddyOptions options;
             internal CliReply(WorkBuddyOptions options) { this.options = options; }
             internal string Text;
@@ -421,6 +540,16 @@ namespace DailyWorkDesk
                 if (String.IsNullOrWhiteSpace(text)) return;
                 StandardErrorSeen = true;
                 ClassifyError(text);
+                ObservePrompt(text);
+            }
+
+            internal void ObservePrompt(string text)
+            {
+                var issue = WorkBuddyFailure.Diagnostic(text,DateTimeOffset.UtcNow);
+                if (issue == null) return;
+                // Do not grant a paid route on a bare number in progress logs.
+                if (issue.IsCreditPrompt || Regex.IsMatch(text,@"(?i)(?:rate.limit|too many requests|quota (exceeded|exhausted)|免费额度|使用量已超出|频率限制|HTTP\S*\s+429\b|额度已?用尽)"))
+                    Track(issue);
             }
 
             private void ClassifyError(string text)
@@ -436,25 +565,53 @@ namespace DailyWorkDesk
 
             internal void Observe(Dictionary<string, object> row, string session, string id)
             {
-                if (row == null || (session != null && TextValue(row, "session_id") != session)) return;
-                string type = TextValue(row, "type");
-                if (type == "system" && TextValue(row, "subtype") == "init")
-                    Configured = options.MatchesModel(TextValue(row, "model")) && options.MatchesPermission(TextValue(row, "permissionMode"));
-                if (TextValue(row, "_requestId") != id || (type != "assistant" && type != "result" && type != "error")) return;
-                ModelError |= type == "error" || Object.Equals(true, Field(row, "is_error")) || Field(row, "error") != null;
+                if (row == null) return;
+                string type = TextValue(row,"type"), scope = TextValue(row,"session_id"), request = TextValue(row,"_requestId");
+                if ((session != null && scope != null && scope != session) || (request != null && request != id)) return;
+                if (type == "system" && TextValue(row,"subtype") == "init" && (session == null || scope == session))
+                    Configured = options.MatchesModel(TextValue(row,"model")) && options.MatchesPermission(TextValue(row,"permissionMode"));
+                bool error = type == "error" || Object.Equals(true,Field(row,"is_error")) || Field(row,"error") != null;
+                var now = DateTimeOffset.UtcNow;
+                if (error || type == "control_request")
+                {
+                    var control = Field(row,"request") as Dictionary<string,object>;
+                    Track(WorkBuddyFailure.FromError(Field(row,"error"),now,false));
+                    Track(WorkBuddyFailure.FromError(row,now,false));
+                    Track(WorkBuddyFailure.Diagnostic(TextValue(row,"result") ?? TextValue(control,"message") ??
+                        TextValue(control,"prompt") ?? TextValue(row,"prompt"),now));
+                }
+                if (request != id || (session != null && scope != session)) return;
+                var message = Field(row,"message") as Dictionary<string, object>;
+                if (!error && (type == "assistant" || type == "stream_event" || type == "tool_progress" ||
+                    type == "tool_result" || (type == "system" && TextValue(row,"subtype") == "model_switch")))
+                    Progress(now,WorkBuddyOptions.IsPaidFlash(TextValue(message,"model") ?? TextValue(row,"model")));
+                if (type != "assistant" && type != "result" && type != "error") return;
+                ModelError |= error;
                 if (type == "result")
                 {
                     string result = TextValue(row, "result");
                     Text = result ?? Text;
-                    Finished = true;
-                    Succeeded = Object.Equals(false, Field(row, "is_error"));
+                    lock (state)
+                    {
+                        Succeeded = !error && Object.Equals(false,Field(row,"is_error"));
+                        Finished = true;
+                        if (Succeeded) Progress(now,WorkBuddyOptions.IsPaidFlash(TextValue(row,"model")),true);
+                    }
                 }
-                var message = Field(row, "message") as Dictionary<string, object>;
                 var content = Field(message, "content") as System.Collections.IEnumerable;
-                if (content != null)
-                    foreach (var part in content.OfType<Dictionary<string, object>>())
-                        ClassifyError(TextValue(part, "text"));
-                ClassifyError(Text);
+                if (error)
+                {
+                    if (content != null)
+                        foreach (var part in content.OfType<Dictionary<string, object>>())
+                        {
+                            var detail = TextValue(part,"text");
+                            ClassifyError(detail);
+                            Track(WorkBuddyFailure.Diagnostic(detail,now));
+                        }
+                    ClassifyError(Text);
+                    if (type == "result" && !NeedsLogin && !ConnectionError)
+                        Track(WorkBuddyFailure.Diagnostic(Text,now,true));
+                }
             }
 
             private static bool LoginRequired(string text)
@@ -488,8 +645,8 @@ namespace DailyWorkDesk
         }
 
         private CliReply Execute(string node, string cli, string folder, string session, string id, string body,
-            WorkBuddyOptions options, CancellationToken stop, TimeSpan timeout, Action observeNative = null,
-            IList<Dictionary<string, object>> images = null, bool textOnly = false, Func<bool> beginSend = null)
+            WorkBuddyOptions options, CancellationToken stop, TimeSpan timeout, Action<CliReply> observeNative = null,
+            IList<Dictionary<string, object>> images = null, bool textOnly = false, Func<Action,bool> guardedWrite = null)
         {
             var result = new CliReply(options);
             if (stop.IsCancellationRequested) { result.Termination = "cancelled"; return result; }
@@ -497,7 +654,7 @@ namespace DailyWorkDesk
             if (textOnly) scope += " --tools \"\" --strict-mcp-config --no-plugin-management --max-turns 1" +
                 " --settings \"{\\\"disableAllHooks\\\":true}\"";
             var start = new ProcessStartInfo(node, "\"" + cli + "\" --print --input-format stream-json --output-format stream-json" +
-                " --verbose --model " + options.Model + " --permission-mode " + options.CliPermission + " " + scope) {
+                " --verbose " + options.ModelArguments(session != null) + " --permission-mode " + options.CliPermission + " " + scope) {
                 WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
@@ -521,10 +678,9 @@ namespace DailyWorkDesk
             var json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
             using (var process = new Process { StartInfo = start })
             {
-                process.ErrorDataReceived += (sender, line) => result.ObserveError(line.Data);
-                process.OutputDataReceived += (sender, line) => {
-                    string text = line.Data;
-                    if (String.IsNullOrEmpty(text) || text.Length > json.MaxJsonLength || text[0] != '{') return;
+                Action<string> output = text => {
+                    if (String.IsNullOrEmpty(text) || text.Length > json.MaxJsonLength) return;
+                    if (text[0] != '{') { result.ObservePrompt(text); return; }
                     Dictionary<string, object> row;
                     try { row = json.Deserialize<Dictionary<string, object>>(text); }
                     catch (ArgumentException) { return; }
@@ -537,28 +693,33 @@ namespace DailyWorkDesk
                 }
                 catch (Win32Exception) { result.Termination = "start_failed"; return result; }
                 result.Termination = "running";
+                var stderr = ReadFrames(process.StandardError,result.ObserveError,result.ObservePrompt,json.MaxJsonLength);
+                var stdout = ReadFrames(process.StandardOutput,output,result.ObservePrompt,json.MaxJsonLength);
                 try
                 {
-                    process.BeginErrorReadLine();
-                    process.BeginOutputReadLine();
                     var payload = Encoding.UTF8.GetBytes(json.Serialize(input) + "\n");
                     // Persist the send boundary before writing any part of the user message.
-                    if (stop.IsCancellationRequested || (beginSend != null && !beginSend()))
+                    Action write = () => process.StandardInput.BaseStream.Write(payload,0,payload.Length);
+                    if (stop.IsCancellationRequested || (guardedWrite != null && !guardedWrite(write)))
                     {
                         result.Termination = stop.IsCancellationRequested ? "cancelled" : "send_rejected";
                         return result;
                     }
-                    process.StandardInput.BaseStream.Write(payload, 0, payload.Length);
+                    if (guardedWrite == null) write();
                     process.StandardInput.Close();
                     var timer = Stopwatch.StartNew();
                     long nextObservation = 0;
                     while (!process.WaitForExit(200) && !stop.IsCancellationRequested && timer.Elapsed < timeout)
                     {
-                        if (observeNative == null || timer.ElapsedMilliseconds < nextObservation) continue;
-                        nextObservation = timer.ElapsedMilliseconds + 2000;
-                        observeNative();
+                        if (observeNative != null && timer.ElapsedMilliseconds >= nextObservation)
+                        {
+                            nextObservation = timer.ElapsedMilliseconds + 2000;
+                            observeNative(result);
+                        }
+                        if (result.StopForLimit(DateTimeOffset.UtcNow,runtime.FallbackSeconds)) break;
                     }
-                    result.Termination = process.HasExited ? "exited" : stop.IsCancellationRequested ? "cancelled" : "time_limit";
+                    result.Termination = process.HasExited ? "exited" : stop.IsCancellationRequested ? "cancelled" :
+                        result.StopForLimit(DateTimeOffset.UtcNow,runtime.FallbackSeconds) ? "quota_stop" : "time_limit";
                 }
                 catch (IOException) { result.Termination = "io_error"; }
                 finally
@@ -569,12 +730,48 @@ namespace DailyWorkDesk
                     }
                     if (process.WaitForExit(2500))
                     {
-                        process.WaitForExit();
+                        Task.WaitAll(new[] {stdout,stderr},2500);
                         result.ExitCode = process.ExitCode;
                     }
                 }
                 return result;
             }
+        }
+
+        // Some interactive billing prompts have no line terminator. Inspect bounded plain
+        // fragments immediately, while decoding structured frames only after the entire line.
+        internal static async Task ReadFrames(StreamReader input, Action<string> line, Action<string> prompt, int limit)
+        {
+            var chars = new char[4096];
+            var buffer = new StringBuilder();
+            bool overflow = false;
+            try
+            {
+                int count;
+                while ((count = await input.ReadAsync(chars,0,chars.Length).ConfigureAwait(false)) > 0)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        char c = chars[i];
+                        if (c == '\n' || c == '\r')
+                        {
+                            if (!overflow && buffer.Length > 0) line(buffer.ToString().TrimStart());
+                            buffer.Clear();
+                            overflow = false;
+                        }
+                        else if (buffer.Length < limit) buffer.Append(c);
+                        else overflow = true;
+                    }
+                    if (!overflow && buffer.Length > 0 && buffer.Length <= 8192)
+                    {
+                        string fragment = buffer.ToString().TrimStart();
+                        if (!fragment.StartsWith("{",StringComparison.Ordinal)) prompt(fragment);
+                    }
+                }
+                if (!overflow && buffer.Length > 0) line(buffer.ToString().TrimStart());
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
         }
 
         private static object Field(Dictionary<string, object> bag, string key)
@@ -586,4 +783,3 @@ namespace DailyWorkDesk
         private static string TextValue(Dictionary<string, object> bag, string key) { return Field(bag, key) as string; }
     }
 }
-

@@ -47,7 +47,7 @@ namespace DailyWorkDesk
             if (item.State != "受阻") throw new InvalidDataException("原请求不是回复中断状态。");
             var owner = work.Read(WorkStore.Now.Date).Work.Single(row => row.WorkId == workId);
             string path;
-            var session = delivery.history.OpenDeliverySession(owner, item.Target, out path);
+            var session = delivery.history.OpenDeliverySession(owner, item, out path);
             if (session == null || session.Status != "completed")
                 throw new InvalidDataException("原对话尚未完成回复。");
             var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);

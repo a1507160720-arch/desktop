@@ -27,9 +27,9 @@ namespace DailyWorkDesk
             label.Children.Add(new TextBlock { Text = "Dot", VerticalAlignment = VerticalAlignment.Center });
             var button = new Button {
                 Content = label, Template = template, Tag = false, Height = 38,
-                Cursor = Cursors.Hand, FontSize = 13.5, Padding = new Thickness(12, 0, 12, 0),
-                Margin = new Thickness(0, 0, 0, 6), HorizontalContentAlignment = HorizontalAlignment.Left,
-                VerticalContentAlignment = VerticalAlignment.Center, Background = Brushes.Transparent, Foreground = CreateBrush("#CBD5E1")
+                Cursor = Cursors.Hand, FontSize = 13.5, Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(0, 0, 0, 2), HorizontalContentAlignment = HorizontalAlignment.Left,
+                VerticalContentAlignment = VerticalAlignment.Center, Background = Brushes.Transparent, Foreground = CreateBrush(NavInk)
             };
             AutomationProperties.SetName(button, "Dot");
             button.ToolTip = "打开内置 Dot 对话";
@@ -41,8 +41,8 @@ namespace DailyWorkDesk
         {
             if (_dotChatNavigation == null) return;
             _dotChatNavigation.Tag = active;
-            _dotChatNavigation.Background = active ? CreateBrush("#2563EB") : Brushes.Transparent;
-            _dotChatNavigation.Foreground = active ? Brushes.White : CreateBrush("#CBD5E1");
+            _dotChatNavigation.Background = active ? CreateBrush(NavSelection) : Brushes.Transparent;
+            _dotChatNavigation.Foreground = active ? Brushes.White : CreateBrush(NavInk);
             _dotChatNavigation.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             AutomationProperties.SetItemStatus(_dotChatNavigation, active ? "当前视图" : "");
         }

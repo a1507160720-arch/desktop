@@ -89,7 +89,7 @@ namespace DailyWorkDesk
             bool direct = IsDirect(item);
             bool selectedGemini = provider == "Gemini" && ModelSettings.Read(work.DirectoryPath).GeminiSelection() != null;
             bool trackedWebSend = direct || SharedConversation.IsShared(item.SharedWorkContext) || selectedGemini;
-            if (trackedWebSend && (item.Target == null || item.Target != BoundDiscussionTarget(item.WorkId)))
+            if (trackedWebSend && (item.Target == null || !MatchesBinding(item)))
                 throw new InvalidDataException("该请求的原对话绑定已变化，请重新核对。");
             bool shareAttachments = item.Target != null && item.AttachmentShareUrl == item.Target && SendFiles(item).Count > 0;
             item.SharedWorkContext = null;
@@ -154,6 +154,11 @@ namespace DailyWorkDesk
         private static List<RequestAttachment> SendFiles(RequestItem item)
         {
             return LegacyShared(item) ? new List<RequestAttachment>() : item.Attachments;
+        }
+
+        private bool MatchesBinding(RequestItem item)
+        {
+            return item.Destination == provider && new SharedConversation(work,coordination,dispatch).CurrentRequestTarget(item);
         }
 
         private string BoundDiscussionTarget(string workId)
@@ -236,20 +241,25 @@ namespace DailyWorkDesk
 
         private bool UserSendHasPriority(IEnumerable<RequestItem> rows)
         {
-            var recentCutoff = WorkStore.Now.AddMinutes(-ModelSettings.Read(work.DirectoryPath).GeminiRecoveryInterval);
+            var settings = ModelSettings.Read(work.DirectoryPath);
+            var recentCutoff = WorkStore.Now.AddMinutes(-settings.GeminiRecoveryInterval);
             return rows.Any(item => (IsDirect(item) && item.State == "待转交" && !DirectDeadlinePassed(item)) ||
                  (IsDirectPending(item) && IsDirectAwaitingSend(item) && !DirectDeadlinePassed(item)) ||
-                 HasUnconfirmedDirectAttemptSince(item, recentCutoff));
+                 (!settings.SendCurrentOnly && HasUnconfirmedDirectAttemptSince(item, recentCutoff)));
         }
 
-        internal GeminiQueueSnapshot ReadGeminiQueue(string workId)
+        internal GeminiQueueSnapshot ReadGeminiQueue(string workId, string selected = null)
         {
             var conversation = new SharedConversation(work, coordination, dispatch);
             conversation.Work(workId);
             var state = conversation.GeminiFirstState(workId);
-            var target = conversation.GeminiFirstBoundUrlForSettings(workId);
+            var primary = conversation.GeminiFirstBoundUrlForSettings(workId);
+            var target = selected ?? primary;
+            if (selected != null && !conversation.BoundTo(workId,"Gemini",target))
+                throw new InvalidDataException("选定的 Gemini 对话已换绑。");
             var now = WorkStore.Now;
-            var requests = dispatch.Read().Where(r => r.WorkId == workId && r.Destination == "Gemini")
+            var requests = dispatch.Read().Where(r => r.WorkId == workId && r.Destination == "Gemini" &&
+                (selected != null ? r.Target == selected : r.Target == primary || !conversation.BotRoutes.HasPointer(r.Id)))
                 .OrderByDescending(EnqueuedAt).ToList();
             var active = conversation.ActiveGeminiPreparation(workId, target, state, requests);
             var progress = conversation.GeminiSendProgressHistory(workId).Where(row => row.Target == target)
@@ -307,10 +317,10 @@ namespace DailyWorkDesk
                         row.State = "已过期";
                         row.Reason = DirectExpired;
                     }
-                    else if (target == null || target != request.Target || (LegacyShared(request) && String.IsNullOrWhiteSpace(request.Body)))
+                    else if (target == null || target != request.Target || !MatchesBinding(request) || (LegacyShared(request) && String.IsNullOrWhiteSpace(request.Body)))
                     {
                         row.State = "受阻";
-                        row.Reason = target == null || target != request.Target ? "绑定原对话不匹配" : LegacyAttachmentOnly;
+                        row.Reason = target == null || target != request.Target || !MatchesBinding(request) ? "绑定原对话不匹配" : LegacyAttachmentOnly;
                     }
                     else
                     {
@@ -336,7 +346,7 @@ namespace DailyWorkDesk
                     row.Reason = request.Receipt;
                 other.Add(row);
             }
-            foreach (var reply in state.SidecarReplies.AsEnumerable().Reverse())
+            foreach (var reply in state.SidecarReplies.Where(r => target == primary).Reverse())
             {
                 DateTimeOffset deadline;
                 bool hasDeadline = SharedConversation.TryGeminiSidecarDeadline(reply, out deadline);
@@ -427,7 +437,7 @@ namespace DailyWorkDesk
 
         internal bool CanPrepareDirect(RequestItem item)
         {
-            return IsDirectPending(item) && IsDirectAwaitingSend(item) && !DirectDeadlinePassed(item);
+            return IsDirectPending(item) && IsDirectAwaitingSend(item) && !DirectDeadlinePassed(item) && MatchesBinding(item);
         }
 
         internal bool CanStartDirect(RequestItem item, IEnumerable<RequestItem> rows)
@@ -438,7 +448,8 @@ namespace DailyWorkDesk
         internal bool CanReplaceDirectDraft(string id)
         {
             var item = Find(id);
-            if (!IsDirect(item) || !CanPrepareDirect(item) || item.Target != BoundDiscussionTarget(item.WorkId))
+            if (!(IsDirect(item) || ModelSettings.Read(work.DirectoryPath).SendCurrentOnly && SharedConversation.IsShared(item.SharedWorkContext)) ||
+                !CanPrepareDirect(item) || !MatchesBinding(item))
                 return false;
             var rows = dispatch.Read();
             var active = new SharedConversation(work, coordination, dispatch)
@@ -479,7 +490,12 @@ namespace DailyWorkDesk
 
         private string ClaimPath(string id)
         {
-            return Path.Combine(work.DirectoryPath, "shared-conversations", "web-send-claims", provider + "-" + id + ".claimed");
+            return ClaimPath(work.DirectoryPath,provider,id);
+        }
+
+        internal static string ClaimPath(string directory, string provider, string id)
+        {
+            return Path.Combine(directory, "shared-conversations", "web-send-claims", provider + "-" + id + ".claimed");
         }
 
         private string[] ReadClaim(string id)
@@ -548,11 +564,13 @@ namespace DailyWorkDesk
                     return new { Allowed = false, Expired = true };
                 var files = SendFiles(request);
                 bool allowed = request.State == "处理中" && request.Target != null &&
-                    request.Target == BoundDiscussionTarget(request.WorkId) &&
+                    MatchesBinding(request) &&
                     (IsDirect(request) || SharedConversation.IsShared(request.SharedWorkContext) ||
                         (provider == "Gemini" && ModelSettings.Read(work.DirectoryPath).GeminiSelection() != null)) &&
                     (!String.IsNullOrWhiteSpace(request.Body) || files.Count > 0);
-                if (anchor != null && (!IsDirectPending(request) || !Regex.IsMatch(anchor, @"\A用户:[0-9A-Fa-f]{8,64}\z"))) allowed = false;
+                bool currentOnly = SharedConversation.IsGeminiAttemptBoundary(anchor, attempt);
+                if (anchor != null && (!IsDirectPending(request) ||
+                    !(SharedConversation.IsGeminiUserNativeId(anchor) || currentOnly))) allowed = false;
                 if (anchor == null && IsDirectPending(request)) allowed = false;
                 if (previewImageFlags != null && (anchor == null || previewImageFlags.Length != files.Count ||
                     previewImageFlags.Any(c => c != '0' && c != '1'))) allowed = false;
@@ -572,6 +590,8 @@ namespace DailyWorkDesk
                     var rows = dispatch.Read();
                     var active = new SharedConversation(work, coordination, dispatch)
                         .ActiveGeminiPreparation(request.WorkId, request.Target, requests: rows);
+                    if (currentOnly && (active == null || !ModelSettings.Read(work.DirectoryPath).SendCurrentOnly))
+                        return new { Allowed = false, Expired = false };
                     if (active != null ? !active.Matches("direct", id) : HasNewerUserSend(request, rows))
                         return new { Allowed = false, Expired = false };
                 }
@@ -626,7 +646,7 @@ namespace DailyWorkDesk
                 var item = Find(id);
                 string marker = ClaimPath(id);
                 if (item.State != "处理中" || item.Receipt != DirectQueue ||
-                    item.Target != BoundDiscussionTarget(item.WorkId) || !File.Exists(marker)) return false;
+                    !MatchesBinding(item) || !File.Exists(marker)) return false;
                 var claim = ReadClaim(id);
                 if (claim.ElementAtOrDefault(3) != attempt || claim.Length > 5) return false;
                 File.Delete(marker);
@@ -641,7 +661,7 @@ namespace DailyWorkDesk
                 var current = Find(id);
                 string marker = ClaimPath(id);
                 if (provider != "Gemini" || current.WorkId != workId || !IsDirectPending(current) ||
-                    current.Target != BoundDiscussionTarget(workId) || !File.Exists(marker)) return false;
+                    !MatchesBinding(current) || !File.Exists(marker)) return false;
                 var claim = ReadClaim(id);
                 if (claim.ElementAtOrDefault(3) != attempt || claim[0] == nativeId) return false;
                 var recorded = claim.ElementAtOrDefault(5);
@@ -664,25 +684,35 @@ namespace DailyWorkDesk
             finally { if (File.Exists(stage)) File.Delete(stage); }
         }
 
-        internal bool ReconcileDirectClickReceipt(string workId, string id, string nativeId)
+        internal string DirectReceiptTarget(string workId, string id)
+        {
+            var item = Find(id);
+            if (provider != "Gemini" || item.WorkId != workId || item.Target == null || !MatchesBinding(item) ||
+                (!IsDirectPending(item) && item.GeminiQuestionReceipt == null))
+                throw new InvalidDataException("未找到与本工作和本次工单一致的 Gemini 对话。");
+            return item.Target;
+        }
+
+        internal bool ReconcileDirectClickReceipt(string workId, string id, string nativeId, string leasedTarget)
         {
             if (!SharedConversation.IsGeminiUserNativeId(nativeId)) return false;
             return Coordination.WithTicketLock(id, () => {
                 var item = Find(id);
                 if (provider != "Gemini" || item.WorkId != workId || item.Target == null ||
-                    item.Target != BoundDiscussionTarget(workId)) return false;
+                    item.Target != leasedTarget || !MatchesBinding(item)) return false;
                 if (item.GeminiQuestionReceipt != null) return item.GeminiQuestionReceipt == nativeId;
                 if (!IsDirectPending(item)) return false;
                 var claim = ReadClaim(id);
                 var anchor = claim.FirstOrDefault();
-                if (!SharedConversation.IsGeminiUserNativeId(anchor) ||
-                    (claim.Length > 5 && claim[5] != nativeId)) return false;
+                bool currentOnly = SharedConversation.IsGeminiAttemptBoundary(anchor, claim.ElementAtOrDefault(3));
+                if (currentOnly ? claim.ElementAtOrDefault(5) != nativeId :
+                    !SharedConversation.IsGeminiUserNativeId(anchor) || (claim.Length > 5 && claim[5] != nativeId)) return false;
                 var chat = new SharedConversation(work, coordination, dispatch);
                 var mode = chat.GeminiFirstState(workId);
                 if (mode.GeminiUrl == item.Target && mode.SidecarReplies.Any(r => r.NativeId == nativeId || r.ClickNativeId == nativeId))
                     return false;
-                var sent = chat.ReadGeminiTurnAfterAnchor(workId, item.Target,
-                    SharedConversation.NativeId("Gemini", item.Target, anchor), nativeId);
+                var sent = currentOnly ? chat.ReadGeminiAttemptTurn(workId, item.Target, nativeId, item.Body) :
+                    chat.ReadGeminiTurnAfterAnchor(workId, item.Target, SharedConversation.NativeId("Gemini", item.Target, anchor), nativeId);
                 var files = LegacyShared(item) && claim.ElementAtOrDefault(2) != "body-only" ? item.Attachments : SendFiles(item);
                 if (sent == null || (files.Count > 0 && item.AttachmentShareUrl != item.Target) ||
                     !SharedConversation.GeminiReceiptAttachmentsMatch(files.Select(file => file.Name).ToArray(),
@@ -708,7 +738,7 @@ namespace DailyWorkDesk
                 var item = Find(id);
                 if (item.GeminiQuestionReceipt == nativeId) return item;
                 if (item.GeminiQuestionReceipt != null || !IsDirectPending(item) ||
-                    item.Target != BoundDiscussionTarget(item.WorkId)) return null;
+                    !MatchesBinding(item)) return null;
                 if (ReadClaim(id).ElementAtOrDefault(5) != nativeId) return null;
                 if (dispatch.Read().Any(other => other.Id != id && other.Destination == "Gemini" &&
                     other.Target == item.Target && other.GeminiQuestionReceipt == nativeId)) return null;
@@ -724,21 +754,21 @@ namespace DailyWorkDesk
                 bool direct = IsDirect(item);
                 bool waitingForRelay = direct && item.State == "处理中" && item.Receipt == CodexQueuedNotice;
                 if (item.State != "待转交" && !waitingForRelay) return item;
-                string target = RequireTarget(item.WorkId);
+                string target = item.Target != null && MatchesBinding(item) ? item.Target : RequireTarget(item.WorkId);
                 if (item.Target != null && item.Target != target)
                     throw new InvalidDataException("绑定对话已变化，原请求保留供核对。");
                 var conversation = new SharedConversation(work, coordination, dispatch);
-                bool dedicated = provider == "Gemini" && target == conversation.GeminiFirstBoundUrlForSettings(item.WorkId);
+                bool dedicated = provider == "Gemini" && conversation.BoundTo(item.WorkId,provider,target);
                 if (waitingForRelay && (!dedicated || File.Exists(ClaimPath(id)))) return item;
-                if (direct && target != conversation.GeminiDiscussionTarget(item.WorkId))
+                if (direct && !MatchesBinding(item))
                     throw new InvalidDataException("Gemini 原对话绑定已变化。");
                 bool shared = SharedConversation.IsShared(item.SharedWorkContext);
-                if (shared && target != BoundDiscussionTarget(item.WorkId))
+                if (shared && !MatchesBinding(item))
                     throw new InvalidDataException("原对话绑定已变化。");
                 if (LegacyShared(item) && String.IsNullOrWhiteSpace(item.Body))
                     return dispatch.Update(id, "受阻", LegacyAttachmentOnly);
                 bool deepSeek = provider == "DeepSeek";
-                if (deepSeek && target != BoundDiscussionTarget(item.WorkId))
+                if (deepSeek && !MatchesBinding(item))
                     return dispatch.Update(id, "受阻", "DeepSeek 独立原对话尚未绑定，未发送。");
                 bool sharedGemini = dedicated && shared;
                 if (deepSeek || (direct && dedicated) || sharedGemini)

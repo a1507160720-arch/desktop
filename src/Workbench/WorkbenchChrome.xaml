@@ -1,7 +1,7 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <SolidColorBrush x:Key="ControlOutline" Color="#D5DFEB" />
-    <SolidColorBrush x:Key="ControlFocus" Color="#4D75BE" />
+    <SolidColorBrush x:Key="ControlOutline" Color="#D9DDE8" />
+    <SolidColorBrush x:Key="ControlFocus" Color="#694FCB" />
     <SolidColorBrush x:Key="ControlInk" Color="#17263D" />
     <CornerRadius x:Key="ControlCorners">8</CornerRadius>
 
@@ -93,7 +93,8 @@
                 <ControlTemplate TargetType="TextBox">
                     <Border x:Name="Field" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="{StaticResource ControlCorners}"
-                            Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+                            SnapsToDevicePixels="True">
+                        <!-- TextBoxBase already applies Padding to its content host. -->
                         <ScrollViewer x:Name="PART_ContentHost" Focusable="False" />
                     </Border>
                     <ControlTemplate.Triggers>

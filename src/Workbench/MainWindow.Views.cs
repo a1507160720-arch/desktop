@@ -171,7 +171,7 @@ namespace DailyWorkDesk
             var cancel = MakeActionButton("取消", "#FFFFFF", "#334155", "#CBD5E1");
             cancel.IsCancel = true;
             cancel.Margin = new Thickness(0, 0, 8, 0);
-            var add = MakeActionButton("添加工作", "#2563EB", "#FFFFFF", "#2563EB");
+            var add = MakeActionButton("添加工作", WorkspacePalette.Accent, "#FFFFFF", WorkspacePalette.Accent);
             add.IsDefault = true;
             add.IsEnabled = false;
             actions.Children.Add(cancel);
@@ -209,6 +209,7 @@ namespace DailyWorkDesk
             };
 
             if (dialog.ShowDialog() != true || created == null) return;
+            if (_currentView == TaskGroupView) _groupInitialWorkId = created.WorkId;
             RefreshView();
             ShowBanner("已添加「" + created.Title + "」，正在准备对话绑定。", false);
             await RequestNewWorkSetup(created.WorkId, false);
@@ -233,7 +234,7 @@ namespace DailyWorkDesk
         private UIElement BuildWorkListActionBar(List<WorkEvent> workList, bool groupByStatus, string project)
         {
             WrapPanel bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-            Button summaryButton = MakeActionButton("查看筛选摘要", "#FFFFFF", "#1D4ED8", "#BFDBFE");
+            Button summaryButton = MakeActionButton("查看筛选摘要", "#FFFFFF", WorkspacePalette.AccentText, WorkspacePalette.Line);
             summaryButton.Margin = new Thickness(0, 0, 16, 0);
             summaryButton.IsEnabled = workList.Count > 0;
             summaryButton.Click += delegate
@@ -295,7 +296,7 @@ namespace DailyWorkDesk
             bar.Margin = new Thickness(0);
             actions.Children.Add(bar);
 
-            var add = MakeActionButton("＋ 添加工作", "#2563EB", "#FFFFFF", "#2563EB");
+            var add = MakeActionButton("＋ 添加工作", WorkspacePalette.Accent, "#FFFFFF", WorkspacePalette.Accent);
             add.Height = 32;
             add.Padding = new Thickness(14, 0, 14, 0);
             add.Margin = new Thickness(12, 0, 9, 0);

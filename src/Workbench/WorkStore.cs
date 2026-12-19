@@ -459,7 +459,9 @@ namespace DailyWorkDesk
                 {
                     if (!requestLog || assignmentKey != null || draft.WorkId != null ||
                         !Regex.IsMatch(groupKey, @"\Awork-[0-9a-f]{32}\z") ||
-                        !(new[] {"Dot", "WorkBuddy", "Gemini", "DeepSeek"}).Contains(draft.Project))
+                        (!(new[] {"Dot", "WorkBuddy", "Gemini", "DeepSeek"}).Contains(draft.Project) &&
+                         !(draft.Project=="Codex" && (GroupMonitorPolicy.IsRequest(draft.Source,groupKey,draft.SharedWorkContext) ||
+                           FlowCodexRoute.IsRequest(draft.Source,groupKey,draft.SharedWorkContext)))))
                         throw new InvalidDataException("无效的群聊请求编号。");
                     var existing = rows.FirstOrDefault(row => row.WorkId == groupKey);
                     if (existing != null)
@@ -468,7 +470,8 @@ namespace DailyWorkDesk
                             (draft.RequestAttachments != null && draft.RequestAttachments.Count != 0))
                             throw new InvalidDataException("附件投递已登记。请核对原记录，不重复发送。");
                         if (existing.Project != draft.Project || existing.Source != draft.Source ||
-                            existing.Next != draft.Next || existing.Note != draft.Note)
+                            existing.Next != draft.Next || existing.Note != draft.Note ||
+                            (draft.Project=="Codex" && existing.SharedWorkContext!=draft.SharedWorkContext))
                             throw new InvalidDataException("群聊编号对应的原请求不一致。");
                         return existing;
                     }

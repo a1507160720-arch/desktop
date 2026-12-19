@@ -70,9 +70,12 @@ namespace DailyWorkDesk
 
         internal static bool IsBoundCliReceipt(RequestItem ticket, string target, string workId)
         {
-            if (!WorkBuddyHistory.IsVerifiedReplyTicket(ticket) || ticket.Target != target ||
+            bool stopped = WorkBuddyQueuePolicy.Failed(ticket) && ticket.Delivered &&
+                ticket.WorkBuddyNativeQuestionId != null && WorkBuddyDelivery.NativeQuestionId(ticket.Receipt) == ticket.WorkBuddyNativeQuestionId;
+            if ((!stopped && !WorkBuddyHistory.IsVerifiedReplyTicket(ticket)) || ticket.Target != target ||
                 ticket.WorkId != workId || String.IsNullOrEmpty(ticket.WorkBuddyClaim) ||
                 ticket.WorkBuddyOptions == null) return false;
+            if (stopped) return true;
             string receipt = ticket.Receipt;
             return receipt.EndsWith(" 回复已核对（原页回复为准）。", StringComparison.Ordinal) ||
                 receipt.EndsWith(" 回复已核对（跨对话独立复核）。", StringComparison.Ordinal) ||
@@ -88,6 +91,7 @@ namespace DailyWorkDesk
             var ticket = hits[0];
             var user = rows.LastOrDefault(row => row.Author == "用户");
             if (user == null || user.Id != latest || user.WorkBuddyRequestId != ticket.WorkBuddyClaim) return null;
+            if (WorkBuddyQueuePolicy.Failed(ticket)) return user.WorkBuddyFailure != null ? ticket : null;
             return rows.Any(row => row.Author == WorkBuddyHistory.Provider && row.QuestionId == latest &&
                 row.WorkBuddyRequestId == ticket.WorkBuddyClaim &&
                 ticket.WorkBuddyOptions.MatchesModel(row.WorkBuddyEffectiveModel)) ? ticket : null;
@@ -107,7 +111,7 @@ namespace DailyWorkDesk
                     {
                         var command = item["CommandLine"] as string;
                         if (String.IsNullOrEmpty(command)) return false;
-                        if (command.IndexOf("codebuddy-lite-wb.mjs", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        if (command.IndexOf("codebuddy", StringComparison.OrdinalIgnoreCase) >= 0 &&
                             Regex.IsMatch(command, @"(?:^|\s)--resume\s+""?" + Regex.Escape(sessionId) +
                                 @"(?:""|\s|$)", RegexOptions.IgnoreCase)) return false;
                     }

@@ -36,13 +36,18 @@ namespace DailyWorkDesk
         private DispatcherTimer _searchRenderTimer;
         private Button _clearAllFiltersBtn;
 
+        private Button _addGroupWork;
+        private StackPanel _workspaceChildren;
+        private Button _workspaceToggle;
         private Button[] _navButtons;
         private Button[] _redNavBadges;
         private Button[] _yellowNavBadges;
         private const int FileHistoryView = 4;
         private const int WorkAssistantView = 5;
         private const int DotChatView = 6;
-        private const string WorkSurfaceOutline = "#DCE5EF";
+        private const string NavInk = WorkspacePalette.RailText;
+        private const string NavSelection = WorkspacePalette.Accent;
+        private const string WorkSurfaceOutline = WorkspacePalette.Line;
         private const double CardRadius = 12;
         private const double PanelRadius = 15;
         private static readonly string[] NavLabels = { "今日总览", "项目看板", "日期历史", "待处理", "文件记录", "工作助手", "Dot", "T3code" };
@@ -64,7 +69,7 @@ namespace DailyWorkDesk
             if (services == null) throw new ArgumentNullException("services");
             _services = services;
             _dispatch = services.Dispatch;
-            _currentView = 1;
+            _currentView = TaskGroupView;
             _selectedDate = _services.Today.Date;
 
             bool designPreview = Program.IsDesignPreview;
@@ -77,19 +82,13 @@ namespace DailyWorkDesk
             MinWidth = 960;
             MinHeight = 620;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = CreateBrush("#F2F5F9");
+            Background = Brushes.White;
             FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
             FontSize = 13;
 
             if (settingsOnly)
             {
-                Title = "工作台设置：Gemini 后台控制（只读诊断）";
-                MinWidth = 540;
-                MinHeight = 330;
-                Width = 880;
-                Height = 560;
-                Content = new ScrollViewer { Content = BuildGeminiDiagnosticsSetting(true),
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+                ConfigureGeminiDiagnosticWindow(this);
                 return;
             }
 
@@ -103,7 +102,28 @@ namespace DailyWorkDesk
             PreviewMouseDown += delegate { RecordWorkbenchInteraction(); };
             Closed += OnWindowClosed;
 
-            SwitchView(1);
+            CommandBindings.Add(new CommandBinding(WorkAssistantCommand, (sender, args) => SwitchView(WorkAssistantView)));
+            SwitchView(TaskGroupView);
+        }
+
+        internal void ShowReadOnlyDiagnostics()
+        {
+            var dialog = new Window { Owner = this, ShowInTaskbar = false,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = Background, FontFamily = FontFamily, FontSize = FontSize };
+            ConfigureGeminiDiagnosticWindow(dialog);
+            dialog.ShowDialog();
+        }
+
+        private void ConfigureGeminiDiagnosticWindow(Window window)
+        {
+            window.Title = "工作台设置：Gemini 后台控制（只读诊断）";
+            window.MinWidth = 540;
+            window.MinHeight = 330;
+            window.Width = 880;
+            window.Height = 560;
+            window.Content = new ScrollViewer { Content = BuildGeminiDiagnosticsSetting(true),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         }
 
         private void OnWindowClosed(object sender, EventArgs e)
@@ -130,7 +150,7 @@ namespace DailyWorkDesk
 
         private void BuildShell()
         {
-            Grid rootGrid = new Grid();
+            Grid rootGrid = new Grid { Background = CreateBrush(WorkspacePalette.Surface) };
             rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(204) });
             rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
@@ -149,6 +169,10 @@ namespace DailyWorkDesk
             DockPanel.SetDock(_bannerBorder, Dock.Top);
             rightPane.Children.Add(_bannerBorder);
 
+            _groupSendStrip = new GroupSendStrip(this);
+            DockPanel.SetDock(_groupSendStrip.Root,Dock.Bottom);
+            rightPane.Children.Add(_groupSendStrip.Root);
+
             _handoffComposerHost = new Border { Child = BuildComposer(primaryComposer) };
             DockPanel.SetDock(_handoffComposerHost, Dock.Bottom);
             rightPane.Children.Add(_handoffComposerHost);
@@ -165,22 +189,11 @@ namespace DailyWorkDesk
 
         private Border BuildSidebar()
         {
-            Border side = new Border();
-            side.Background = CreateBrush("#1B2230");
-            side.Padding = new Thickness(14, 18, 14, 14);
-
-            DockPanel dock = new DockPanel();
-            dock.LastChildFill = true;
-
-            StackPanel topBrand = new StackPanel();
-            topBrand.Margin = new Thickness(4, 0, 4, 20);
-            TextBlock brandTitle = new TextBlock();
-            brandTitle.Text = "工作台 · 离线版";
-            brandTitle.Foreground = Brushes.White;
-            brandTitle.FontSize = 17;
-            brandTitle.FontWeight = FontWeights.Bold;
-            topBrand.Children.Add(brandTitle);
-
+            var side = new Border { Background = CreateBrush(WorkspacePalette.Rail), Padding = new Thickness(11,18,11,12) };
+            var dock = new DockPanel();
+            var navTemplate = CreateSidebarButtonTemplate();
+            var topBrand = new StackPanel { Margin = new Thickness(0,0,0,7) };
+            topBrand.Children.Add(BuildT3Navigation(navTemplate));
             if (_services.UsesDemoData)
             {
                 const string explanation = "此窗口的变更只写入独立演示数据。";
@@ -195,19 +208,64 @@ namespace DailyWorkDesk
                 AutomationProperties.SetHelpText(mode, explanation);
                 topBrand.Children.Add(mode);
             }
-            else
-                topBrand.Children.Add(new TextBlock { Text = "状态追踪与按日回查", Foreground = CreateBrush("#8E9BAE"),
-                    FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0) });
-
             DockPanel.SetDock(topBrand, Dock.Top);
             dock.Children.Add(topBrand);
 
-            Border legendBox = BuildStatusLegend();
-            DockPanel.SetDock(legendBox, Dock.Bottom);
-            dock.Children.Add(legendBox);
+            var tools = new DockPanel();
+            _workspaceChildren = BuildWorkspaceChildren(navTemplate);
+            DockPanel.SetDock(_workspaceChildren, Dock.Top);
+            tools.Children.Add(_workspaceChildren);
+            tools.Children.Add(BuildT3MonitorLauncher());
+            SetWorkspaceExpanded(false);
+            dock.Children.Add(new ScrollViewer { Content = tools, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+            side.Child = dock;
+            return side;
+        }
 
-            StackPanel navList = new StackPanel();
-            ControlTemplate navTemplate = CreateSidebarButtonTemplate();
+        private Grid BuildT3Navigation(ControlTemplate template)
+        {
+            var heading = new Grid();
+            heading.ColumnDefinitions.Add(new ColumnDefinition());
+            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var home = BuildTaskGroupNavigation(template);
+            home.Content = WorkspaceBrand();
+            home.Height = 45;
+            home.Margin = new Thickness(0, 0, 4, 0);
+            home.Padding = new Thickness(7, 0, 4, 0);
+            home.ToolTip = "打开 T3code 群聊";
+            heading.Children.Add(home);
+
+            _workspaceToggle = new Button { Template = template, Width = 34, Height = 40,
+                Cursor = Cursors.Hand, Background = Brushes.Transparent, Foreground = CreateBrush(NavInk),
+                HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetAutomationId(_workspaceToggle, "t3-workspace-toggle");
+            _workspaceToggle.Click += delegate { SetWorkspaceExpanded(_workspaceChildren.Visibility != Visibility.Visible); };
+            _workspaceToggle.KeyDown += (sender, args) => {
+                if (Keyboard.Modifiers != ModifierKeys.None || (args.Key != Key.Left && args.Key != Key.Right)) return;
+                SetWorkspaceExpanded(args.Key == Key.Right);
+                args.Handled = true;
+            };
+            Grid.SetColumn(_workspaceToggle, 1);
+            heading.Children.Add(_workspaceToggle);
+            return heading;
+        }
+
+        private void SetWorkspaceExpanded(bool expanded)
+        {
+            _workspaceChildren.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            string action = expanded ? "收起工作空间" : "展开工作空间";
+            _workspaceToggle.Content = WorkspaceIcon(expanded ? "收起" : "展开", NavInk, 17);
+            _workspaceToggle.ToolTip = action;
+            AutomationProperties.SetName(_workspaceToggle, action);
+            AutomationProperties.SetItemStatus(_workspaceToggle, expanded ? "已展开" : "已收起");
+            if (expanded) RefreshNavBadges();
+        }
+
+        private StackPanel BuildWorkspaceChildren(ControlTemplate navTemplate)
+        {
+            var navList = new StackPanel { Margin = new Thickness(8,0,0,10) };
+            navList.Children.Add(WorkspaceSection("工作空间"));
             _navButtons = new Button[NavLabels.Length];
             _redNavBadges = new Button[NavLabels.Length];
             _yellowNavBadges = new Button[NavLabels.Length];
@@ -215,12 +273,12 @@ namespace DailyWorkDesk
             {
                 int idx = i;
                 Button btn = new Button();
-                btn.Content = NavLabels[i];
+                btn.Content = WorkspaceLabel(NavLabels[i],NavLabels[i],WorkspacePalette.RailText);
                 btn.Template = navTemplate;
                 btn.FocusVisualStyle = null;
                 btn.Tag = false;
                 btn.Height = 38;
-                btn.Padding = new Thickness(12, 0, idx == FileHistoryView ? 12 : 68, 0);
+                btn.Padding = new Thickness(10, 0, idx == FileHistoryView ? 10 : 59, 0);
                 btn.HorizontalContentAlignment = HorizontalAlignment.Left;
                 btn.BorderThickness = new Thickness(0);
                 btn.Cursor = Cursors.Hand;
@@ -239,7 +297,7 @@ namespace DailyWorkDesk
                     SwitchView(idx);
                 };
                 _navButtons[i] = btn;
-                var row = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+                var row = new Grid { Margin = new Thickness(0, 0, 0, 2) };
                 row.Children.Add(btn);
                 navList.Children.Add(row);
                 if (idx == FileHistoryView) continue;
@@ -252,13 +310,8 @@ namespace DailyWorkDesk
                 badges.Children.Add(_yellowNavBadges[i]);
                 row.Children.Add(badges);
             }
-            navList.Children.Add(BuildWorkAssistantNavigation(navTemplate));
-            navList.Children.Add(BuildDotChatNavigation(navTemplate));
-            navList.Children.Add(BuildTaskGroupNavigation(navTemplate));
-            dock.Children.Add(navList);
-
-            side.Child = dock;
-            return side;
+            navList.Children.Add(BuildBotShortcut());
+            return navList;
         }
 
         private static Button MakeNavBadge(string background, string foreground, Action click)
@@ -348,6 +401,7 @@ namespace DailyWorkDesk
         {
             string number = count.HasValue ? count.Value.ToString(CultureInfo.InvariantCulture) : "–";
             badge.Content = number;
+            badge.Opacity = count == 0 ? .65 : 1;
             string description = color + " · " + meaning + " · " + (count.HasValue ? number + " 项" : "暂不可读");
             AutomationProperties.SetName(badge, tab + " · " + description);
             badge.ToolTip = "查看" + meaning + (count.HasValue ? "（" + number + " 项）" : "");
@@ -379,13 +433,13 @@ namespace DailyWorkDesk
                 Property = UIElement.IsMouseOverProperty,
                 Value = true
             };
-            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush("#2B364B"), "RootBorder"));
+            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush(WorkspacePalette.RailHover), "RootBorder"));
             template.Triggers.Add(hoverTrigger);
 
             MultiTrigger activeHoverTrigger = new MultiTrigger();
             activeHoverTrigger.Conditions.Add(new Condition(FrameworkElement.TagProperty, true));
             activeHoverTrigger.Conditions.Add(new Condition(UIElement.IsMouseOverProperty, true));
-            activeHoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush("#1D4ED8"), "RootBorder"));
+            activeHoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush("#725AD1"), "RootBorder"));
             template.Triggers.Add(activeHoverTrigger);
 
             Trigger pressedTrigger = new Trigger
@@ -393,7 +447,7 @@ namespace DailyWorkDesk
                 Property = Button.IsPressedProperty,
                 Value = true
             };
-            pressedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush("#1E40AF"), "RootBorder"));
+            pressedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, CreateBrush("#9AA3B0"), "RootBorder"));
             template.Triggers.Add(pressedTrigger);
 
             Trigger focusTrigger = new Trigger
@@ -407,61 +461,11 @@ namespace DailyWorkDesk
             return template;
         }
 
-        private Border BuildStatusLegend()
-        {
-            Border box = new Border();
-            box.Background = CreateBrush("#252E40");
-            box.CornerRadius = new CornerRadius(6);
-            box.Padding = new Thickness(10, 10, 10, 10);
-            box.Margin = new Thickness(0, 12, 0, 0);
-
-            StackPanel panel = new StackPanel();
-
-            TextBlock title = new TextBlock();
-            title.Text = "状态图注";
-            title.Foreground = CreateBrush("#CBD5E1");
-            title.FontSize = 11.5;
-            title.FontWeight = FontWeights.SemiBold;
-            title.Margin = new Thickness(0, 0, 0, 8);
-            panel.Children.Add(title);
-
-            WrapPanel wrap = new WrapPanel();
-            for (int i = 0; i < AllStatuses.Length; i++)
-            {
-                string st = AllStatuses[i];
-                StackPanel item = new StackPanel();
-                item.Orientation = Orientation.Horizontal;
-                item.Width = 76;
-                item.Margin = new Thickness(0, 0, 0, 5);
-
-                Border dot = new Border();
-                dot.Width = 9;
-                dot.Height = 9;
-                dot.CornerRadius = new CornerRadius(4.5);
-                dot.Background = GetStatusBrush(st);
-                dot.VerticalAlignment = VerticalAlignment.Center;
-                dot.Margin = new Thickness(0, 0, 6, 0);
-                item.Children.Add(dot);
-
-                TextBlock lbl = new TextBlock();
-                lbl.Text = st;
-                lbl.Foreground = CreateBrush("#E2E8F0");
-                lbl.FontSize = 11.5;
-                item.Children.Add(lbl);
-
-                wrap.Children.Add(item);
-            }
-            panel.Children.Add(wrap);
-
-            box.Child = panel;
-            return box;
-        }
-
         private Border BuildToolbar()
         {
             Border bar = new Border();
             bar.Background = Brushes.White;
-            bar.BorderBrush = CreateBrush("#DCE2EC");
+            bar.BorderBrush = CreateBrush(WorkspacePalette.Line);
             bar.BorderThickness = new Thickness(0, 0, 0, 1);
             bar.Padding = new Thickness(18, 10, 18, 10);
 
@@ -475,6 +479,12 @@ namespace DailyWorkDesk
             _headerTitleText.VerticalAlignment = VerticalAlignment.Center;
             _headerTitleText.Margin = new Thickness(0, 0, 16, 0);
             viewControls.Children.Add(_headerTitleText);
+            _addGroupWork = MakeActionButton("＋ 添加工作", WorkspacePalette.Selected, WorkspacePalette.AccentText, WorkspacePalette.Selected);
+            _addGroupWork.Height = 30;
+            AutomationProperties.SetName(_addGroupWork, "添加群聊工作");
+            _addGroupWork.ToolTip = "创建工作并准备绑定专属对话";
+            _addGroupWork.Click += delegate { OpenAddWorkDialog(null); };
+            viewControls.Children.Add(_addGroupWork);
 
             _dateBarPanel = BuildDateControls();
             viewControls.Children.Add(_dateBarPanel);
@@ -578,7 +588,7 @@ namespace DailyWorkDesk
             nextBtn.Click += delegate { ChangeHistoryDate(_selectedDate.AddDays(1)); };
             panel.Children.Add(nextBtn);
 
-            Button todayBtn = MakeActionButton("回到今日", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            Button todayBtn = MakeActionButton("回到今日", "#EFF6FF", "#303136", "#BFDBFE");
             todayBtn.Click += delegate { ChangeHistoryDate(_services.Today.Date); };
             panel.Children.Add(todayBtn);
 
@@ -620,8 +630,10 @@ namespace DailyWorkDesk
                 _conversationRepliesScroll = null;
             }
             if (viewIndex != 3) _followWorkId = null;
+            if (viewIndex == TaskGroupView) _followReturnView = TaskGroupView;
             _currentView = viewIndex;
             _headerTitleText.Text = NavLabels[viewIndex];
+            _addGroupWork.Visibility = viewIndex == TaskGroupView ? Visibility.Visible : Visibility.Collapsed;
             _dateBarPanel.Visibility = (viewIndex == 2) ? Visibility.Visible : Visibility.Collapsed;
             _workControls.Visibility = viewIndex == 3 || viewIndex == FileHistoryView || viewIndex == WorkAssistantView || viewIndex == DotChatView || viewIndex == TaskGroupView
                 ? Visibility.Collapsed : Visibility.Visible;
@@ -632,17 +644,13 @@ namespace DailyWorkDesk
                 bool active = (i == sidebarSelection);
                 _navButtons[i].Tag = active;
                 AutomationProperties.SetItemStatus(_navButtons[i], active ? "当前视图" : "");
-                _navButtons[i].Background = active ? CreateBrush("#2563EB") : Brushes.Transparent;
-                _navButtons[i].Foreground = active ? Brushes.White : CreateBrush("#CBD5E1");
+                _navButtons[i].Background = active ? CreateBrush(NavSelection) : Brushes.Transparent;
+                _navButtons[i].Foreground = active ? Brushes.White : CreateBrush(NavInk);
                 _navButtons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             }
-            bool assistantActive = sidebarSelection == WorkAssistantView;
-            _workAssistantNavigation.Tag = assistantActive;
-            _workAssistantNavigation.Background = assistantActive ? CreateBrush("#2563EB") : Brushes.Transparent;
-            _workAssistantNavigation.Foreground = assistantActive ? Brushes.White : CreateBrush("#CBD5E1");
-            _workAssistantNavigation.FontWeight = assistantActive ? FontWeights.SemiBold : FontWeights.Normal;
-            AutomationProperties.SetItemStatus(_workAssistantNavigation, assistantActive ? "当前视图" : "");
-            SetDotChatSelected(sidebarSelection == DotChatView);
+            if (_workspaceChildren.Visibility != Visibility.Visible && Array.IndexOf(SidebarViews, sidebarSelection) >= 0)
+                SetWorkspaceExpanded(true);
+            AutomationProperties.SetItemStatus(_taskGroupNav, sidebarSelection == TaskGroupView ? "当前视图" : "");
             SetTaskGroupSelected(sidebarSelection == TaskGroupView);
 
             if (viewIndex == 2)
@@ -786,8 +794,18 @@ namespace DailyWorkDesk
             primaryComposer.Frame.Visibility = _currentView == 3 && _followWorkId != null ? Visibility.Visible : Visibility.Collapsed;
             _refreshFeedbackSelection = null;
             CheckQueuedSharedDraft(primaryComposer);
-            RefreshNavBadges();
-            if (_currentView == TaskGroupView) { ShowTaskGroup(); return; }
+            if (_workspaceChildren.Visibility == Visibility.Visible) RefreshNavBadges();
+            if (_currentView == TaskGroupView)
+            {
+                try { ShowTaskGroup(); }
+                catch (SystemException error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException || error is InvalidDataException)) throw;
+                    ShowBanner("读取群聊失败，点击左上角 T3code 重试。" + error.Message, true);
+                    _contentHost.Content = null;
+                }
+                return;
+            }
             if (_currentView == DotChatView)
             {
                 ShowDotChat();

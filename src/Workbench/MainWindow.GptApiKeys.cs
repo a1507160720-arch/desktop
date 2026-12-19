@@ -30,6 +30,8 @@ namespace DailyWorkDesk
             AutomationProperties.SetName(list, "GPT 密钥列表");
             listRow.Children.Add(list);
             body.Children.Add(listRow);
+            var balance = new GptBalancePanel(this);
+            body.Children.Add(balance.Root);
             body.Children.Add(BuildApiModelChoice(ApiProvider.Gpt, "GPT 默认 API 模型"));
 
             var editor = new StackPanel { Margin = new Thickness(5, 5, 5, 0) };
@@ -79,6 +81,7 @@ namespace DailyWorkDesk
             Action<ApiKeys.GptProfileInfo> fill = item => {
                 hide();
                 editingId = item == null ? null : item.Id;
+                balance.Select(item);
                 alias.Text = item == null ? "" : item.Alias;
                 model.SelectedItem = item == null ? InheritedGptModel : item.Model ?? InheritedGptModel;
                 expiry.Text = item == null ? "" : item.ExpiresBeijing ?? "";
@@ -103,9 +106,10 @@ namespace DailyWorkDesk
                     {
                         list.Items.Add(new ComboBoxItem { Content = display(profile), Tag = profile });
                     }
+                    var active = profiles.FirstOrDefault(x => x.Active);
                     list.SelectedItem = list.Items.Cast<ComboBoxItem>().FirstOrDefault(
-                        x => ((ApiKeys.GptProfileInfo)x.Tag).Id == (id ?? profiles[0].Id));
-                    activeStatus(profiles.FirstOrDefault(x => x.Active));
+                        x => ((ApiKeys.GptProfileInfo)x.Tag).Id == (id ?? (active ?? profiles[0]).Id));
+                    activeStatus(active);
                     fill(list.SelectedItem == null ? null : (ApiKeys.GptProfileInfo)((ComboBoxItem)list.SelectedItem).Tag);
                     editor.IsEnabled = add.IsEnabled = true;
                 }
@@ -138,17 +142,20 @@ namespace DailyWorkDesk
                 var value = (string)model.SelectedItem;
                 var id = keys.SaveGptProfile(editingId, alias.Text, value == InheritedGptModel ? null : value,
                     expiry.Text, secret.Password);
+                _services.GroupUsage.Invalidate(UsageProvider.Gpt);
                 secret.Clear();
                 refresh(id);
                 note.Text = "已加密保存设置。";
             }); };
             prefer.Click += delegate { perform(() => {
                 keys.PreferGptProfile(editingId);
+                _services.GroupUsage.Invalidate(UsageProvider.Gpt);
                 refresh(editingId);
                 note.Text = "已更新优先顺序。";
             }); };
             reset.Click += delegate { perform(() => {
                 keys.ResetGptQuota(editingId);
+                _services.GroupUsage.Invalidate(UsageProvider.Gpt);
                 refresh(editingId);
                 note.Text = "额度状态已重置。";
             }); };
@@ -165,7 +172,7 @@ namespace DailyWorkDesk
                 var key = keys.ReadGptProfileKey(editingId);
                 if (key != null) { shown.Text = key; shown.Visibility = Visibility.Visible; view.Content = "隐藏密钥"; }
             }); };
-            var currentStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            var currentStatusTimer = new DispatcherTimer { Interval = GroupUsagePolicy.KeyStatusInterval };
             currentStatusTimer.Tick += delegate { perform(() => {
                 var profiles = keys.GptProfiles(DateTimeOffset.UtcNow);
                 activeStatus(profiles.FirstOrDefault(x => x.Active));
@@ -175,7 +182,11 @@ namespace DailyWorkDesk
                     if (current == null) continue;
                     item.Tag = current;
                     item.Content = display(current);
-                    if (current.Id == editingId) reset.IsEnabled = current.QuotaExhausted;
+                    if (current.Id == editingId)
+                    {
+                        reset.IsEnabled = current.QuotaExhausted;
+                        balance.Select(current);
+                    }
                 }
             }); };
             body.IsVisibleChanged += delegate {

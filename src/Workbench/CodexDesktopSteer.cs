@@ -30,7 +30,8 @@ namespace DailyWorkDesk
             return TrySteer(route, notice, true);
         }
 
-        internal static DesktopSteerResult TrySteer(CoordinationRoute route, string notice, bool openThread)
+        internal static DesktopSteerResult TrySteer(CoordinationRoute route, string notice, bool openThread,
+            Action beforeInvoke = null)
         {
             Guid thread;
             if (!Guid.TryParseExact(route.ThreadId, "D", out thread)) return DesktopSteerResult.Waiting;
@@ -65,9 +66,11 @@ namespace DailyWorkDesk
                         if (ShowsThread(window, route.ThreadTitle)) button = FindButton(window, marker);
                     }
                     object pattern;
-                    if (button == null || !ShowsThread(window, route.ThreadTitle) ||
-                        !button.TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
+                    var verified = button == null || !ShowsThread(window, route.ThreadTitle) ? null : FindButton(window, marker);
+                    if (verified == null || !Automation.Compare(button, verified) ||
+                        !verified.TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
                         return DesktopSteerResult.Waiting;
+                    if (beforeInvoke != null) beforeInvoke();
                     invoked = true;
                     ((InvokePattern)pattern).Invoke();
                     for (int i = 0; i < 8; i++)
@@ -75,7 +78,7 @@ namespace DailyWorkDesk
                         Thread.Sleep(250);
                         if (!ShowsThread(window, route.ThreadTitle)) continue;
                         bool stillQueued;
-                        FindQueueRow(window, marker, out stillQueued);
+                        FindQueuedButton(window, marker, out stillQueued);
                         if (!stillQueued) return DesktopSteerResult.Invoked;
                     }
                     return DesktopSteerResult.Unconfirmed;
@@ -92,7 +95,7 @@ namespace DailyWorkDesk
         {
             string context = SharedConversation.GeminiContextMarker(notice);
             if (context != null) return context;
-            var prefix = Regex.Match(notice, @"\A(?:Dot 状态通知 \[[a-f0-9]{12}\]|每日工作台 · Gemini 旁听 \[[a-f0-9]{32}\])");
+            var prefix = Regex.Match(notice, @"\A(?:Dot 状态通知 \[[a-f0-9]{12}\]|每日工作台 · Gemini 旁听 \[[a-f0-9]{32}\]|\[DWD-CODEX-WAKE work-[a-f0-9]{32}\])");
             if (prefix.Success) return prefix.Value;
             var command = RequestCommand.Match(notice);
             if (command.Success) return command.Value;
@@ -121,9 +124,7 @@ namespace DailyWorkDesk
         internal static AutomationElement FindButton(AutomationElement window, string marker)
         {
             bool isQueued;
-            var row = FindQueueRow(window, marker, out isQueued);
-            if (row == null) return null;
-            return row.FindFirst(TreeScope.Descendants, SteerButton);
+            return FindQueuedButton(window, marker, out isQueued);
         }
 
         private static AutomationElement[] PreviewGroups(AutomationElement root)
@@ -136,12 +137,13 @@ namespace DailyWorkDesk
                     .Where(g => IsQueuePreview(g.Cached.Name)).ToArray();
         }
 
-        private static AutomationElement FindQueueRow(AutomationElement window, string marker, out bool isQueued)
+        private static AutomationElement FindQueuedButton(AutomationElement window, string marker, out bool isQueued)
         {
             isQueued = false;
             if (String.IsNullOrWhiteSpace(marker)) return null;
             bool tagged = marker.StartsWith("Dot 状态通知 [", StringComparison.Ordinal) ||
-                marker.StartsWith("每日工作台 · Gemini 旁听 [", StringComparison.Ordinal);
+                marker.StartsWith("每日工作台 · Gemini 旁听 [", StringComparison.Ordinal) ||
+                marker.StartsWith("[DWD-CODEX-WAKE work-", StringComparison.Ordinal);
             string context = SharedConversation.GeminiContextMarker(marker);
             string previewMarker = context == null ? marker : context.Substring(0,
                 SharedConversation.GeminiContextNoticePrefix.Length + "Gemini:".Length + 32);
@@ -176,18 +178,35 @@ namespace DailyWorkDesk
             isQueued = matches.Length != 0;
             if (matches.Length != 1) return null;
             var walker = TreeWalker.ControlViewWalker;
-            var row = walker.GetParent(matches[0]);
+            var preview = matches[0];
+            // The desktop can expose multiple rows in one container, with each button immediately after its preview.
+            var sibling = walker.GetNextSibling(preview);
+            if (IsAdjacentSteerButton(preview, sibling)) return sibling;
+            var row = walker.GetParent(preview);
             for (int depth = 0; depth < 5 && row != null && !Automation.Compare(row, window); depth++, row = walker.GetParent(row))
             {
                 if (PreviewGroups(row).Length != 1) break;
                 var buttons = row.FindAll(TreeScope.Descendants, SteerButton);
-                if (buttons.Count == 1) return row;
+                if (buttons.Count == 1) return buttons[0];
                 if (buttons.Count > 1 || row.Current.ControlType == ControlType.Document ||
                     row.FindFirst(TreeScope.Descendants, new OrCondition(
                         new PropertyCondition(AutomationElement.NameProperty, "删除排队消息"),
                         new PropertyCondition(AutomationElement.NameProperty, "Delete queued message"))) != null) break;
             }
             return null;
+        }
+
+        private static bool IsAdjacentSteerButton(AutomationElement preview, AutomationElement sibling)
+        {
+            if (sibling == null || sibling.Current.ControlType != ControlType.Button ||
+                !sibling.Current.IsEnabled || sibling.Current.IsOffscreen ||
+                (sibling.Current.Name != "引导" && sibling.Current.Name != "Steer"))
+                return false;
+            var labelBounds = preview.Current.BoundingRectangle;
+            var buttonBounds = sibling.Current.BoundingRectangle;
+            double center = buttonBounds.Y + buttonBounds.Height / 2;
+            return !labelBounds.IsEmpty && !buttonBounds.IsEmpty && buttonBounds.Left >= labelBounds.Right &&
+                center >= labelBounds.Top && center <= labelBounds.Bottom;
         }
 
         private static IntPtr DesktopWindow()

@@ -172,6 +172,7 @@ EXTRACT = r"""(nativeTurns = false) => {
   let excludedPartial=false;
   let receiptHistorySafe=nativeTurns;
   let receiptUnsafeThrough=-1;
+  let historyTailOrdinal=-1;
   const partialGeminiReplies={};
   let generation=null;
   if(location.hostname==='gemini.google.com'){
@@ -183,6 +184,7 @@ EXTRACT = r"""(nativeTurns = false) => {
     for (const [index, group] of groups.entries()) {
       const turns = [...group.querySelectorAll('user-query,model-response,dual-model-response')].filter(n =>
         n.closest('.conversation-container') === group && visible(n));
+      if (turns.length || group.querySelector('pending-request')) historyTailOrdinal=index;
       const users = turns.filter(n => n.tagName === 'USER-QUERY');
       const replies = turns.filter(n => n.tagName !== 'USER-QUERY');
       if (users.length !== 1 || replies.length > 1 || turns[0] !== users[0]) {
@@ -276,7 +278,58 @@ EXTRACT = r"""(nativeTurns = false) => {
         }
         continue;
       }
+      // Only native reply controls provide generated artifacts; ordinary Markdown links are not files.
+      const artifacts = [];
+      if (nativeTurns && nativeReply) {
+        const imageSelector='generated-image img,generated-image-viewer img,img[data-generated-image],img[alt]';
+        const brandedImage=img=>img.matches('generated-image img,generated-image-viewer img,img[data-generated-image]') ||
+            /(?:AI\s*生成|\bAI[ -]generated\b)/i.test(img.getAttribute('alt')||'');
+        const generatedImages = [...body.querySelectorAll(imageSelector)].filter(img=>visible(img) && brandedImage(img));
+        const knownImageHost = host => /^(?:lh[0-9]+|blogger|ai)\.googleusercontent\.com$/i.test(host);
+        const seenImages = new Set();
+        for (const [index, img] of generatedImages.entries()) {
+          const src = img.currentSrc || img.getAttribute('src');
+          let locator = null;
+          if (src) {
+            try {
+              const u = new URL(src, location.href);
+              if ((u.protocol === 'https:' && !u.username && !u.password && !u.port &&
+                  (u.hostname === location.hostname || knownImageHost(u.hostname))) ||
+                  (u.protocol === 'blob:' && u.origin === location.origin))
+                locator = u.href;
+            } catch {}
+          }
+          if (locator && seenImages.has(locator)) continue;
+          if(locator) seenImages.add(locator);
+          artifacts.push({ Kind:'image', Name:'Gemini 生成图片', Url:locator, ImageIndex:index,
+              Loaded:img.complete && img.naturalWidth > 0 });
+        }
+        const knownDownloadHost = host => host === location.hostname || host === 'drive.usercontent.google.com' || knownImageHost(host);
+        const acceptedLocator = (raw, approveHost) => {
+          if (!raw) return null;
+          try {
+            const u = new URL(raw, location.href);
+            return (u.protocol === 'https:' && !u.username && !u.password && !u.port && !u.hash && approveHost(u.hostname)) ||
+              (u.protocol === 'blob:' && u.origin === location.origin) ? u.href : null;
+          } catch { return null; }
+        };
+        for (const a of reply.querySelectorAll('a[download]')) {
+          if (!visible(a) || !a.getAttribute('href')) continue;
+          const url=acceptedLocator(a.href, knownDownloadHost);
+          if (url && artifacts.some(item=>item.Url===url)) continue;
+          artifacts.push({Kind:'document', Name:a.download || a.getAttribute('data-file-name') || 'Gemini 生成文件', Url:url});
+        }
+        if (!artifacts.some(item => item.Kind === 'document') &&
+          [...reply.querySelectorAll('canvas-card,artifact-card,code-artifact,button[aria-label],button[mattooltip]')].some(node =>
+            visible(node) && (node.matches('canvas-card,artifact-card,code-artifact') ||
+              /^(?:Download (?:file|document)|Export to (?:Docs|Sheets)|下载(?:文件|文档)|导出到(?:文档|表格))$/i.test(
+                (node.getAttribute('aria-label') || node.getAttribute('mattooltip') || '').trim()))))
+          artifacts.push({Kind:'document', Name:'Gemini 生成文件', Url:null});
+      }
       append(body, 'Gemini');
+      if (output.length === before + 1 && artifacts.length) {
+        output.push({Author:'Gemini', Text:'Gemini 生成了附件', Markdown:null});
+      }
       if (output.length === before + 2) {
         const answer = output[output.length-1];
         answer.Id = reply.getAttribute('data-response-id') || answer.Id;
@@ -285,6 +338,7 @@ EXTRACT = r"""(nativeTurns = false) => {
           answer.Id = nativeReply;
         }
         answer.PromptIndex = before;
+        if (artifacts.length) answer.NativeGeneratedArtifacts = artifacts.slice(0, 8);
       }
     }
   } else if(location.hostname==='chat.deepseek.com'){
@@ -297,16 +351,25 @@ EXTRACT = r"""(nativeTurns = false) => {
         if (parentId) output[before].NativeParentId = parentId;
       }
     }
-    const deepSeekFileNames = root => {
-      const selector='[data-file-name],[data-testid="attachment-name"],[data-testid="file-name"]';
+    const deepSeekFiles='[data-file-name],[data-testid="attachment-name"],[data-testid="file-name"]';
+    const deepSeekNativeAttachments='.cc804671 img._9f130b7[alt],._25c7358 .e70accd6';
+    const deepSeekFileNames = (root,native=true) => {
+      const selector=native?deepSeekFiles+','+deepSeekNativeAttachments:deepSeekFiles;
       const nodes=[...root.querySelectorAll(selector)].filter(n=>!n.closest('[hidden],[aria-hidden="true"]') &&
         !n.parentElement?.closest(selector));
-      return nodes.map(n=>(n.getAttribute('data-file-name')||n.textContent||'').trim()).filter(Boolean);
+      return nodes.map(n=>(n.getAttribute('data-file-name')||(native&&n.getAttribute('alt'))||n.textContent||'').trim()).filter(Boolean);
     };
-    const deepSeekPrompt = root => {
+    const deepSeekPrompt = (root,native=true) => {
       const cloned=root.cloneNode(true);
-      cloned.querySelectorAll('[data-testid="attachment"],[data-testid="attachment-chip"],[data-testid="attachment-preview"],[data-file-name],[data-testid="attachment-name"],[data-testid="file-name"]').forEach(n=>n.remove());
+      cloned.querySelectorAll('[data-testid="attachment"],[data-testid="attachment-chip"],[data-testid="attachment-preview"],'+
+        (native?'.cc804671,._25c7358,':'')+deepSeekFiles).forEach(n=>n.remove());
       return clean(cloned);
+    };
+    const recordLegacyReceipt = (row,wrapper,body,names,text) => {
+      const oldNames=deepSeekFileNames(wrapper,false);
+      const oldText=oldNames.length?(deepSeekPrompt(body,false)||'附件：'+oldNames.join('、')):clean(body);
+      if(oldText && (oldText!==text||JSON.stringify(oldNames)!==JSON.stringify(names)))
+        row.LegacyReceipt={Text:oldText,AttachmentNames:oldNames};
     };
     const user='[data-message-author-role="user"],[data-message-role="user"],[data-testid="user-message"],.ds-message-user,.ds-message--user';
     const model='[data-message-author-role="assistant"],[data-message-role="assistant"],[data-testid="assistant-message"],.ds-message-assistant,.ds-message--assistant';
@@ -325,7 +388,10 @@ EXTRACT = r"""(nativeTurns = false) => {
         const names=deepSeekFileNames(n), text=names.length?deepSeekPrompt(own):clean(own);
         const before=output.length;
         append(own,'用户',text || (names.length?'附件：'+names.join('、'):''));
-        if(output.length>before && names.length){output[before].AttachmentNames=names;output[before].ReceiptBody=text;}
+        if(output.length>before && names.length){
+          output[before].AttachmentNames=names;output[before].ReceiptBody=text;
+          recordLegacyReceipt(output[before],n,own,names,text);
+        }
         recognized=true; continue;
       }
       const markdown=n.matches('.ds-markdown')?n:n.querySelector('.ds-markdown');
@@ -396,8 +462,10 @@ EXTRACT = r"""(nativeTurns = false) => {
           if(i===nodes.length-1 && model.length){partial=true;break;}
           return {issue:'row-text-not-rendered'};
         }
-        rows.push({Id:'DeepSeekPageRow:'+key,Author:author,Text:own.length?value:clean(body),
-                   Markdown:own.length?null:value,Optimistic:optimistic,AttachmentNames:names,ReceiptBody:receiptBody});
+        const item={Id:'DeepSeekPageRow:'+key,Author:author,Text:own.length?value:clean(body),
+                   Markdown:own.length?null:value,Optimistic:optimistic,AttachmentNames:names,ReceiptBody:receiptBody};
+        if(own.length&&names.length)recordLegacyReceipt(item,row,body,names,receiptBody);
+        rows.push(item);
       }
       if(deferred || unordered){
         const tail=rows[rows.length-1], prompt=rows[rows.length-2];
@@ -427,7 +495,7 @@ EXTRACT = r"""(nativeTurns = false) => {
     !!document.querySelector('pending-request,[data-streaming="true"],[data-is-streaming="true"]') ||
     geminiHasStopControl();
   const result={url, recognized, active: active || (location.hostname==='gemini.google.com' && excludedPartial),
-    excludedPartial, partialGeminiReplies, output, deepseekPageRows, deepseekRowsIssue, deepseekStableHistory, deepseekHistoryHighWater, receiptHistorySafe, receiptUnsafeThrough, generation,
+    excludedPartial, partialGeminiReplies, output, deepseekPageRows, deepseekRowsIssue, deepseekStableHistory, deepseekHistoryHighWater, receiptHistorySafe, receiptUnsafeThrough, historyTailOrdinal, generation,
     nativeClicks:nativeTurns && location.hostname==='gemini.google.com' ?
       window.__dailyWorkDeskNativeClicks?.read() || [] : [],
     pageEpoch:String(performance.timeOrigin),attachmentDiagnostics:attachmentDiagnostics()};
@@ -532,6 +600,42 @@ DAILY_RECOVERY_STATUS = {
 }
 
 
+# Keep upload evidence scoped to the owned composer, not the chat history.
+GEMINI_UPLOAD_HEALTH = r"""
+    if(expected.length && form){
+        const shown=n=>n.isConnected && n.getClientRects().length && !n.closest('[hidden],[aria-hidden=true]');
+        const markers='[data-upload-state],[data-upload-status],[data-upload-progress],[role=progressbar],progress,'+
+          'mat-progress-bar,mat-progress-spinner,[aria-busy="true"],[data-testid*="upload-progress"],[data-test-id*="upload-progress"],'+
+          '.upload-progress,.uploading,.upload-spinner,[role=alert],[aria-live]';
+        const state=n=>[n.getAttribute('data-upload-state'),n.getAttribute('data-upload-status')].filter(Boolean).join(' ');
+        const label=n=>[n.getAttribute('aria-label'),n.title,n.getAttribute('data-state'),state(n)].filter(Boolean).join(' ');
+        const itemNodes=new Set(chips.flatMap(n=>[n,...n.querySelectorAll('*')]));
+        const signals=[...form.querySelectorAll(markers)].filter(shown);
+        const ownedArea=[...(new Set([...chips,...signals]))];
+        const failed=/上传失败|未能上传|无法上传|文件过大|upload (?:failed|error)|failed to upload|couldn.t upload|file too large/i;
+        const explicitFailure=/\b(failed|failure|error|rejected)\b/i;
+        if(ownedArea.some(n=>explicitFailure.test(state(n)) ||
+            failed.test(label(n)+' '+(n.matches('[role=alert],[aria-live]') ? n.textContent : ''))))
+            return 'DWD_UPLOAD_FAILED';
+        if(form.getAttribute('aria-busy')==='true' || ownedArea.some(n=>{
+            if(/\b(uploading|pending|processing|scanning|preparing|queued)\b/i.test(state(n))) return true;
+            if(/^(上传中|正在上传|正在处理附件|uploading|processing (?:file|attachment)|preparing upload)\b/i.test(label(n))) return true;
+            if(/上传中|正在上传|正在处理附件|uploading(?: (?:file|attachment))?[.…]*$/i.test(
+                (n.matches('[role=alert],[aria-live]') ? n.textContent.trim() : ''))) return true;
+            if(n.matches('progress,mat-progress-bar,[role=progressbar],[data-upload-progress]')){
+                const value=n.getAttribute('aria-valuenow') ?? n.getAttribute('value') ?? n.getAttribute('data-upload-progress');
+                const max=n.getAttribute('aria-valuemax') ?? n.getAttribute('max') ?? '100';
+                return value===null || !Number.isFinite(Number(value)) || Number(value)<Number(max);
+            }
+            return (itemNodes.has(n) || form.contains(n)) &&
+                n.matches('mat-progress-spinner,[aria-busy="true"],[data-testid*="upload-progress"],[data-test-id*="upload-progress"],.upload-progress,.uploading,.upload-spinner');
+        })) return 'DWD_UPLOAD_BUSY';
+        const previews=chips.flatMap(chip=>[...chip.querySelectorAll('img.gem-attachment-style-img,img.preview-image')]).filter(shown);
+        if(previews.some(img=>!(img.currentSrc || img.getAttribute('src')) || !img.complete))
+            return 'DWD_UPLOAD_BUSY';
+        if(previews.some(img=>img.naturalWidth===0)) return 'DWD_UPLOAD_FAILED';
+    }
+"""
 class AttachmentUploadError(RuntimeError):
     def __init__(self, message, retryable=True):
         super().__init__(message)
@@ -683,11 +787,15 @@ def read_daily_chrome_credential(encrypted):
 
 
 class Reader:
+    @staticmethod
+    def verify_profile(profile):
+        check_browser(profile)
+
     def __init__(self, cfg, profile, session_name=None, protect_member_reconnect=False):
         if (session_name and is_default_chrome(profile) and "--extension" in cfg.get("args", [])
                 and sys.argv[1:2] != ["--gemini-session"]):
             raise ConfigurationError("日常 Chrome 的工作台连接由常驻进程独占，请通过 persistent_gemini 复用")
-        check_browser(profile)
+        self.verify_profile(profile)
         self.profile = profile
         env = os.environ.copy()
         env.update({str(k): str(v) for k, v in cfg.get("env", {}).items()})
@@ -1122,6 +1230,12 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class RepairInput {
+    [StructLayout(LayoutKind.Sequential)] private struct LastInput { public uint size, time; }
+    [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInput input);
+    public static long InputTick() {
+        var input = new LastInput { size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+        return GetLastInputInfo(ref input) ? (long)input.time : -1;
+    }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
@@ -1145,6 +1259,13 @@ $value=[Windows.Automation.ValuePattern]::Pattern
 $target=$env:DWD_REPAIR_TARGET
 $profile=$env:DWD_REPAIR_PROFILE
 $exhaustive=$env:DWD_REPAIR_EXHAUSTIVE -eq '1'
+$boundGroup=$env:DWD_REPAIR_GROUP
+function MatchesWorkGroup($entry) {
+    if (!$boundGroup) { return $true }
+    $label=$entry.Tab.Current.Name
+    return $label.EndsWith((' - 属于“'+$boundGroup+'”群组'),[StringComparison]::Ordinal) -or
+           $label.EndsWith((' - Part of group '+$boundGroup),[StringComparison]::Ordinal)
+}
 function Property($property,$expected) {
     [Windows.Automation.PropertyCondition]::new($property,$expected)
 }
@@ -1230,27 +1351,53 @@ function IsTarget([string]$address) {
 }
 function CheckIdle($window) {
     $docs=$window.FindAll($scope::Descendants,(Property $e::ControlTypeProperty $types::Document))
+    # A minimized Chrome window may expose only its tab strip.
+    if ($boundGroup -and !$docs.Count) {
+        $handle=[IntPtr]$window.Current.NativeWindowHandle
+        $state=$window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState
+        if ($state -eq [Windows.Automation.WindowVisualState]::Minimized) {
+            $script:minimizedForCheck=$handle
+            $script:previousFocus=[RepairInput]::GetForegroundWindow()
+            [void][RepairInput]::ShowWindow($handle,4)
+        }
+        for($i=0;$i -lt 8 -and !$docs.Count;$i++) {
+            Start-Sleep -Milliseconds 175
+            $docs=$window.FindAll($scope::Descendants,(Property $e::ControlTypeProperty $types::Document))
+        }
+    }
     $page=@($docs | Where-Object {
         $pattern=$null
         $_.TryGetCurrentPattern($value,[ref]$pattern) -and (IsTarget $pattern.Current.Value)
     })
     if ($page.Count -ne 1) { throw '绑定原页暂不能核对草稿及生成状态' }
-    $nodes=$page[0].FindAll($scope::Descendants,[Windows.Automation.Condition]::TrueCondition)
+    $nodes=$page[0].FindAll($scope::Descendants,[Windows.Automation.OrCondition]::new(
+        (Property $e::ControlTypeProperty $types::Edit),(Property $e::ControlTypeProperty $types::Button),
+        (Property $e::ControlTypeProperty $types::ProgressBar)))
     foreach ($node in $nodes) {
+        if ($node.Current.ControlType -eq $types::ProgressBar -and !$node.Current.IsOffscreen) {
+            throw '绑定原页仍有任务执行，稍后核对'
+        }
         $name=$node.Current.Name
-        if ($name -match '^(停止回答|停止生成|停止响应|停止回复|Stop generating|Stop response|Stop|移除文件|Remove file)(?:$|\s|[：:])') {
+        if ($name -match '^(停止回答|停止生成|停止响应|停止回复|停止输出|Stop generating|Stop response|Stop|(?:移除|删除|取消上传)(?:此|该)?(?:文件|图片|图像|附件|预览)|(?:Remove|Delete|Cancel upload)(?: this)? (?:file|image|attachment|preview)|正在上传|Uploading)(?:$|\s|[：:，,])') {
             throw '绑定原页仍在生成或有待发送附件，稍后核对'
         }
     }
     $editors=@($nodes | Where-Object { $_.Current.ControlType -eq $types::Edit -and
         $_.Current.Name -match '^(为 Gemini 输入提示|Enter a prompt for Gemini)$' })
     if ($editors.Count -ne 1) { throw '绑定原页编辑区暂不能核对' }
+    if ($boundGroup -and $env:DWD_REPAIR_STALE_TEXT -eq '1' -and !$editors[0].Current.HasKeyboardFocus) { return }
     $text=$null
     if ($editors[0].TryGetCurrentPattern($value,[ref]$text)) { $draft=$text.Current.Value }
     elseif ($editors[0].TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$text)) {
         $draft=$text.DocumentRange.GetText(-1)
     } else { throw '绑定原页草稿暂不能读取' }
-    if (("$draft").Trim()) { throw '绑定原页有未发送草稿，稍后核对' }
+    $draft=("$draft").Trim()
+    if ($boundGroup -and $draft -match '^(问问 Gemini|Ask Gemini|为 Gemini 输入提示|Enter a prompt for Gemini)$') {
+        $ready=@($nodes | Where-Object { $_.Current.ControlType -eq $types::Button -and $_.Current.IsEnabled -and
+            $_.Current.Name -match '^(发送|发送消息|提交|Send|Send message|Submit)$' })
+        if (!$ready.Count) { return }
+    }
+    if ($draft) { throw '绑定原页有未发送草稿，稍后核对' }
 }
 function CloseGroup($window,$group) {
     $hwnd=[IntPtr]$window.Current.NativeWindowHandle
@@ -1281,6 +1428,24 @@ function CloseGroup($window,$group) {
     }
     if ($buttons.Count -ne 1 -or !(IsTarget (CurrentAddress $window))) { throw '未能核对关闭标签页组操作' }
     $buttons[0].GetCurrentPattern($invoke).Invoke()
+}
+function TrackChromeActivation($handle,$before,$tick,$selected) {
+    # Some builds activate Chrome as a side effect of revealing or selecting a tab.
+    if ($boundGroup -and $tick -ge 0 -and $before -ne $handle -and
+        [RepairInput]::GetForegroundWindow() -eq $handle -and
+        [RepairInput]::InputTick() -eq $tick -and $selected.Current.IsSelected) {
+        $script:restoreForeground=$before
+        $script:foregroundTarget=$handle
+        if ($script:minimizedForCheck -eq $handle) { $script:previousFocus=$handle }
+        return $handle
+    }
+    return $before
+}
+function RestoreCheckedWindow {
+    if ($script:minimizedForCheck -and [RepairInput]::GetForegroundWindow() -eq $script:previousFocus) {
+        [void][RepairInput]::ShowWindow($script:minimizedForCheck,7)
+    }
+    $script:minimizedForCheck=[IntPtr]::Zero
 }
 $closed=0
 $found=0
@@ -1315,7 +1480,28 @@ for ($pass=0;$pass -lt 12;$pass++) {
                 }
             }
             $candidates=$tabs
-        } else { $candidates=@($tabs | Where-Object { $_.Name -match $env:DWD_REPAIR_SERVICE }) }
+        } else {
+            $candidates=@($tabs | Where-Object {
+                if ($boundGroup) { MatchesWorkGroup $_ } else { $_.Name -match $env:DWD_REPAIR_SERVICE }
+            })
+        }
+        if ($boundGroup) {
+            $headers=@($container.FindAll($scope::Children,(Property $e::ClassNameProperty 'TabGroupHeader')))
+            foreach ($header in $headers) {
+                $name=$header.Current.Name
+                if (!($name.StartsWith(('分组“'+$boundGroup+'”'),[StringComparison]::Ordinal) -or
+                      $name.StartsWith(('Group "'+$boundGroup+'"'),[StringComparison]::Ordinal) -or
+                      $name -ceq $boundGroup)) { continue }
+                $size=[regex]::Match($name,'”\s*-\s*(\d+)\s*个标签页')
+                if ($size.Success -and [int]$size.Groups[1].Value -gt $candidates.Count) {
+                    throw '成员标签列表尚未完整显示，等待核对'
+                }
+                $expansion=$null
+                if (!$header.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$expansion) -or
+                    $expansion.Current.ExpandCollapseState -ne [Windows.Automation.ExpandCollapseState]::Expanded -or
+                    !$candidates.Count) { throw '当前成员标签组暂未完整显示，等待核对' }
+            }
+        }
         if (!$candidates.Count) { continue }
         # Unattended deliveries may temporarily raise this window; the original foreground
         # window is restored in the outer finally. Non-automated callers keep the old rule.
@@ -1326,6 +1512,18 @@ for ($pass=0;$pass -lt 12;$pass++) {
         $last=$original
         $foreground=[RepairInput]::GetForegroundWindow()
         $hwnd=[IntPtr]$window.Current.NativeWindowHandle
+        if ($boundGroup) {
+            if ($window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState -eq
+                    [Windows.Automation.WindowVisualState]::Minimized) {
+                $script:minimizedForCheck=$hwnd
+                $script:previousFocus=$foreground
+                $revealTick=[RepairInput]::InputTick()
+                [void][RepairInput]::ShowWindow($hwnd,4)
+                Start-Sleep -Milliseconds 160
+                $foreground=TrackChromeActivation $hwnd $foreground $revealTick $original
+            }
+            $candidates=@($candidates | Sort-Object { !$_.Tab.GetCurrentPattern($selection).Current.IsSelected })
+        }
         try {
             foreach ($entry in $candidates) {
                 $tab=$entry.Tab
@@ -1333,16 +1531,20 @@ for ($pass=0;$pass -lt 12;$pass++) {
                 if (!$last.Current.IsSelected -or [RepairInput]::GetForegroundWindow() -ne $foreground) {
                     throw '用户已切换窗口或标签，停止核对'
                 }
+                $selectionTick=-1
                 if (!$select.Current.IsSelected) {
-                    if ($foreground -ne $hwnd) { throw '需前台化：当前无法核对日常 Chrome 的其他标签' }
+                    if ($boundGroup -and $foreground -ne $hwnd) { $selectionTick=[RepairInput]::InputTick() }
+                    if (!$boundGroup -and $foreground -ne $hwnd) { throw '需前台化：当前无法核对日常 Chrome 的其他标签' }
                     $select.Select()
                     $last=$select
+                    $foreground=TrackChromeActivation $hwnd $foreground $selectionTick $select
                 }
                 # Let Chrome publish the selected tab's address before classifying it.
                 for ($i=0;$i -lt 10 -and !$select.Current.IsSelected;$i++) { Start-Sleep -Milliseconds 65 }
                 if (!$select.Current.IsSelected) { throw '未能选择待核对的 Chrome 标签' }
                 Start-Sleep -Milliseconds 120
                 $address=CurrentAddress $window
+                $foreground=TrackChromeActivation $hwnd $foreground $selectionTick $select
                 if (!$select.Current.IsSelected -or [RepairInput]::GetForegroundWindow() -ne $foreground -or
                     (CurrentAddress $window) -cne $address) {
                     throw 'Chrome 标签或地址发生变化，等待复核'
@@ -1357,10 +1559,13 @@ for ($pass=0;$pass -lt 12;$pass++) {
                 break
             }
         } finally {
-            if (!$match) { RestoreTab $original $last $foreground }
+            if (!$match) {
+                RestoreTab $original $last $foreground
+                if ($boundGroup) { RestoreCheckedWindow; RestoreForegroundAfterInventory }
+            }
         }
         if (!$match) { continue }
-        if (!$match.Tab.GetCurrentPattern($selection).Current.IsSelected -or !(IsTarget (CurrentAddress $window))) {
+        if (!(MatchesWorkGroup $match) -or !$match.Tab.GetCurrentPattern($selection).Current.IsSelected -or !(IsTarget (CurrentAddress $window))) {
             throw '原页已切换，停止关闭'
         }
         if ($env:DWD_REPAIR_REQUIRE_IDLE -eq '1') {
@@ -1370,18 +1575,36 @@ for ($pass=0;$pass -lt 12;$pass++) {
                 throw
             }
         }
-        $runtime=$match.Tab.GetRuntimeId() -join ','
-        $single=$match.Group -and @($tabs | Where-Object {
-            $_.Group -and [Windows.Automation.Automation]::Compare($_.Group,$match.Group)
-        }).Count -eq 1
-        $buttons=@($match.Tab.FindAll($scope::Descendants,(Property $e::ControlTypeProperty $types::Button)) |
-            Where-Object { $_.Current.Name -match '^(关闭|Close)(?:\s+tab)?$' })
-        if (!$last.Current.IsSelected -or [RepairInput]::GetForegroundWindow() -ne $foreground -or
-            !(IsTarget (CurrentAddress $window))) { throw '用户已切换窗口或标签，停止关闭' }
-        if ($buttons.Count -eq 1) {
-            $buttons[0].GetCurrentPattern($invoke).Invoke()
-        } elseif ($single) { CloseGroup $window $match.Group }
-        else { throw '未能唯一找到原标签的关闭按钮' }
+        try {
+            if ($boundGroup) {
+                $request=$env:DWD_REPAIR_BINDING | ConvertFrom-Json
+                if (!$request -or $request.target -cne $target) { throw '缺少本轮绑定凭据' }
+                $bound=& $request.exe --gemini-sidecar-session $request.work $target $request.kind $request.item | Out-String
+                if ($LASTEXITCODE -ne 0) { throw '本轮绑定已变化，未关闭标签' }
+                $bound=$bound | ConvertFrom-Json
+                if (!$bound.replaceDetachedTab -or $bound.workId -cne $request.work -or $bound.target -cne $target -or
+                    $bound.botScope -cne $request.bot -or ($request.kind -eq 'reply' -and $bound.pending.BatchId -cne $request.item) -or
+                    ($request.kind -eq 'direct' -and $bound.direct.Id -cne $request.item)) {
+                    throw '本群 Bot、绑定或投递状态已变化，未关闭标签'
+                }
+                CheckIdle $window
+            }
+            $runtime=$match.Tab.GetRuntimeId() -join ','
+            $single=$match.Group -and @($tabs | Where-Object {
+                $_.Group -and [Windows.Automation.Automation]::Compare($_.Group,$match.Group)
+            }).Count -eq 1
+            $buttons=@($match.Tab.FindAll($scope::Descendants,(Property $e::ControlTypeProperty $types::Button)) |
+                Where-Object { $_.Current.Name -match '^(关闭|Close)(?:\s+tab)?$' })
+            if (!(MatchesWorkGroup $match) -or !$last.Current.IsSelected -or [RepairInput]::GetForegroundWindow() -ne $foreground -or
+                !(IsTarget (CurrentAddress $window))) { throw '用户已切换窗口或标签，停止关闭' }
+            if ($buttons.Count -eq 1) {
+                $buttons[0].GetCurrentPattern($invoke).Invoke()
+            } elseif ($single -and !$boundGroup) { CloseGroup $window $match.Group }
+            else { throw '未能唯一找到原标签的关闭按钮' }
+        } catch {
+            if ($boundGroup) { RestoreTab $original $last $foreground }
+            throw
+        }
         $remaining=$true
         for ($i=0;$i -lt 14 -and $remaining;$i++) {
             Start-Sleep -Milliseconds 100
@@ -1391,6 +1614,13 @@ for ($pass=0;$pass -lt 12;$pass++) {
         }
         if ($remaining) { throw 'Chrome 尚未确认目标标签已关闭' }
         $closed++
+        if ($boundGroup -and [RepairInput]::GetForegroundWindow() -eq $foreground) {
+            try {
+                if (!$original.Current.IsSelected) { $original.Select() }
+            } catch [Windows.Automation.ElementNotAvailableException] {}
+        }
+        RestoreCheckedWindow
+        if ($boundGroup) { RestoreForegroundAfterInventory }
         break
     }
     if (!$match) {
@@ -1424,6 +1654,7 @@ for ($pass=0;$pass -lt 12;$pass++) {
 }
 throw '关闭次数达到上限，停止恢复'
 } finally {
+    RestoreCheckedWindow
     if (!($env:DWD_REPAIR_KEEP_ACTIVATED -eq '1' -and $activated)) { RestoreForegroundAfterInventory }
     if ($addressGateHeld) { $addressGate.ReleaseMutex() }
     $addressGate.Dispose()
@@ -1432,8 +1663,19 @@ throw '关闭次数达到上限，停止恢复'
 
 
 def daily_tab_operation(profile, model, target, timeout, require_idle=False, inspect=False,
-                        activate=False, auto_foreground=False, detail=False, exhaustive=False, keep_activated=False):
+                        activate=False, auto_foreground=False, detail=False, exhaustive=False, keep_activated=False,
+                        detached_group=None, discard_stale=False, binding=None):
+    if detached_group is not None:
+        if (model != "Gemini" or not is_default_chrome(profile) or not require_idle or
+            not detached_group.startswith("DailyWorkDesk-") or not detached_group[len('DailyWorkDesk-'):].strip() or
+            any(ord(c) < 32 for c in detached_group) or len(detached_group) > 80 or
+            auto_foreground or activate or exhaustive):
+            raise ConfigurationError("invalid-detached-tab-scope")
+        check_target(model, target)
     env = dict(os.environ, DWD_REPAIR_PROFILE=os.path.abspath(profile).rstrip(os.sep),
+               DWD_REPAIR_GROUP=detached_group or "",
+               DWD_REPAIR_BINDING=json.dumps(binding) if binding is not None else "",
+               DWD_REPAIR_STALE_TEXT="1" if detached_group and discard_stale else "0",
                DWD_REPAIR_TARGET=target, DWD_REPAIR_REQUIRE_IDLE="1" if require_idle else "0",
                DWD_REPAIR_INSPECT="1" if inspect or activate else "0",
                DWD_REPAIR_ACTIVATE="1" if activate else "0",
@@ -1509,11 +1751,13 @@ def close_bound_tabs(profile, model, target, timeout=45, require_idle=False):
 
 
 class GeminiSidecarReader:
-    def __init__(self, profile, cursors=None, allow_window_fallback=True, recover_completed_copy=False):
+    def __init__(self, profile, cursors=None, allow_window_fallback=True, recover_completed_copy=False,
+                 preview_reader=None):
         self.profile = profile
         self.cursors = cursors
         self.allow_window_fallback = allow_window_fallback
         self.recover_completed_copy = recover_completed_copy
+        self.preview_reader = preview_reader
 
     @staticmethod
     def view_turns(view):
@@ -1632,6 +1876,19 @@ class GeminiSidecarReader:
         if raw is None:
             raise TabNotObservable("等待绑定原页载入")
         return decode_extraction(raw)
+
+    def evaluate(self, target, body):
+        check_target("Gemini", target)
+        count, raw = ExistingConversationTab(self.profile).read(
+            target, "()=>{" + body + "}", exact=True, allow_slash=True)
+        if count != 1 or not isinstance(raw, str):
+            raise TabNotObservable("等待绑定原页唯一连接")
+        return raw
+
+    def capture_generated_image_previews(self, target, images):
+        if self.preview_reader is None:
+            return []
+        return self.preview_reader.capture_generated_image_previews(target, images)
 
 
 MODEL_CHECK = """
@@ -1792,29 +2049,53 @@ GEMINI_UPLOAD_MENU_ITEMS = r"""
 
 
 GEMINI_PREVIEW_ORDER = r"""
+            function explicitPreviewName(chip){
+                return chip.getAttribute('data-file-name') ||
+                    chip.querySelector('[data-file-name]')?.getAttribute('data-file-name');
+            }
+
+            function documentPreviewMatches(chip,name){
+                if(imageNames.includes(name) || previewImage(chip)) return false;
+                const suffix=name.match(/\.[^.\s]+$/)?.[0];
+                if(!suffix) return false;
+                const stored=explicitPreviewName(chip);
+                if(stored) return stored===name;
+                const stem=name.slice(0,-suffix.length);
+                const shown=(chip.innerText || '').trim().split(/\r?\n/)[0];
+                if(shown===name || shown===stem) return true;
+                const halves=shown.split(/\.{3}|…/);
+                if(halves.length!==2) return false;
+                const [prefix,end]=halves;
+                const withoutSuffix=end.endsWith(suffix) ? end.slice(0,-suffix.length) : end;
+                return prefix.length+withoutSuffix.length>=4 &&
+                    [prefix,withoutSuffix].every(part=>!part || part.length>=2) &&
+                    prefix.length+withoutSuffix.length<=stem.length && stem.startsWith(prefix) && stem.endsWith(withoutSuffix);
+            }
+
             function previewOrder(){
                 if(chips.length!==expected.length || chips.some(n=>n.querySelector('.loading,[aria-busy="true"]'))) return null;
                 const draft=window.__dailyWorkDeskOwnedDraft;
                 const selected=draft?.key===key && draft.editor===editor && draft.selectedFiles;
+                const expectedSorted=expected.slice().sort();
                 const picked=Array.isArray(selected) && selected.length===expected.length &&
-                    selected.slice().sort().every((n,i)=>n===expected.slice().sort()[i]);
+                    selected.slice().sort().every((n,i)=>n===expectedSorted[i]);
                 const available=chips.slice(), order=[];
                 const known=draft?.dailyVerifiedChips || [];
+                const displayedName=chip=>explicitPreviewName(chip) || chipName(chip);
+                const fullNames=available.map(displayedName);
                 for(const name of expected){
                     const matches=available.filter(chip=>{
-                        const label=chipName(chip), previous=known[order.length];
+                        const label=displayedName(chip), previous=known[order.length];
                         if(previous?.src) return previous.src===previewImage(chip);
                         if(known.some(x=>x!==previous && (x.chip===chip || (x.src && x.src===previewImage(chip))))) return false;
                         if(label===name) return true;
-                        if(picked && imageNames.includes(name) && (imageNames.length===1 || draft.dailySequential && order.length===known.length) &&
+                        if(!picked || explicitPreviewName(chip) || expected.includes(label)) return false;
+                        if(imageNames.includes(name) && (imageNames.length===1 || draft.dailySequential && order.length===known.length) &&
                             /^(?:|image(?: preview)?|图片(?:预览)?|预览图片)$/i.test(label.trim()) && previewImage(chip))
                             return true;
-                        if(!picked || !/\.docx$/i.test(name)) return false;
-                        const stem=name.slice(0,-5), shown=(chip.innerText || '').trim().split(/\r?\n/)[0];
-                        if(shown===stem) return true;
-                        const halves=shown.split(/\.\.\.|…/);
-                        return halves.length===2 && halves.join('').replace(/\.docx$/i,'').length>=4 && halves.every(part=>!part || part.length>=2) &&
-                            [stem,name].some(full=>full.startsWith(halves[0]) && full.endsWith(halves[1]));
+                        const candidates=expected.filter(file=>documentPreviewMatches(chip,file) &&
+                            (file===name || !fullNames.includes(file)));
+                        return candidates.length===1 && candidates[0]===name && !fullNames.includes(name);
                     });
                     if(matches.length!==1) return null;
                     order.push(matches[0]);
@@ -2229,6 +2510,16 @@ class BoundGeminiCommand:
                 return decode_extraction(self.evaluate_bound(target, "return (" + EXTRACT + ")(true);"))
         return decode_extraction(self.evaluate_bound(target, "return (" + EXTRACT + ")(true);"))
 
+    def composer_snapshot(self, target):
+        # No transcript extraction, attachment-history lookup or synthetic user rows.
+        result = self.evaluate(target, GEMINI_FORM_PROBE + r"""
+            const state = streaming ? 'BUSY' : editor && form ? 'READY' : 'WAIT';
+            return 'DWD_COMPOSER_'+state+'_'+String(performance.timeOrigin)+'_END';""")
+        match = re.search(r'DWD_COMPOSER_(READY|BUSY|WAIT)_([0-9.]+)_END', result.split('### Ran', 1)[0])
+        state, epoch = match.groups() if match else ("WAIT", None)
+        return {"Thread": target, "State": {"READY": "已同步", "BUSY": "生成中", "WAIT": "等待绑定原页输入区就绪"}[state],
+                "ComposerOnly": True, "PageEpoch": epoch, "Messages": [], "ReceiptHistorySafe": False}
+
     def dismiss_bound_attachment_viewer(self, target):
         result = self.evaluate_bound(target, NATIVE_CLICK_WAIT + GEMINI_ACTIVE + r"""
             const visible=node=>node.getClientRects().length && !node.closest('[hidden],[aria-hidden=true]');
@@ -2276,6 +2567,116 @@ class BoundGeminiCommand:
         if '"DWD_PASSIVE_TAB_CHANGED"' in status:
             raise TabNotObservable("绑定原页地址发生变化，等待重新核对", observation_code="page-changed")
         return result
+
+    def capture_generated_image_previews(self, target, images):
+        check_target("Gemini", target)
+        code = "async page=>{const target=" + json.dumps(target) + ", images=" + json.dumps(images) + ";" + r"""
+          const tabs=page.context().pages().filter(tab=>{
+            const u=new URL(tab.url());
+            return !u.username && !u.password && !u.hash && u.origin+u.pathname.replace(/\/$/,'')===target;
+          });
+          if(tabs.length!==1) return null;
+          const bound=tabs[0];
+          const pageUrl=bound.url();
+          const results=[];
+          for(const [replyId, index, expectedSource] of images){
+            let image=null, preview=null;
+            try{
+              if(bound.url()!==pageUrl || !/^r_[0-9a-f]{8,64}$/i.test(replyId)) break;
+              const body=bound.locator('[id="model-response-message-content'+replyId+'"]');
+              if(await body.count()!==1){results.push(null);continue;}
+              image=await body.evaluateHandle((root,slot)=>[...root.querySelectorAll('img')]
+                .filter(img=>img.getClientRects().length && !img.closest('[hidden],[aria-hidden="true"]') &&
+                    (img.matches('generated-image img,generated-image-viewer img,img[data-generated-image]') ||
+                     /(?:AI\s*生成|\bAI[ -]generated\b)/i.test(img.getAttribute('alt')||'')))[slot] || null,index);
+              const element=image.asElement();
+              if(!element || !await element.isVisible()){results.push(null);continue;}
+              const address=await image.evaluate(img=>img.complete && img.naturalWidth>0 ?
+                  img.currentSrc || img.getAttribute('src') : null);
+              if(!address || (expectedSource && address!==expectedSource)){results.push(null);continue;}
+              const pixels=await image.evaluate((img,source)=>{
+                if(!img.isConnected || (img.currentSrc||img.src)!==source) return null;
+                const canvas=document.createElement('canvas');
+                const k=Math.min(1,1200/img.naturalWidth,900/img.naturalHeight);
+                canvas.width=Math.max(1,Math.floor(k*img.naturalWidth));
+                canvas.height=Math.max(1,Math.floor(k*img.naturalHeight));
+                try{
+                  canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+                  return canvas.toDataURL('image/png').split(',')[1];
+                }catch{return null;}
+              },address);
+              if(pixels && pixels.length<=2800000 && bound.url()===pageUrl){results.push(pixels);continue;}
+              // Render only this image. A reply screenshot can include the
+              // floating composer or another control above the image.
+              preview=await image.evaluateHandle((img,src)=>{
+                if((!document.hidden && document.hasFocus()) || (img.currentSrc||img.src)!==src ||
+                    !/^(?:https:\/\/|blob:|data:image\/)/i.test(src)) return null;
+                const scale=Math.min(1,960/img.naturalWidth,720/img.naturalHeight,
+                    (innerWidth-24)/img.naturalWidth,(innerHeight-24)/img.naturalHeight);
+                if(scale<=0) return null;
+                const clone=new Image();
+                clone.setAttribute('aria-hidden','true');
+                clone.referrerPolicy=img.referrerPolicy;
+                if(img.crossOrigin!==null) clone.crossOrigin=img.crossOrigin;
+                clone.style.cssText='all:initial!important;position:fixed!important;left:8px!important;top:8px!important;'
+                  +'z-index:2147483647!important;pointer-events:none!important;display:block!important;background:white!important;'
+                  +'width:'+Math.floor(img.naturalWidth*scale)+'px!important;height:'+Math.floor(img.naturalHeight*scale)+'px!important';
+                clone.src=src;
+                const active=()=>{if(!document.hidden && document.hasFocus()) clone.dwdDispose();};
+                document.addEventListener('visibilitychange',active);
+                window.addEventListener('focus',active);
+                const timeout=setTimeout(()=>clone.dwdDispose(),4000);
+                clone.dwdDispose=()=>{
+                  window.removeEventListener('focus',active);
+                  document.removeEventListener('visibilitychange',active);
+                  clearTimeout(timeout);
+                  clone.remove();
+                };
+                document.documentElement.appendChild(clone);
+                return clone;
+              },address);
+              const clip=await preview.evaluate(async node=>{
+                if(!node) return null;
+                await Promise.race([node.decode().catch(()=>{}),new Promise(resolve=>setTimeout(resolve,700))]);
+                if(!node.isConnected || !node.complete || !node.naturalWidth ||
+                  (!document.hidden && document.hasFocus())) return null;
+                const rect=node.getBoundingClientRect();
+                // A modal or native top layer can still paint above the clone.
+                node.style.setProperty('pointer-events','auto','important');
+                try{
+                  const points=[[rect.left+1,rect.top+1],[rect.right-1,rect.top+1],
+                    [rect.left+1,rect.bottom-1],[rect.right-1,rect.bottom-1],
+                    [rect.left+rect.width/2,rect.top+rect.height/2]];
+                  return points.every(([x,y])=>document.elementFromPoint(x,y)===node) ?
+                    {x:rect.left,y:rect.top,width:rect.width,height:rect.height} : null;
+                }finally{node.style.setProperty('pointer-events','none','important');}
+              });
+              if(!clip){results.push(null);continue;}
+              const png=await bound.screenshot({clip,type:'png',scale:'css',caret:'initial',timeout:1800});
+              const verified=bound.url()===pageUrl && await preview.evaluate(node=>!!node?.isConnected) &&
+                await image.evaluate((img,source)=>
+                  img.isConnected && img.closest('[id^="model-response-message-content"]')?.id===source[0] &&
+                  (img.currentSrc || img.getAttribute('src'))===source[1],
+                  ['model-response-message-content'+replyId,address]);
+              results.push(verified && png.length<=2*1024*1024 ? png.toString('base64') : null);
+            }catch{results.push(null);}
+            finally{
+              if(preview){
+                await preview.evaluate(node=>node?.dwdDispose()).catch(()=>{});
+                await preview.dispose().catch(()=>{});
+              }
+              if(image) await image.dispose().catch(()=>{});
+            }
+          }
+          if(results.length!==images.length || bound.url()!==pageUrl) return null;
+          return await bound.evaluate(values=>'DWD_SHARED_JSON_'+btoa(JSON.stringify(values)),results);
+        }"""
+        try:
+            raw = self.reader.tool("browser_run_code_unsafe", {"code": code}).split("### Ran", 1)[0]
+            value = decode_extraction(raw)
+            return value if isinstance(value, list) and len(value) == len(images) else []
+        except (RuntimeError, OSError, ValueError, TypeError, TabNotObservable):
+            return []
 
     def apply_model(self, target, settings):
         if not settings:
@@ -2351,25 +2752,63 @@ class BoundGeminiCommand:
         })();""")
         return '"DWD_EMPTY"' in result.split('### Ran', 1)[0]
 
-    def reset_direct_composer(self, target, boundary):
-        # A direct request approved to replace the draft owns only the unsent composer.
+    def reset_direct_composer(self, target, boundary, current_key=None):
+        # The scheduler has already reserved this exact target and request. Only
+        # the unsent composer is mutable. A live owner of this batch must resume.
+        args = json.dumps([boundary, current_key, target])
         result = self.evaluate(target, NATIVE_CLICK_WAIT + GEMINI_NATIVE_CLICK +
-            GEMINI_PREVIEW_REMOVE + "const boundary=" + json.dumps(boundary) +
-            ";return (async()=>{const read=()=>{" + GEMINI_FORM_PROBE + r"""
-                if(!editor || !form || streaming || !nativeClickBoundary(boundary) || priorNativeClickPending())
-                    return null;
+            GEMINI_PREVIEW_REMOVE + "const [boundary,currentKey,expectedComposerUrl]=" + args +
+            ";return (async()=>{const read=()=>{" + GEMINI_FORM_PROBE + GEMINI_REGISTERED_IMAGE + r"""
+                if(!editor || !form || streaming || !nativeClickBoundary(boundary) ||
+                    location.origin+location.pathname.replace(/\/$/,'')!==expectedComposerUrl ||
+                    [...document.querySelectorAll('[role=dialog],[role=menu],[aria-modal=true]')].some(node=>
+                        node.getClientRects().length && !node.closest('[hidden],[aria-hidden=true]'))) return null;
                 const scope=editor.closest('input-area-v2,input-area,chat-input') || form;
-                if(!scope.contains(editor) || scope.closest('user-query,model-response')) return null;
-                return {editor,scope,chips,text:editor.innerText,
+                if(!scope.contains(editor) || scope.closest('user-query,model-response') ||
+                    scope.querySelector('user-query,model-response')) return null;
+                const cards=new Set(chips);
+                const add=card=>{
+                    if(!card || !scope.contains(card) || card.contains(editor)) return false;
+                    if([...cards].some(other=>other.contains(card))) return true;
+                    for(const other of cards) if(card.contains(other)) cards.delete(other);
+                    cards.add(card);
+                    return true;
+                };
+                for(const el of scope.querySelectorAll('uploader-file-preview,.file-preview,.file-preview-container,gem-attachment,.gem-attachment,[data-file-name]')){
+                    if(!el.getClientRects().length || el.closest('[hidden],[aria-hidden=true]') || editor.contains(el)) continue;
+                    if(!add(el)) return null;
+                }
+                for(const node of registeredImageCandidates()){
+                    if([...cards].some(card=>card.contains(node))) continue;
+                    if(!add(registeredImageCard(node) || registeredImageRemoveCard(node))) return null;
+                }
+                return {editor,scope,chips:[...cards],text:editor.innerText,
                     inputs:[...scope.querySelectorAll('input[type=file]')].filter(node=>node.files?.length)};
             };
             const initial=read();
             if(!initial) return 'DWD_RESET_WAIT';
             const {editor,scope,text}=initial;
-            const unchanged=s=>s && s.editor===editor && s.scope===scope && s.text===text;
+            const owner=window.__dailyWorkDeskOwnedDraft;
+            if(priorNativeClickPending()){
+                const active=window.__dailyWorkDeskNativeClicks.active;
+                const previousKey=active.key || (owner?.clicked && owner.key);
+                if(!currentKey || !previousKey || previousKey===currentKey || typeof active.stop!=='function')
+                    return 'DWD_RESET_WAIT';
+                active.stop(); // Never release a persisted claim or discard its confirmed proof.
+            }
+            if(currentKey && owner?.key===currentKey && !owner.released){
+                if(owner.clicked || owner.unownedFileSelection) return 'DWD_RESET_WAIT';
+                if(owner.editor===editor) return 'DWD_RESET_RESUME';
+            }
+            const originalFiles=new Set(initial.inputs.flatMap(input=>[...input.files]));
+            const unchanged=s=>s && s.editor===editor && s.scope===scope && s.text===text &&
+                window.__dailyWorkDeskOwnedDraft===owner && !priorNativeClickPending() &&
+                s.inputs.every(input=>[...input.files].every(file=>originalFiles.has(file)));
             const deadline=performance.now()+3500;
             let current=initial;
             if(!previewRemoveControls(current.chips,scope)) return 'DWD_RESET_WAIT';
+            owner?.selectionObserver?.abort();
+            owner?.dailyActivation?.abort();
             while(current.chips.length){
                 const before=current.chips.slice();
                 const button=previewRemoveControls(before,scope)?.[0];
@@ -2386,6 +2825,7 @@ class BoundGeminiCommand:
             if(!unchanged(read())) return 'DWD_RESET_WAIT';
             for(const input of current.inputs){
                 if(!input.isConnected || !scope.contains(input)) return 'DWD_RESET_WAIT';
+                if(!unchanged(read())) return 'DWD_RESET_WAIT';
                 input.value='';
                 input.dispatchEvent(new Event('change',{bubbles:true}));
             }
@@ -2398,13 +2838,15 @@ class BoundGeminiCommand:
                 if(!document.execCommand('delete')) return 'DWD_RESET_WAIT';
             }
             const verified=read();
-            if(!verified || verified.editor!==editor || verified.scope!==scope ||
-                verified.text.trim() || verified.chips.length || verified.inputs.length) return 'DWD_RESET_WAIT';
+            if(!verified || verified.editor!==editor || verified.scope!==scope || priorNativeClickPending() ||
+                window.__dailyWorkDeskOwnedDraft!==owner || verified.text.trim() || verified.chips.length ||
+                verified.inputs.length) return 'DWD_RESET_WAIT';
             const previous=window.__dailyWorkDeskOwnedDraft;
             if(previous){previous.released=true;window.__dailyWorkDeskOwnedDraft=null;}
             return 'DWD_RESET_EMPTY';
         })();""")
-        return '"DWD_RESET_EMPTY"' in result.split('### Ran', 1)[0]
+        status = result.split('### Ran', 1)[0]
+        return '"DWD_RESET_EMPTY"' in status or bool(current_key and '"DWD_RESET_RESUME"' in status)
 
     def record_not_clicked(self, request, action, *args):
         result = subprocess.run([request["executable"], action, *args], capture_output=True, timeout=8, check=True,
@@ -2536,7 +2978,7 @@ class BoundGeminiCommand:
                 direct.get("Anchor") and not direct.get("QuestionId")):
                 direct["ClickNativeId"] = native_id
                 self.direct(request, reply)
-        if not recorded_any:
+        if not recorded_any and not current_gemini_send(request):
             # The in-page click ledger is scoped to one epoch and one tab. A reload, a
             # tab switch, or reading the same conversation from the other bound browser
             # leaves the message delivered but its ledger proof invisible. The workbench
@@ -2725,7 +3167,8 @@ class BoundGeminiCommand:
     def deliver_ready(self, request, snapshot):
         pending = request["pending"]
         target = request["target"]
-        if self.waiting_for_earlier_click(target):
+        current_only = current_gemini_send(request)
+        if not current_only and self.waiting_for_earlier_click(target):
             self.observe_upload("prior-receipt-pending")
             return "等待上一轮 Gemini 原生回执"
         files = pending.get("Files") or []
@@ -2740,10 +3183,17 @@ class BoundGeminiCommand:
             if not isinstance(self.upload_hashes, list) or len(self.upload_hashes) != len(files):
                 self.observe_upload("staged-attachment-invalid")
                 return "本机暂存附件缺少内容核验记录，等待核对原件"
-        prompts = [row["Id"] for row in snapshot["Messages"] if row["Author"] == "用户"]
-        if not prompts:
+        anchor = delivery_boundary(snapshot)
+        if not anchor:
             self.observe_upload("bound-history-unreadable")
             return "等待核对原页最近一条提问"
+        if current_only:
+            if not self.begin_preparation(request, "reply", pending["BatchId"]):
+                self.observe_upload("prior-receipt-pending")
+                return "等待已开始准备的 Gemini 消息投递完成"
+            if not self.reset_direct_composer(target, (anchor, snapshot.get("PageEpoch")), key):
+                self.observe_upload("composer-not-ready")
+                return "未确认本轮输入区就绪，未发送"
         attempt = uuid4().hex
         stale_draft = False
         if self.registered_single_image:
@@ -2754,13 +3204,13 @@ class BoundGeminiCommand:
             if path.stat().st_size > 50 * 1024 * 1024:
                 self.observe_upload("unsupported-attachment")
                 return "后台投递单批附件超过 50 MB"
-            checked, previous_attempt, stale_draft = self.registered_image_preflight(target, key, path, (prompts[-1], epoch))
+            checked, previous_attempt, stale_draft = self.registered_image_preflight(target, key, path, (anchor, epoch))
             if checked:
                 return checked
             if not previous_attempt and not stale_draft:
                 self.observe_upload("composer-not-ready")
                 self.apply_model(target, request.get("selection"))
-                checked, previous_attempt, stale_draft = self.registered_image_preflight(target, key, path, (prompts[-1], epoch))
+                checked, previous_attempt, stale_draft = self.registered_image_preflight(target, key, path, (anchor, epoch))
                 if checked:
                     return checked
             last_attempt = pending.get("UploadAttemptId")
@@ -2788,29 +3238,32 @@ class BoundGeminiCommand:
                     attempt = previous_attempt
             elif last_attempt and same_epoch and outcome is None:
                 attempt = last_attempt
+        if current_only and stale_draft:
+            self.observe_upload("draft-conflict")
+            return "本轮清空后输入区又有变化，未发送"
         if stale_draft and (request.get("recentUnverifiedReturn") or request.get("recentUnverifiedDirect") or
                             not snapshot.get("ReceiptHistorySafe")):
             self.observe_upload("prior-receipt-pending")
             return "等待核对上一轮 Gemini 原生回执后再清理旧草稿"
         started = (self.begin_preparation(request, "reply", pending["BatchId"], attempt, epoch) if registered else
-                   self.begin_preparation(request, "reply", pending["BatchId"]))
+                   current_only or self.begin_preparation(request, "reply", pending["BatchId"]))
         if not started:
             self.observe_upload("prior-receipt-pending")
             return "等待已开始准备的 Gemini 消息投递完成"
         if stale_draft:
-            status = self.clear_registered_image_stale_draft(target, path, (prompts[-1], epoch),
+            status = self.clear_registered_image_stale_draft(target, path, (anchor, epoch),
                                                              request.get("protectedDraftTexts") or [],
                                                              request.get("disposableImageDrafts") or {})
             if status:
                 return status
             self.apply_model(target, request.get("selection"))
-            checked, previous_attempt, stale_draft = self.registered_image_preflight(target, key, path, (prompts[-1], epoch))
+            checked, previous_attempt, stale_draft = self.registered_image_preflight(target, key, path, (anchor, epoch))
             if checked:
                 return checked
             if previous_attempt or stale_draft:
                 self.observe_upload("draft-conflict")
                 return "清理后原页编辑区再度变化，等待核对"
-        if not self.background and not ((files and self.has_pending_upload(target, key)) or
+        if not current_only and not self.background and not ((files and self.has_pending_upload(target, key)) or
                                         self.has_prepared_draft(target, key, pending["Text"])):
             self.release_owned_draft(target)
             if not self.draft_state(target, replace_text=True):
@@ -2823,7 +3276,7 @@ class BoundGeminiCommand:
                 if not self.discard_unsent_attachments(target, key):
                     return "等待原页草稿或附件可以安全替换"
         def claim_prepared(flags):
-            args = [request["executable"], "--gemini-sidecar-claim", request["workId"], pending["BatchId"], prompts[-1]]
+            args = [request["executable"], "--gemini-sidecar-claim", request["workId"], pending["BatchId"], claim_boundary(anchor, attempt)]
             args.extend((flags or "-", attempt))
             if epoch:
                 args.append(epoch)
@@ -2840,9 +3293,9 @@ class BoundGeminiCommand:
         if not self.background:
             self.apply_model(target, request.get("selection"))
         return self.send_checked(target, key, pending["Text"],
-                                 files, request["executable"], claim_prepared, replace_text=not self.background,
+                                 files, request["executable"], claim_prepared, replace_text=not current_only and not self.background,
                                  not_clicked=record_not_clicked, settings=request.get("selection"),
-                                 history_boundary=(prompts[-1], snapshot.get("PageEpoch")),
+                                 history_boundary=(anchor, snapshot.get("PageEpoch")),
                                  receipt_claim={"kind":"reply", "key":pending["BatchId"],
                                                 "attempt":attempt, "workId":request["workId"]})
 
@@ -3024,16 +3477,20 @@ class BoundGeminiCommand:
             return "等待核对本轮原页消息"
         if expired_direct_receipt_only(request):
             return "请求已过期，仅核对原页回执"
+        current_only = current_gemini_send(request)
+        boundary = delivery_boundary(reply)
         replace_text = ticket.get("ReplaceDraftText") is True
-        if reply["State"] != "已同步" or not ids:
+        if reply["State"] != "已同步" or not boundary:
             return "等待原页空闲"
-        if self.waiting_for_earlier_click(target):
+        if not current_only and self.waiting_for_earlier_click(target):
             return "等待上一轮 Gemini 原生回执"
         key = "direct:" + ticket["Id"]
         if not self.begin_preparation(request, "direct", ticket["Id"]):
             return "当前请求尚未取得准备顺序，等待 Gemini 队列"
-        resume_upload = bool((files and self.has_pending_upload(target, key)) or self.has_prepared_draft(target, key, ticket["Text"]))
-        if not replace_text and not resume_upload:
+        resume_upload = False
+        if not current_only:
+            resume_upload = bool((files and self.has_pending_upload(target, key)) or self.has_prepared_draft(target, key, ticket["Text"]))
+        if not current_only and not replace_text and not resume_upload:
             self.release_owned_draft(target)
             if not self.draft_state(target):
                 return "等待原页空闲"
@@ -3050,7 +3507,7 @@ class BoundGeminiCommand:
             attempt = uuid4().hex
 
             def claim_prepared(flags):
-                args = [request["executable"], "--gemini-direct-claim", ticket["Id"], ids[-1],
+                args = [request["executable"], "--gemini-direct-claim", ticket["Id"], claim_boundary(boundary, attempt),
                         flags or "-", attempt]
                 claim_page = "daily-backup" if request.get("dailyFallbackAnchor") or request.get("preferDaily") else reply.get("PageEpoch")
                 if claim_page:
@@ -3066,20 +3523,23 @@ class BoundGeminiCommand:
                 return "未点击发送，等待重新核对网页"
 
             for upload_attempt in range(2):
-                if replace_text:
+                if current_only or replace_text:
                     check = subprocess.run([request["executable"], "--gemini-direct-replace-draft", ticket["Id"]],
                                            capture_output=True, timeout=8,
                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     if check.returncode or not json.loads(check.stdout.decode("utf-8-sig")).get("Allowed"):
                         return "本轮已过期、已领取或有更新的用户消息，重新核对队列"
-                    if not resume_upload and not self.reset_direct_composer(target, (ids[-1], reply.get("PageEpoch"))):
+                    if current_only:
+                        if not upload_attempt and not self.reset_direct_composer(target, (boundary, reply.get("PageEpoch")), key):
+                            return "未确认本轮输入区就绪，未发送"
+                    elif not resume_upload and not self.reset_direct_composer(target, (boundary, reply.get("PageEpoch"))):
                         return "未确认输入框与附件栏已清空，未发送"
                 try:
                     return self.send_checked(target, key, ticket["Text"], paths,
-                                             request["executable"], claim_prepared, replace_text,
+                                             request["executable"], claim_prepared, replace_text and not current_only,
                                              not_clicked=record_not_clicked,
                                              settings=request.get("selection"), retrying=bool(upload_attempt),
-                                             history_boundary=(ids[-1], reply.get("PageEpoch")),
+                                             history_boundary=(boundary, reply.get("PageEpoch")),
                                              receipt_claim={"kind":"direct", "key":ticket["Id"],
                                                             "attempt":attempt, "workId":request["workId"]})
                 except AttachmentUploadError as exc:
@@ -3088,11 +3548,21 @@ class BoundGeminiCommand:
                     if upload_attempt or not exc.retryable or not replace_text:
                         raise
                     time.sleep(.5)
-                    current = snapshot(self, "Gemini", target)
-                    if current["State"] != "已同步" or [r for r in current["Messages"] if r["Author"] == "用户"] != prompts:
+                    current = self.composer_snapshot(target) if reply.get("ComposerOnly") else snapshot(self, "Gemini", target)
+                    if (current["State"] != "已同步" or current.get("PageEpoch") != reply.get("PageEpoch") or
+                            [r for r in current["Messages"] if r["Author"] == "用户"] != prompts):
                         return "附件上传失败，未点击发送；原页有变化，等待重新核对"
 
     def upload_attachments(self, target, files, executable, replace_text=False, key=None):
+        daily = self.background or (is_default_chrome(self.reader.profile) and
+                                    not getattr(self.reader, "debug_endpoint", None))
+        document_batch = len(files) > 1 and any(
+            not (mimetypes.guess_type(file)[0] or "").startswith("image/") for file in files)
+        # The extension can acknowledge a bulk FileList before Gemini's document picker renders it.
+        # Verify each file in the same draft before handing off the next document.
+        if daily and document_batch and key:
+            self.upload_daily_files(target, files, replace_text, key, executable)
+            return
         if self.upload_through_native_input(target, files, key):
             return
         if self.registered_single_image:
@@ -3104,7 +3574,7 @@ class BoundGeminiCommand:
                 self.finish_registered_image_menu(target, key)
             self.observe_upload("attachment-input-unavailable")
             raise AttachmentUploadError("原页未找到唯一可用的图片文件输入控件", retryable=False)
-        if self.background or (is_default_chrome(self.reader.profile) and not getattr(self.reader, "debug_endpoint", None)):
+        if daily:
             self.upload_daily_files(target, files, replace_text, key, executable)
             return
         types = [(Path(file).suffix.lower(), mimetypes.guess_type(file)[0] or "") for file in files]
@@ -3679,7 +4149,7 @@ class BoundGeminiCommand:
         composer = (GEMINI_FORM_PROBE + "if(!editor || !form) return 'DWD_COMPOSER_UNAVAILABLE';"
                     if self.background else GEMINI_FORM)
         boundary_probe = ""
-        if self.background and history_boundary:
+        if history_boundary:
             boundary_probe = GEMINI_NATIVE_CLICK + "if(!nativeClickBoundary(" + json.dumps(history_boundary) + ")) " + \
                 "return 'DWD_BOUNDARY_CHANGED';"
         prepared = self.evaluate(target, NATIVE_CLICK_WAIT + composer + GEMINI_DRAFT_MATCH + GEMINI_REGISTERED_IMAGE + "const key=" + json.dumps(key) +
@@ -3914,9 +4384,10 @@ class BoundGeminiCommand:
         """Require continuous composer readiness before taking the send claim."""
         seconds = getattr(self, "attachment_settle", 5)
         self.report_progress("attachment-settle", file_count, file_count)
-        deadline = time.monotonic() + seconds + 8
+        deadline = time.monotonic() + seconds + 18
         stable_since = None
         last_flags = None
+        ready_samples = 0
         while True:
             result = self.evaluate(target, readiness + "return 'DWD_READY_'+flags+'_END';").split('### Ran', 1)[0]
             now = time.monotonic()
@@ -3930,10 +4401,12 @@ class BoundGeminiCommand:
             if match:
                 if stable_since is None or match.group(1) != last_flags:
                     stable_since, last_flags = now, match.group(1)
-                if now - stable_since >= seconds:
+                    ready_samples = 0
+                ready_samples += 1
+                if ready_samples >= 2 and now - stable_since >= seconds:
                     return None
             else:
-                stable_since, last_flags = None, None
+                stable_since, last_flags, ready_samples = None, None, 0
             if now >= deadline:
                 return ATTACHMENT_PREVIEW_WAIT + " · 附件或发送按钮未持续就绪，未点击发送"
             time.sleep(min(.5, max(0, deadline - now)))
@@ -3970,20 +4443,7 @@ class BoundGeminiCommand:
                 }
                 return previewOrder()!==null;
             }"""
-        upload_health = r"""
-            if(expected.length && form){
-                const visible=n=>n.getClientRects().length && !n.closest('[hidden],[aria-hidden=true]');
-                const state=n=>[n.getAttribute('data-upload-state'),n.getAttribute('data-upload-status')].join(' ');
-                const within=[...form.querySelectorAll('[data-upload-state],[data-upload-status],[role=alert],[aria-live]')].filter(visible);
-                if(within.some(n=>/\b(failed|failure|error)\b/i.test(state(n)) ||
-                   /上传失败|未能上传|无法上传|upload failed|failed to upload|couldn.t upload/i.test(
-                       (n.innerText||'')+' '+(n.getAttribute('aria-label')||'')))) return 'DWD_UPLOAD_FAILED';
-                const attachmentRoots=[...chips,...within.filter(n=>state(n).trim())];
-                if(within.some(n=>/\b(uploading|pending|processing|scanning)\b/i.test(state(n))) ||
-                    attachmentRoots.some(n=>[n,...n.querySelectorAll('[role=progressbar],[aria-busy=true]')]
-                        .some(x=>visible(x) && (x.matches('[role=progressbar]') || x.getAttribute('aria-busy')==='true'))))
-                    return 'DWD_UPLOAD_BUSY';
-            }"""
+        upload_health = GEMINI_UPLOAD_HEALTH
         verify = """
             if(!matchesPreview()){
                 if(registeredSingleImage) return registeredImagePreview(window.__dailyWorkDeskOwnedDraft,key,expected[0]);
@@ -4019,6 +4479,7 @@ class BoundGeminiCommand:
                 return self.registered_preview_issue(preview if '"DWD_ATTACHMENT_WAIT' in preview else '"DWD_ATTACHMENT_WAIT"')
             self.observe_upload("draft-conflict")
         elif files:
+            self.report_progress("preview", 0, len(files))
             for attempt in range(40):
                 preview = self.evaluate(target, GEMINI_FORM + args +
                     "return !streaming && matchesPreview() ? 'DWD_VERIFIED' : 'DWD_WAIT';")
@@ -4027,8 +4488,8 @@ class BoundGeminiCommand:
                 time.sleep(.25)
             else:
                 if self.has_pending_upload(target, key):
-                    return ATTACHMENT_PREVIEW_WAIT
-                raise AttachmentUploadError("原页未出现完整的附件预览")
+                    return ATTACHMENT_PREVIEW_WAIT + " · 未能将全部文件与原页预览逐一对应，未点击发送"
+                raise AttachmentUploadError("未能将全部文件与原页预览逐一对应")
         if not resume_prepared:
             self.report_progress("text")
         filled = self.evaluate(target, GEMINI_FORM + args + verify + GEMINI_DRAFT_MATCH + GEMINI_OWNED_DRAFT + """
@@ -4181,23 +4642,30 @@ class BoundGeminiCommand:
                 raise RuntimeError("Cannot verify click outcome")
             if click_match.group(1):
                 page_visibility = click_match.group(1).lower()
-        elif not_clicked:
+        else:
             result = self.evaluate(target, "let started=false;try{" + ready +
                                    "owned.selectionObserver.abort();owned.clicked=true;started=true;" +
                                    "send[0].click();return 'DWD_CLICKED';" +
                                    "}catch(error){if(started) throw error;return 'DWD_NOT_CLICKED';}")
             status = result.split('### Ran', 1)[0]
-            if '"DWD_NOT_CLICKED"' in status:
-                return not_clicked()
+            if any(('"'+value+'"') in status for value in
+                   ("DWD_NOT_CLICKED", "DWD_BOUNDARY_CHANGED", "DWD_EARLIER_CLICK", "DWD_SEND_UNAVAILABLE",
+                    "DWD_COMPOSER_UNAVAILABLE", "DWD_UPLOAD_FAILED", "DWD_UPLOAD_BUSY",
+                    "DWD_DRAFT_CHANGED")) or '"DWD_ATTACHMENT_' in status:
+                released = not_clicked() if not_clicked else "发送前原页或附件状态变化，未点击发送"
+                if '"DWD_UPLOAD_FAILED"' in status:
+                    return "附件上传失败，未点击发送 · Gemini 原页显示附件失败"
+                if '"DWD_UPLOAD_BUSY"' in status:
+                    return released + " · 原页仍在上传附件"
+                return released
             if '"DWD_CLICKED"' not in status:
                 raise RuntimeError("Cannot verify click outcome")
-        else:
-            self.evaluate(target, ready + "owned.clicked=true;owned.selectionObserver.abort();send[0].click();")
         if page_visibility:
             self.report_progress("receipt", page_visibility=page_visibility)
         else:
             self.report_progress("receipt")
         self.observe_upload("receipt-pending")
+        self.receipt_check_due = True
         return "已点击发送，等待原对话消息回执"
 
 
@@ -4224,6 +4692,7 @@ GEMINI_NATIVE_CLICK = r"""
         return turns;
     }
     function nativeClickBoundary([anchor,epoch]){
+        if(anchor==='current') return !!epoch && epoch===String(performance.timeOrigin);
         const turns=nativeUserTurns(), tail=turns.at(-1);
         return !!epoch && epoch===String(performance.timeOrigin) && !!tail?.id && '用户:'+tail.id===anchor &&
             turns.filter(turn=>turn.id===tail.id).length===1;
@@ -4248,7 +4717,7 @@ GEMINI_NATIVE_CLICK = r"""
         const observer=new MutationObserver(()=>inspect(false));
         const deadline=performance.now()+180000;
         const timeout=setTimeout(stop,180000);
-        const verifier={stop, refresh:()=>inspect(false), dispatch(button){
+        const verifier={key:draft.key,stop, refresh:()=>inspect(false), dispatch(button){
             dispatching=true;
             try { button.click(); }
             finally { dispatching=false; }
@@ -4263,7 +4732,7 @@ GEMINI_NATIVE_CLICK = r"""
             if(ledger.active===verifier) ledger.active=null;
         }
         function composerCleared(){
-            if(!hadDraft) return false;
+            if(!hadDraft && !(draft.expectedFiles?.length && !draft.chips?.some(chip=>chip.isConnected))) return false;
             if(draft.editor.isConnected) return !draft.editor.innerText.trim();
             const composer=draft.form?.isConnected ? draft.form : document;
             const editors=[...composer.querySelectorAll('rich-textarea [contenteditable],.ql-editor[contenteditable],[contenteditable][role=textbox]')]
@@ -4276,10 +4745,28 @@ GEMINI_NATIVE_CLICK = r"""
                route!==location.origin+location.pathname ||
                window.__dailyWorkDeskOwnedDraft!==draft) {stop();return;}
             const turns=nativeUserTurns();
-            const anchors=turns.filter(turn=>turn.id && '用户:'+turn.id===anchor);
-            if(anchors.length>1) {stop();return;}
-            if(!anchors.length) return; // The original row can be temporarily detached during a rerender.
-            const after=turns.slice(turns.indexOf(anchors[0])+1);
+            let after;
+            if(anchor==='current'){
+                const last=turns.at(-1);
+                if(!last || originalGroups.has(last.group) || (last.id && originalIds.has(last.id))) return;
+                // Ignore old rows being lazily mounted while Gemini creates the outgoing question.
+                const compact=s=>(s||'').replace(/\s+/g,' ').trim();
+                const expected=compact(draft.text);
+                const shown=[...last.query.querySelectorAll('.query-text')].map(node=>{
+                    const copy=node.cloneNode(true);
+                    copy.querySelectorAll('[hidden],.screen-reader-user-query-label,.cdk-visually-hidden,.sr-only,.visually-hidden')
+                        .forEach(el=>el.remove());
+                    const lines=[...copy.querySelectorAll('.query-text-line')];
+                    return compact(lines.length ? lines.map(line=>line.textContent).join('\n') : copy.textContent);
+                });
+                if(expected ? !shown.includes(expected) : shown.some(Boolean)) return;
+                after=[last];
+            }else{
+                const anchors=turns.filter(turn=>turn.id && '用户:'+turn.id===anchor);
+                if(anchors.length>1) {stop();return;}
+                if(!anchors.length) return;
+                after=turns.slice(turns.indexOf(anchors[0])+1);
+            }
             if(after.length>1) {stop();return;}
             if(!after.length) return;
             const next=after[0];
@@ -4302,7 +4789,7 @@ GEMINI_NATIVE_CLICK = r"""
         for(const type of ['pointerdown','click','auxclick','keydown','beforeinput','input','paste','drop','submit'])
             document.addEventListener(type,interrupt,{capture:true,signal:listeners.signal});
         observer.observe(document.body,{childList:true,subtree:true,attributes:true,
-            attributeFilter:['id','data-query-id','aria-hidden']});
+            characterData:true,attributeFilter:['id','data-query-id','aria-hidden']});
         ledger.active=verifier;
         return verifier;
     }
@@ -4334,13 +4821,19 @@ GEMINI_DRAFT_MATCH = r'''
 GEMINI_PREVIEW_REMOVE = r'''
     function previewRemoveControls(files, scope){
         const controls=files.map(chip=>{
-            const slot=chip.closest('.file-preview-container,uploader-file-preview,.file-preview') || chip.parentElement;
+            const slot=chip.closest('.file-preview-container,uploader-file-preview,.file-preview') || chip;
             if(!slot || slot.closest('user-query,model-response,[aria-hidden=true]') ||
                 (scope && (!scope.contains(chip) || !scope.contains(slot)))) return null;
-            const buttons=[...slot.querySelectorAll('button')].filter(b=>b.getClientRects().length &&
-                !b.disabled && b.getAttribute('aria-disabled')!=='true' &&
-                /^(移除|删除|关闭)(?:文件|附件)?|^(Remove|Close)\b/i.test(b.getAttribute('aria-label') || b.title || ''));
-            return buttons.length===1 ? buttons[0] : null;
+            for(let card=slot;card && card!==scope;card=card.parentElement){
+                if(card.querySelector('[contenteditable=true],user-query,model-response') ||
+                    files.some(other=>other!==chip && card.contains(other))) break;
+                const buttons=[...card.querySelectorAll('button,[role=button]')].filter(b=>b.getClientRects().length &&
+                    !b.disabled && b.getAttribute('aria-disabled')!=='true' && !b.closest('[hidden],[aria-hidden=true]') &&
+                    [b.getAttribute('aria-label'),b.title,b.getAttribute('data-test-id'),b.innerText].some(value=>
+                        /^(?:移除|删除|关闭)(?:文件|附件|图片|预览)?|^(?:Remove|Delete|Close)\b/i.test((value||'').trim())));
+                if(buttons.length) return buttons.length===1 ? buttons[0] : null;
+            }
+            return null;
         });
         return controls.some(b=>!b) || new Set(controls).size!==files.length ? null : controls;
     }
@@ -4493,6 +4986,246 @@ def deepseek_receipt_evidence(observed):
                               for prompt, ids in answers.items() if len(ids) == 1]}
 
 
+GEMINI_ARTIFACT_LIMIT = 12 * 1024 * 1024
+_gemini_artifact_cache = {}
+_gemini_artifact_output = {}
+_gemini_artifact_attempts = {}
+GEMINI_ARTIFACT_BATCH = 2
+GEMINI_ARTIFACT_RETRY = 8
+GEMINI_ARTIFACT_RECHECK = 90
+GEMINI_ARTIFACT_CACHE_ENTRIES = 16
+
+def gemini_artifact_type(data, content_type, kind):
+    if kind == "image":
+        if data.startswith(b"\x89PNG\r\n\x1a\n"): return ".png"
+        if data.startswith(b"\xff\xd8\xff"): return ".jpg"
+        if data[:6] in (b"GIF87a", b"GIF89a"): return ".gif"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP": return ".webp"
+        return None
+    if data.startswith(b"%PDF-"): return ".pdf"
+    if data.startswith(b"PK\x03\x04"):
+        import io
+        import zipfile
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as f:
+                names = set(f.namelist())
+                if "[Content_Types].xml" in names:
+                    if "word/document.xml" in names: return ".docx"
+                    if "xl/workbook.xml" in names: return ".xlsx"
+                    if "ppt/presentation.xml" in names: return ".pptx"
+        except (OSError, zipfile.BadZipFile):
+            return None
+    elif content_type in ("text/plain", "text/csv", "text/markdown"):
+        try:
+            t = data.decode("utf-8-sig")
+            if "\x00" not in t and not t.lstrip().startswith(("<", "#!")):
+                return {"text/plain":".txt", "text/csv":".csv", "text/markdown":".md"}[content_type]
+        except UnicodeDecodeError:
+            return None
+    return None
+
+
+def fetch_gemini_artifact(locator, kind, budget):
+    url = urlsplit(locator)
+    if (url.scheme != "https" or url.username or url.password or url.port is not None or url.fragment
+        or not (url.hostname in ("gemini.google.com", "drive.usercontent.google.com") or
+                re.fullmatch(r"(?:lh[0-9]+|blogger|ai)\.googleusercontent\.com", url.hostname or ""))):
+        return None
+    # No cookies, redirects, arbitrary destinations, or activation of export controls.
+    opener = build_opener(NoRedirect())
+    with opener.open(Request(locator, headers={"Accept": "image/*" if kind == "image" else "*/*"}), timeout=3) as response:
+        content_type = response.headers.get_content_type()
+        if int(response.headers.get("Content-Length", "0")) > budget: return None
+        data = response.read(budget + 1)
+        if not data or len(data) > budget: return None
+        ext = gemini_artifact_type(data, content_type, kind)
+        return (ext, data, False) if ext else None
+
+
+def gemini_browser_artifact_reply(reader, target, locators, passive=False, kind="image"):
+    if kind not in ("image", "document"):
+        return []
+    # Use only the already verified bound page. Blob content stays in its own origin;
+    # cross-origin reads never carry credentials, and redirects are not followed.
+    if not reader or not locators:
+        return []
+    fn = getattr(reader, "evaluate_bound", None) if passive else getattr(reader, "evaluate", None)
+    if fn is None:
+        return []
+    script = "const locators=" + json.dumps(locators) + ", isFile=" + json.dumps(kind == "document") + ";" + r"""
+    return (async()=>{
+      const same=location.origin;
+      const trusted=/^(?:lh[0-9]+|blogger|ai)\.googleusercontent\.com$/i;
+      const results=await Promise.all(locators.map(async address=>{
+        let u;
+        try { u=new URL(address); } catch { return {Status:'invalid-locator'}; }
+        if (!((u.protocol==='blob:' && u.origin===same) ||
+            (u.protocol==='https:' && !u.port && !u.hash && !u.username && !u.password &&
+                (u.origin===same || trusted.test(u.hostname) || (isFile && u.hostname==='drive.usercontent.google.com')))))
+          return {Status:'unsupported-locator'};
+        const controller=new AbortController();
+        const timer=setTimeout(()=>controller.abort(),2500);
+        try{
+          const response=await fetch(u.href,{redirect:'error', credentials:u.origin===same?'same-origin':'omit',
+              signal:controller.signal});
+          if(!response.ok) return {Status:'http-'+response.status};
+          const mime=(response.headers.get('Content-Type')||'').split(';')[0].toLowerCase();
+          if(!isFile && !/^image\/(png|jpeg|gif|webp)$/.test(mime)) return {Status:'not-image'};
+          if(isFile && /^(text\/html|application\/xhtml\+xml)$/.test(mime)) return {Status:'not-file'};
+          const limit=(isFile?6:4)*1024*1024;
+          if(Number(response.headers.get('Content-Length')||0)>limit || !response.body) return {Status:'preview-too-large'};
+          const stream=response.body.getReader(), pieces=[]; let size=0;
+          while(true) {
+            const item=await stream.read();
+            if(item.done) break;
+            size+=item.value.length;
+            if(size>limit){stream.cancel().catch(()=>{});return {Status:'preview-too-large'};}
+            pieces.push(item.value);
+          }
+          const blob=new Blob(pieces,{type:mime});
+          const data=await new Promise((resolve,reject)=>{
+            const f=new FileReader();f.onload=()=>resolve(String(f.result).split(',',2)[1]);f.onerror=reject;f.readAsDataURL(blob);
+          });
+          return {Status:'ok',Data:data,Mime:mime};
+        }catch(e){return {Status:e?.name==='AbortError'?'browser-timeout':'browser-unavailable'};}
+        finally{clearTimeout(timer);}
+      }));
+      return 'DWD_SHARED_JSON_'+btoa(JSON.stringify(results));
+    })();
+    """
+    try:
+        raw = fn(target, script).split("### Ran", 1)[0]
+        value = decode_extraction(raw)
+        return value if isinstance(value, list) and len(value) == len(locators) else []
+    except (RuntimeError, OSError, ValueError, TypeError, TabNotObservable):
+        return []
+
+
+def _read_gemini_artifact_bytes(encoded, mime, kind, preview=False):
+    limit = (2 if preview else 6 if kind == "document" else 4) * 1024 * 1024
+    if not isinstance(encoded, str) or not encoded or len(encoded) > 4 * ((limit + 2) // 3):
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None
+    ext = gemini_artifact_type(data, mime, kind)
+    if not ext or not data or len(data) > limit or (preview and ext != ".png"):
+        return None
+    return ext, data, preview
+
+
+def _capture_gemini_batch(reader, target, passive, kind, entries):
+    captured = {}
+    available = [(key, loc) for key, loc, _ in entries if loc]
+    if target and available:
+        responses = gemini_browser_artifact_reply(reader, target, [loc for _, loc in available], passive, kind)
+        for (key, _), got in zip(available, responses):
+            if isinstance(got, dict) and got.get("Status") == "ok":
+                item = _read_gemini_artifact_bytes(got.get("Data"), got.get("Mime"), kind)
+                if item:
+                    captured[key] = item
+    preview = getattr(reader, "capture_generated_image_previews", None)
+    if kind == "image" and target and preview:
+        pending = [(key, loc, slot) for key, loc, slot in entries if key not in captured and slot is not None]
+        if pending:
+            try:
+                selection = [(key[1].split(":", 1)[1], slot, loc) for key, loc, slot in pending]
+                results = preview(target, selection)
+            except (RuntimeError, OSError, ValueError, TypeError, TabNotObservable):
+                results = []
+            for (key, _, _), encoded in zip(pending, results or []):
+                item = _read_gemini_artifact_bytes(encoded, None, kind, preview=True)
+                if item:
+                    captured[key] = item
+    # One bounded, cookie-free fallback per kind. A missing asset must not
+    # postpone the text of its reply until the next successful observation.
+    attempted = False
+    for key, loc, _ in entries:
+        if key not in captured and not attempted and loc and loc.startswith("https://"):
+            attempted = True
+            try:
+                captured[key] = fetch_gemini_artifact(loc, kind, GEMINI_ARTIFACT_LIMIT)
+            except (OSError, ValueError, TimeoutError):
+                pass
+        old = _gemini_artifact_cache.pop(key, (None, None))[1]
+        value = captured.get(key) or old
+        if old != value:
+            _gemini_artifact_output.pop(key, None)
+        _gemini_artifact_attempts.pop(key, None)
+        _gemini_artifact_attempts[key] = time.monotonic()
+        if len(_gemini_artifact_attempts) > 512:
+            _gemini_artifact_attempts.pop(next(iter(_gemini_artifact_attempts)))
+        _gemini_artifact_cache[key] = (time.monotonic(), value)
+        while len(_gemini_artifact_cache) > GEMINI_ARTIFACT_CACHE_ENTRIES:
+            expired = next(iter(_gemini_artifact_cache))
+            _gemini_artifact_cache.pop(expired)
+            _gemini_artifact_output.pop(expired, None)
+
+
+def collect_gemini_artifacts(messages, reader=None, target=None, passive=False):
+    # Collect in this observation, including a reply which has no text.
+    # Locators are transient and never enter the ledger or a diagnostic.
+    queue = {"image": {}, "document": {}}
+    output = []
+    now = time.monotonic()
+    for row in reversed(messages):
+        entries = row.pop("NativeGeneratedArtifacts", None)
+        row.pop("GeminiGeneratedArtifacts", None)
+        if (not entries or not re.fullmatch(r"Gemini:r_[0-9a-fA-F]{8,64}", row.get("Id") or "")
+                or not re.fullmatch(r"用户:[0-9a-fA-F]{8,64}", row.get("QuestionId") or "")):
+            continue
+        assets = []
+        for i, item in enumerate(entries[:8], 1):
+            if not isinstance(item, dict) or item.get("Kind") not in ("image", "document"):
+                continue
+            kind = item["Kind"]
+            name = item.get("Name") or "Gemini 生成文件"
+            name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", str(name)).strip(" .")[:80] or "Gemini 附件"
+            asset = {"Kind": kind, "Name": f"Gemini 生成图片 {i}" if kind == "image" else name}
+            assets.append(asset)
+            loc = item.get("Url")
+            loc = loc if isinstance(loc, str) and 0 < len(loc) <= 8192 else None
+            slot = item.get("ImageIndex") if kind == "image" else None
+            if type(slot) is not int or not 0 <= slot < 32:
+                slot = None
+            if loc is None and slot is None:
+                continue
+            key = gemini_artifact_cache_key(target, row["Id"], kind, loc, slot)
+            output.append((asset, key))
+            cached = _gemini_artifact_cache.get(key)
+            if not cached or now - cached[0] >= (GEMINI_ARTIFACT_RECHECK if cached[1] else GEMINI_ARTIFACT_RETRY):
+                queue[kind][key] = (key, loc, slot)
+        if assets:
+            row["GeminiGeneratedArtifacts"] = assets
+
+    for kind, candidates in queue.items():
+        # Stable sort preserves newest-first order for previously unseen replies.
+        batch = sorted(candidates.values(), key=lambda t: _gemini_artifact_attempts.get(t[0], 0))
+        _capture_gemini_batch(reader, target, passive, kind, batch[:GEMINI_ARTIFACT_BATCH])
+
+    budget = GEMINI_ARTIFACT_LIMIT
+    # Prioritize bytes not yet handed off, even if the sum exceeds the batch limit.
+    for asset, key in sorted(output, key=lambda pair: _gemini_artifact_output.get(pair[1], 0)):
+        value = _gemini_artifact_cache.get(key, (None, None))[1]
+        if not value or len(value[1]) > budget:
+            continue
+        ext, content, is_preview = value
+        name = asset["Name"]
+        if asset["Kind"] == "image":
+            name += ("（图片预览）" if is_preview else "") + ext
+        elif Path(name).suffix.lower() != ext:
+            name = Path(name).stem + ext
+        asset.update(Name=name, Data=base64.b64encode(content).decode("ascii"))
+        _gemini_artifact_output[key] = time.monotonic()
+        budget -= len(content)
+
+
+def gemini_artifact_cache_key(target, reply, kind, locator, slot):
+    identity = sha256(locator.encode()).hexdigest() if locator else f"image-slot:{slot}"
+    return (target, reply, kind, identity)
+
+
 def snapshot(reader, model, target, passive_daily=False):
     check_target(model, target)
     observed = reader.extract_passive(target) if passive_daily else reader.extract(target)
@@ -4500,10 +5233,10 @@ def snapshot(reader, model, target, passive_daily=False):
         connection = getattr(reader, "reader", reader)
         observed["attachmentDiagnostics"]["RenderingMode"] = getattr(connection, "rendering_mode", None)
         observed["attachmentDiagnostics"]["RenderingCleanupFailed"] = getattr(connection, "rendering_cleanup_failed", False)
-    return normalize_snapshot(observed, model, target)
+    return normalize_snapshot(observed, model, target, reader=reader, passive=passive_daily)
 
 
-def normalize_snapshot(observed, model, target):
+def normalize_snapshot(observed, model, target, reader=None, passive=False):
     from hashlib import sha256
     if observed.get("url") != target:
         return {"Thread": target, "State": "等待原生会话登录或地址核对", "Messages": []}
@@ -4533,10 +5266,12 @@ def normalize_snapshot(observed, model, target):
         result.append(n)
     if observed.get("active") and not observed.get("excludedPartial") and result and result[-1]["Author"] == model:
         result.pop()  # Only ingest completed web replies.
+    tail = result[-1]["Id"] if result else None
+    conflicts = set()
     if model == "Gemini" and len({n["Id"] for n in result}) != len(result):
         # The history scroller can render overlapping copies of the same native turns.
         # Never choose between conflicting user instructions or attach an orphaned reply.
-        unique, conflicts = {}, set()
+        unique = {}
         for row in result:
             key = row["Id"]
             previous = unique.setdefault(key, row)
@@ -4548,7 +5283,20 @@ def normalize_snapshot(observed, model, target):
                   if key not in conflicts and row.get("QuestionId") not in conflicts]
         if not result:
             return {"Thread": target, "State": "等待核对原页重复消息", "Messages": []}
+    history_tail_safe = False
+    if model == "Gemini":
+        # A partially parsed page may still contain useful historical answers,
+        # but only an intact last native turn can be advertised as up to date.
+        last_user = next((m for m in reversed(result) if m["Author"] == "用户"), None)
+        ordinal = observed.get("historyTailOrdinal")
+        unsafe = observed.get("receiptUnsafeThrough")
+        history_tail_safe = bool(last_user and not conflicts and result[-1]["Id"] == tail
+                                 and type(ordinal) is int and ordinal >= 0
+                                 and last_user.get("ReceiptOrdinal") == ordinal
+                                 and type(unsafe) is int and unsafe < ordinal)
+        collect_gemini_artifacts(result, reader, target, passive)
     return {"Thread": target, "State": "生成中" if observed.get("active") else "已同步", "Messages": result,
+            "HistoryTailSafe": history_tail_safe,
             "AttachmentDiagnostics": observed.get("attachmentDiagnostics"),
             "ObservationOnly": observed.get("observationOnly", False),
             "GenerationProgress": observed.get("generation"),
@@ -4565,7 +5313,7 @@ def _session_address_paths(config, profile, executable):
     root = Path(os.environ["LOCALAPPDATA"]) / "DailyWorkDesk" / "GeminiSession"
     # Keep the standalone approved extension pipe. The CDP broker also owns the shared daily
     # route: its pre-dispatch tab selection runs before it can hot-load the background sender.
-    protocol = "actions-task-tabs-v3-shared-providers"
+    protocol = "actions-task-tabs-v4-bound-bots"
     digest = sha256(json.dumps([protocol, str(root), *identity]).encode()).hexdigest()[:32]
     return "\\\\.\\pipe\\DailyWorkDesk-Gemini-" + digest, root / (digest + ".key")
 
@@ -4682,7 +5430,7 @@ def readonly_version_probe(config, profile, executable):
 
 def persistent_gemini(config, profile, request):
     with connect_browser_session(config, profile, request["executable"]) as client:
-        kind, item = "observe", "-"
+        kind, item = ("history" if request.get("historyOnly") else "observe"), "-"
         if request.get("openDaily"):
             kind = "open-daily"
             if request.get("singletonCount") is not None:
@@ -5151,6 +5899,31 @@ def expired_direct_receipt_only(request):
     return not direct.get("QuestionId") and isinstance(deadline, int) and time.time() * 1000 >= deadline
 
 
+def fresh_gemini_write(request):
+    if (request.get("historyOnly") or request.get("observeRegisteredUpload") or
+            request.get("applyModel") or request.get("deferSidecar") or request.get("uploadPreflightCode")):
+        return False
+    direct = request.get("direct")
+    if direct:
+        return not direct_has_claim(direct) and not expired_direct_receipt_only(request)
+    return bool((request.get("pending") or {}).get("BatchId"))
+
+
+def current_gemini_send(request):
+    # Composer replacement is independent of authorization to start a browser.
+    return request.get("sendCurrentOnly") is True and fresh_gemini_write(request)
+
+
+def delivery_boundary(page):
+    if page.get("ComposerOnly"):
+        return "current"
+    return next((row["Id"] for row in reversed(page["Messages"]) if row["Author"] == "用户"), None)
+
+
+def claim_boundary(boundary, attempt):
+    return "current:" + attempt if boundary == "current" else boundary
+
+
 def daily_history_checkpoint(request, key):
     return gemini_recovery_markers(request, ["daily:" + key])[0].with_suffix(".history")
 
@@ -5187,6 +5960,8 @@ def fixed_refusal_reopen_marker(request, browser):
 
 
 def daily_history_gate(request, page):
+    if current_gemini_send(request):
+        return None
     key = daily_recovery_item(request)
     if not key or not request.get("preferDaily"):
         return None
@@ -5767,10 +6542,13 @@ def gemini_action_once(reader, request):
         return {"Thread": target, "State": status, "Messages": []}, status
     if not hasattr(reader, "gemini_view_cursors"):
         reader.gemini_view_cursors = {}
-    observer = GeminiSidecarReader(profile, reader.gemini_view_cursors, allow_window_fallback=not request.get("requireManagedGeminiControl"))
+    observer = GeminiSidecarReader(profile, reader.gemini_view_cursors,
+                                  allow_window_fallback=not request.get("requireManagedGeminiControl"),
+                                  preview_reader=channel)
     expired_receipt = expired_direct_receipt_only(request)
     receipt_only = direct is not None and (direct_has_claim(direct) or expired_receipt)
     writing = not receipt_only and bool(direct or request.get("pending"))
+    current_only = writing and current_gemini_send(request)
     if writing and request.get("requireManagedGeminiControl"):
         endpoint = getattr(reader, "debug_endpoint", None)
         if endpoint and not is_default_chrome(profile):
@@ -5792,7 +6570,7 @@ def gemini_action_once(reader, request):
         pages = local_debug_json(host, "/json/list")
         matches = [p for p in pages if p.get("type") == "page" and p.get("url") in (target, target + "/")]
         refusal_reopen = fixed_refusal_reopen_marker(request, "dedicated")
-        recovering_refusal = refusal_reopen.exists()
+        recovering_refusal = not current_only and refusal_reopen.exists()
         if recovering_refusal and not expired_receipt and not request.get("requireManagedGeminiControl"):
             if not matches:
                 try:
@@ -5832,7 +6610,8 @@ def gemini_action_once(reader, request):
             return {"Thread": target, "State": channel.selection_status(), "Messages": []}, None
     elif not background and (not writing or count > 1):
         try:
-            source = GeminiSidecarReader(profile, allow_window_fallback=False) if receipt_only and count == 1 else observer
+            source = (GeminiSidecarReader(profile, allow_window_fallback=False, preview_reader=channel)
+                      if receipt_only and count == 1 else observer)
             reply = snapshot(source, "Gemini", target)
         except TabNotObservable as exc:
             state = str(exc) or "等待后台读取绑定的 Gemini 原对话"
@@ -5878,17 +6657,18 @@ def gemini_action_once(reader, request):
             _, composer = ExistingConversationTab(profile).read(target, script, exact=True, allow_slash=True)
         except TabNotObservable:
             composer = None
-        replace_pending_draft = composer in ("draft", "files") and bool(pending or
+        replace_pending_draft = composer in ("draft", "files") and bool(current_only or pending or
             (direct and direct.get("ReplaceDraftText") is True))
         if composer not in ("ready", "owned") and not replace_pending_draft:
             return None, {"generating": "Gemini 正在生成上一条回复", "draft": "原页有未发送草稿",
                           "files": "原页有待发送附件", "viewer": "Gemini 原页查看器已打开"}.get(composer, "等待原页输入框就绪")
-        try:
-            observed = snapshot(GeminiSidecarReader(profile), "Gemini", target)
-        except TabNotObservable:
-            return None, "等待后台读取绑定的 Gemini 原对话"
-        if observed["State"] != "已同步" or not observed["Messages"]:
-            return observed, "等待原页空闲"
+        if not current_only:
+            try:
+                observed = snapshot(GeminiSidecarReader(profile), "Gemini", target)
+            except TabNotObservable:
+                return None, "等待后台读取绑定的 Gemini 原对话"
+            if observed["State"] != "已同步" or not observed["Messages"]:
+                return observed, "等待原页空闲"
     dedicated_send = (not background and writing and bool(getattr(reader, "debug_endpoint", None)) and
                       not is_default_chrome(profile))
     stage = "检查绑定标签"
@@ -5899,13 +6679,17 @@ def gemini_action_once(reader, request):
             if getattr(reader, "debug_endpoint", None):
                 return None, "等待命令行识别唯一绑定原页"
             return None, "等待将绑定原标签移入绿色 DailyWorkDesk Gemini · 原页 组"
-        stage = "读取发送前历史"
-        reply = snapshot(channel, "Gemini", target)
+        composer_only = current_only and not request.get("dailyFallbackAnchor")
+        stage = "读取本轮输入区" if composer_only else "读取发送前历史"
+        def inspect_target():
+            return channel.composer_snapshot(target) if composer_only else snapshot(channel, "Gemini", target)
+        reply = inspect_target()
         viewer = None
-        if background and not reply.get("Messages") and (request.get("pending") or {}).get("RegisteredUpload"):
+        if (background and not reply.get("Messages") and (request.get("pending") or {}).get("RegisteredUpload") and
+                (not composer_only or reply["State"] not in ("已同步", "生成中"))):
             viewer = channel.dismiss_bound_attachment_viewer(target)
             if viewer == "dismissed":
-                reply = snapshot(channel, "Gemini", target)
+                reply = inspect_target()
     except TabNotObservable as exc:
         if not background:
             raise
@@ -5936,10 +6720,15 @@ def gemini_action_once(reader, request):
         if request.get("dailyFallbackAnchor") and daily_fallback_anchor(reply) != request["dailyFallbackAnchor"]:
             channel.observe_upload("page-changed")
             return reply, "日常 Chrome 原页在发送前出现变化，保留消息待核对"
-        if request.get("direct"):
-            return reply, channel.direct(request, reply)
-        if request.get("pending") and reply["State"] == "已同步" and reply["Messages"]:
-            return reply, channel.deliver(request, reply)
+        if request.get("direct") or (request.get("pending") and reply["State"] == "已同步" and
+                                     (reply["Messages"] or reply.get("ComposerOnly"))):
+            status = channel.direct(request, reply) if request.get("direct") else channel.deliver(request, reply)
+            if reply.get("ComposerOnly") and getattr(channel, "receipt_check_due", False) is True:
+                reply["ReceiptCheckDue"] = True
+            return reply, status
+        if reply.get("ComposerOnly"):
+            channel.observe_upload("composer-not-ready")
+            return reply, "Gemini 正在生成，等待完成" if reply["State"] == "生成中" else reply["State"]
         if background:
             if not writing:
                 return reply, "发送结果待核对，继续只读检查绑定原页"
@@ -6092,7 +6881,7 @@ def release_stalled_daily_picker(connection, request, status):
     ticket = request.get("direct")
     if not ticket or ticket.get("Anchor") or ticket.get("QuestionId") or "文件选择器占用" not in (status or ""):
         return False
-    pending = subprocess.run([request["executable"], "--gemini-queue", request["workId"]],
+    pending = subprocess.run([request["executable"], "--gemini-queue", request["workId"], request["target"]],
                              capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
     if pending.returncode:
         return False
@@ -6243,13 +7032,15 @@ def recover_absent_daily_browser(request, status, cooldown):
 
 
 class DailyWorkSessionRecovery:
-    """Starts the browser only for live direct tickets. It never sends or grants consent."""
+    """Starts a bound browser for a live write, never for a receipt or a passive read."""
     def __init__(self):
         self.launch_until = 0
         self.approval_attempted = {}
         self.attempted_tickets = {}
 
     def enabled(self, actions, request, kind):
+        if kind == "reply" and fresh_gemini_write(request):
+            return bool(request.get("autoReconnect"))
         direct = request.get("direct") or {}
         return (kind == "direct" and request.get("autoReconnect") and
                 bool(direct.get("Id")) and not direct.get("QuestionId") and
@@ -6337,22 +7128,52 @@ class DailyTokenTabPort:
                 ",{waitUntil:'commit',timeout:8000});}")
         connection.tool("browser_run_code_unsafe", {"code": code})
 
-    def verify(self, connection, target, allow_prepare, provider="Gemini", before_prepare=None):
+    def verify(self, connection, target, allow_prepare, provider="Gemini", before_prepare=None,
+               scoped=False):
         check_target(provider, target)
         def same(url):
             if provider == "Gemini":
                 return same_gemini_conversation(url, target)
             return url in (target, target + "/")
         urls = self.urls(connection)
+        if scoped and provider == "Gemini" and sum(same(url) for url in urls) == 1:
+            return True
         if len(urls) == 1 and same(urls[0]):
             return True
         if allow_prepare and urls == ["about:blank"] and not getattr(connection, "bound_prepared", False):
             if before_prepare is not None:
                 before_prepare(target)
             connection.bound_prepared = True
-            self.prepare_owned_blank(connection, target)
+            try:
+                self.prepare_owned_blank(connection, target)
+            except (RuntimeError, OSError, TimeoutError, ValueError):
+                if not scoped or provider != "Gemini":
+                    raise
+                # Chrome may have committed the navigation before the tool timed out.
+                # Only read the URL here. Never replay the navigation or a send.
+                if sum(same(url) for url in self.urls(connection)) != 1:
+                    raise BrowserNotRunning("task-tab-navigation-unconfirmed · 已请求打开原页，等待读取原链接")
+                return True
             urls = self.urls(connection)
+            if scoped and provider == "Gemini" and not any(same(url) for url in urls):
+                for delay in (0.25, 0.5, 1):
+                    time.sleep(delay)
+                    urls = self.urls(connection)
+                    if any(same(url) for url in urls):
+                        break
+            if scoped and provider == "Gemini" and sum(same(url) for url in urls) != 1:
+                raise BrowserNotRunning("task-tab-navigation-unconfirmed · 已请求打开原页，等待读取原链接")
+        if scoped and provider == "Gemini":
+            return sum(same(url) for url in urls) == 1
         return len(urls) == 1 and same(urls[0])
+
+
+def bot_scope(request):
+    """Only the verified local session supplies an independent browser scope, never message text."""
+    scope = request.get("botScope")
+    if scope is not None and (not isinstance(scope, str) or not re.fullmatch(r"bot-[a-f0-9]{32}", scope)):
+        raise ConfigurationError("invalid-bot-scope")
+    return scope
 
 
 class DailyTaskTabRouter:
@@ -6367,8 +7188,12 @@ class DailyTaskTabRouter:
         self.recovery = DailyWorkSessionRecovery()
         self.token_port = DailyTokenTabPort()
         self.token_retry = {}
+        self.repair_due = {}
 
     def group_for(self, request):
+        scope = bot_scope(request)
+        if scope:
+            return "DailyWorkDesk-" + scope
         path = Path(request["trackingDirectory"]).parent.parent / self.FILE_NAME
         try:
             with path.open("r", encoding="utf-8-sig") as file:
@@ -6385,9 +7210,18 @@ class DailyTaskTabRouter:
             raise ConfigurationError("task-tab-config-invalid")
         return groups.get(request["workId"])
 
+    @staticmethod
+    def tab_event(request, stage, count=None):
+        path = gemini_recovery_markers(request, ["detached-tab:" + (bot_scope(request) or "primary")])[0]
+        event = {"At":time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "Stage":stage,
+                 "Scope":bot_scope(request) or "primary", "Item":daily_recovery_item(request), "Closed":count}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".tabs.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(event, ensure_ascii=False) + "\n")
+
     def resolve(self, actions, request, group, explicit=False, repair=False, recover=False, start=False,
-                provider="Gemini", before_prepare=None):
-        work, target = request["workId"], request["target"]
+                provider="Gemini", before_prepare=None, repair_guard=None, rebuilt=False):
+        work, target = bot_scope(request) or request["workId"], request["target"]
         check_target(provider, target)
         revision, token = self.token_port.credential(actions)
         scope = (group, target, revision)
@@ -6398,6 +7232,9 @@ class DailyTaskTabRouter:
                 self.disconnect(work)
                 previous = None
         if previous is None:
+            if (provider == "Gemini" and request.get("detachedTabPolicy") and
+                    self.preparation_in_progress(request)):
+                raise BrowserNotRunning("task-tab-preparation-active · 本轮正文或附件正在准备，保留原页")
             if not token:
                 raise BrowserNotRunning("task-tab-token-required · 请在工作台配置日常 Chrome 免重复授权")
             if not (start or explicit or recover):
@@ -6407,11 +7244,14 @@ class DailyTaskTabRouter:
                 raise BrowserNotRunning("task-tab-token-retry-wait")
             if recover:
                 self.recovery.open_if_absent(actions, self.profile, request, open_bound=False, provider=provider)
+            if repair_guard is not None:
+                repair_guard(target)
             self.token_retry[retry_key] = time.monotonic() + 60
             cfg = actions.daily_chrome_connector(self.config, token)
             connection = actions.Reader(cfg, str(self.profile), group, protect_member_reconnect=True)
             connection.debug_endpoint = None
             connection.token_connect_deadline = time.monotonic() + 50
+            connection.cleaned_for_binding = repair_guard is not None
             self.connections[work] = (scope, connection)
         connection = self.connections[work][1]
         if connection.awaiting_extension:
@@ -6420,7 +7260,7 @@ class DailyTaskTabRouter:
                 connection.extension_attach_id = connection.start_call("tools/call",
                     {"name": "browser_tabs", "arguments": {"action": "list"}})
             try:
-                connection.extension_result(8 if explicit or repair else 0.2)
+                connection.extension_result(8 if explicit or repair or start else 0.2)
             except (RuntimeError, OSError, TimeoutError) as exc:
                 self.disconnect(work)
                 raise BrowserNotRunning("task-tab-token-connection-unconfirmed") from exc
@@ -6430,70 +7270,88 @@ class DailyTaskTabRouter:
                     raise BrowserNotRunning("task-tab-token-connection-unconfirmed")
                 raise BrowserNotRunning("task-tab-token-connecting")
         connection.initialize()
-        can_prepare = bool(explicit or repair or start or recover or
-                           (provider == "Gemini" and not getattr(connection, "bound_prepared", False)))
-        if not self.token_port.verify(connection, target, can_prepare, provider=provider, before_prepare=before_prepare):
+        can_prepare = not request.get("historyOnly") and not request.get("verifyDailyOpen") and bool(
+            explicit or repair or start or recover)
+        if provider == "Gemini" and request.get("detachedTabPolicy") and not request.get("reopenAfterClose"):
+            # An observer must not silently turn a fresh blank into a duplicate original.
+            can_prepare = can_prepare and repair_guard is not None
+        if repair_guard is not None and not getattr(connection, "cleaned_for_binding", False):
+            before_prepare = repair_guard
+        if not self.token_port.verify(connection, target, can_prepare, provider=provider,
+                                      before_prepare=before_prepare, scoped=provider == "Gemini"):
+            if repair_guard is not None and not rebuilt and previous is not None:
+                # Drop the stale transport first. Only the bound, now detached
+                # original can be removed. No other page is closed or navigated.
+                self.disconnect(work)
+                self.token_retry.pop((work, revision), None)
+                return self.resolve(actions, request, group, explicit=explicit, repair=repair, recover=recover,
+                                    start=start, provider=provider, repair_guard=repair_guard, rebuilt=True)
             raise BrowserNotRunning("task-tab-scope-mismatch · 工作台标签未匹配唯一的绑定原页，未发送")
+        if provider == "Gemini" and not getattr(connection, "target_logged", False) and "executable" in request:
+            self.tab_event(request, "original-verified")
+            connection.target_logged = True
         connection.bound_prepared = True
         self.recovery.accepted(work)
         return connection
 
-    def recover(self, connection, request, urls):
-        target = request["target"]
-        owned = sum(same_gemini_conversation(url, target) for url in urls)
-        try:
-            total = daily_bound_tab_count(self.profile, target, exhaustive=True)
-        except (ModelUnavailable, OSError, TimeoutError):
-            raise BrowserNotRunning("task-tab-recovery-inventory-unavailable · 已进入修复，等待全局原页清单")
-        if any(request.get(k) for k in ("recentUnverifiedDirect", "recentUnverifiedReturn",
-                                        "managedRecoveryBlocked", "observeRegisteredUpload")):
-            raise BrowserNotRunning("task-tab-recovery-receipt-pending · 保留待核对发送的标签")
-        if not urls or owned != len(urls):
-            if total:
-                raise BrowserNotRunning("task-tab-recovery-rebind · 已定位既有原页，保留异址标签并等待重新接管")
-            raise BrowserNotRunning("task-tab-recovery-original-missing · 不覆盖异址标签")
-        if owned < 2 or total != owned:
-            raise BrowserNotRunning("task-tab-recovery-outside-scope · 清单不同或有组外原页，不关闭未接管标签")
-        code = ("async page=>{const target=" + json.dumps(target) +
-                ";const expected=" + str(owned) + ";" + r"""
-          const context=page.context(), same=p=>p.url()===target || p.url()===target+'/';
-          const original=context.pages();
-          if(original.length!==expected || !original.every(same)) return 'DWD_SCOPE_CHANGED';
-          const idleHistory=async p=>p.evaluate(async ()=>{
-            const state=await (""" + RESTORED_VIEW + r""")();
-            const draft=window.__dailyWorkDeskOwnedDraft;
-            return state?.idle && state.history?.length && (!draft || draft.released)
-              ? JSON.stringify(state.history) : null;
-          });
-          const history=await idleHistory(original[0]);
-          if(!history) return 'DWD_BUSY';
-          for(const p of original)
-            if(!same(p) || await idleHistory(p)!==history) return 'DWD_BUSY';
-          // An untouched blank keeps the approved extension group alive.
-          const blank=await context.newPage();
-          try {
-            if(blank.url()!=='about:blank') return 'DWD_SCOPE_CHANGED';
-            for(const p of original) {
-              if(!same(p) || await idleHistory(p)!==history) return 'DWD_BUSY';
-              const closed=p.waitForEvent('close',{timeout:1500}).catch(()=>null);
-              await p.close({runBeforeUnload:true});
-              await closed;
-              if(!p.isClosed()) return 'DWD_CLOSE_UNCONFIRMED';
-            }
-            if(context.pages().length!==1 || context.pages()[0]!==blank || blank.url()!=='about:blank')
-              return 'DWD_SCOPE_CHANGED';
-            await blank.goto(target,{waitUntil:'commit',timeout:6000});
-            return same(blank) ? 'DWD_REOPENED_ONCE' : 'DWD_REOPEN_UNVERIFIED';
-          } finally {
-            if(!blank.isClosed() && blank.url()==='about:blank' && original.some(p=>!p.isClosed()&&same(p)))
-              await blank.close();
-          }
-        }""")
-        receipt = connection.tool("browser_run_code_unsafe", {"code": code}).split("### Ran", 1)[0]
-        if '"DWD_REOPENED_ONCE"' not in receipt:
-            status = next((k for k in ("DWD_BUSY","DWD_SCOPE_CHANGED","DWD_CLOSE_UNCONFIRMED",
-                                       "DWD_REOPEN_UNVERIFIED") if '"'+k+'"' in receipt), "DWD_UNKNOWN")
-            raise BrowserNotRunning("task-tab-recovery-unverified · " + status)
+    @staticmethod
+    def preparation_in_progress(request):
+        pending = request.get("pending") or {}
+        return bool(request.get("activePreparation") or pending.get("UploadResume") is not None or
+                    pending.get("UploadAttemptId") and not pending.get("UploadAttemptOutcome"))
+
+    @staticmethod
+    def may_replace(request, kind):
+        if (request.get("replaceDetachedTab") is not True or not request.get("autoReconnect") or
+                not request.get("preferDaily") or request.get("requireManagedGeminiControl") or
+                any(request.get(k) for k in ("historyOnly", "verifyDailyOpen", "reopenAfterClose", "applyModel",
+                    "observeRegisteredUpload", "managedRecoveryBlocked", "recentUnverifiedDirect",
+                    "recentUnverifiedReturn", "deferSidecar", "uploadPreflightCode")) or
+                request.get("singletonCount") is not None or expired_direct_receipt_only(request) or
+                direct_has_claim(request.get("direct")) or DailyTaskTabRouter.preparation_in_progress(request)):
+            return False
+        if kind == "direct":
+            return bool((request.get("direct") or {}).get("Id")) and fresh_gemini_write(request)
+        if kind == "reply":
+            return bool((request.get("pending") or {}).get("BatchId"))
+        return kind in ("open-daily", "connect-daily-backup")
+
+    def replacement_guard(self, request, kind, group, renew):
+        if renew is None or not self.may_replace(request, kind):
+            return None
+        identity = (request["workId"], bot_scope(request), group, request["target"])
+        def validate(target):
+            fresh = renew()
+            fresh_group = self.group_for(fresh) or "DailyWorkDesk-" + fresh["workId"]
+            if (target != request["target"] or not self.may_replace(fresh, kind) or
+                (fresh["workId"], bot_scope(fresh), fresh_group, fresh["target"]) != identity or
+                daily_recovery_item(request) != daily_recovery_item(fresh)):
+                raise BrowserNotRunning("task-tab-recovery-changed · 群、Bot、绑定或发送状态已变化")
+            return fresh
+        def clean(target):
+            fresh = validate(target)
+            now = time.monotonic()
+            if now < self.repair_due.get(identity, 0):
+                raise BrowserNotRunning("task-tab-recovery-wait · 原标签关闭状态待核对")
+            self.repair_due[identity] = now + 10
+            self.tab_event(fresh, "detached-check")
+            try:
+                closed = daily_tab_operation(self.profile, "Gemini", target, 22, require_idle=True,
+                                             detached_group=group, discard_stale=current_gemini_send(fresh),
+                                             binding=dict(exe=fresh["executable"], work=fresh["workId"], target=target,
+                                                          bot=bot_scope(fresh), kind=kind,
+                                                          item=(daily_recovery_item(fresh) or "-").split(":")[-1]))
+            except (ModelUnavailable, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                self.tab_event(fresh, "close-unconfirmed")
+                detail = str(exc) if isinstance(exc, ModelUnavailable) else "原页关闭状态无法确认"
+                raise BrowserNotRunning("task-tab-recovery-wait · " + detail) from exc
+            self.tab_event(fresh, "closed" if closed else "no-detached-original", closed)
+            validate(target)
+            if closed:
+                self.repair_due[identity] = time.monotonic() + max(10, request.get("autoReconnectIntervalSeconds",120))
+            else:
+                self.repair_due.pop(identity, None)
+        return clean
 
     def disconnect(self, work):
         previous = self.connections.pop(work, None)
@@ -6508,7 +7366,7 @@ class DailyTaskTabRouter:
     HEALTH_INTERVAL_SECONDS = 10 * 60
 
     def health_result(self, request, group, state):
-        work, target = request["workId"], request["target"]
+        work, target = bot_scope(request) or request["workId"], request["target"]
         now = time.monotonic()
         existing = self.health.get(work)
         identity = (group, target, state)
@@ -6519,20 +7377,59 @@ class DailyTaskTabRouter:
             self.health[work] = (identity, now + self.HEALTH_INTERVAL_SECONDS, record)
         return self.health[work][2]
 
-    def dispatch(self, actions, request, group, kind):
-        target, work = request["target"], request["workId"]
+    def read_history(self, actions, request, group, connection):
+        # This path cannot select a tab, invoke a send action, or acknowledge an upload.
+        # evaluate_bound also checks the exact URL and uniqueness inside the approved
+        # context at the point of extraction. Other tabs are never navigated or closed.
+        target = request["target"]
+        channel = actions.BoundGeminiCommand(connection, background=True)
+        try:
+            result = actions.snapshot(channel, "Gemini", target, passive_daily=True)
+        except actions.TabNotObservable as exc:
+            status = "task-tab-scope-mismatch · " + (str(exc) or "无法确认唯一的绑定原页")
+            result = {"Thread": target, "State": status, "Messages": []}
+        success = result.get("State") in ("已同步", "生成中") and bool(result.get("Messages"))
+        result.update(DailyBackup=True, ObservationOnly=True, ReceiptHistorySafe=False,
+                      DailyTabHealth=self.health_result(request, group, "ready" if success else "task-tab-scope-mismatch"))
+        return result, ("已核对绑定原页历史" if success else result["State"])
+
+    @staticmethod
+    def starts_bound_connection(actions, request, kind):
+        if kind in ("open-daily", "model", "history"):
+            return True
+        if kind not in ("direct", "reply"):
+            return False
+        # A registered attachment may open its own primary connection, but may
+        # never be handed off to another profile by the fallback sender.
+        return fresh_gemini_write(request) or actions.fallback_send_request(request) is not None
+
+    def dispatch(self, actions, request, group, kind, renew=None):
+        target, work = request["target"], bot_scope(request) or request["workId"]
         explicit = kind == "connect-daily-backup"
         try:
-            connection = self.resolve(actions, request, group, explicit=explicit, repair=kind == "open-daily",
-                                      recover=self.recovery.enabled(actions, request, kind),
-                                      start=(kind in ("open-daily", "model") or
-                                             (kind in ("direct", "reply") and actions.fallback_send_request(request) is not None)))
+            try:
+                connection = self.resolve(actions, request, group, explicit=explicit, repair=kind == "open-daily",
+                                          recover=self.recovery.enabled(actions, request, kind),
+                                          start=self.starts_bound_connection(actions, request, kind),
+                                          repair_guard=self.replacement_guard(request, kind, group, renew))
+            except BrowserNotRunning as exc:
+                previous = self.connections.get(work)
+                if (kind not in ("observe", "history") or request.get("pending") or request.get("direct") or
+                        not str(exc).startswith("task-tab-scope-mismatch") or not previous or
+                        previous[0][:2] != (group, target)):
+                    raise
+                return self.read_history(actions, request, group, previous[1])
+            if kind == "history":
+                return self.read_history(actions, request, group, connection)
             health = self.health_result(request, group, "ready")
             if explicit:
                 return {"Thread": target, "State": "已连接日常 Chrome 后备",
                         "Messages": [], "DailyBackup": True}, "已接管独立组内唯一绑定原页"
             if kind == "open-daily":
-                opened = DailyGeminiOpenPort(connection, actions.BoundGeminiCommand(connection)).activate(target)
+                channel = actions.BoundGeminiCommand(connection)
+                if not channel.select(target):
+                    raise BrowserNotRunning("task-tab-scope-mismatch · 原页已变化")
+                opened = DailyGeminiOpenPort(connection, channel).activate(target)
                 return {"Thread": target, "State": opened["State"], "Messages": [], "DailyBackup": True,
                         "OpenCode": opened["Code"]}, opened["State"]
             # resolve() verified one page inside this authorized work group, at the exact bound URL.
@@ -6543,17 +7440,388 @@ class DailyTaskTabRouter:
             return reply, status
         except (BrowserNotRunning, actions.BrowserNotRunning) as exc:
             status = str(exc)
-        except (RuntimeError, OSError, TimeoutError) as exc:
+        except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
             self.reconcile_operation_error(actions, work, exc)
             status = "task-tab-operation-unconfirmed · 未补发"
         reply = actions.registered_upload_reply(request, status, status.split(" · ", 1)[0])
         reply = reply or {"Thread": target, "State": status, "Messages": [], "DailyBackup": True}
         code = status.split(" · ", 1)[0]
         health_code = code if code.startswith("task-tab-token-") or code in ("task-tab-approval-required", "task-tab-approval-pending",
-                                       "task-tab-scope-mismatch", "task-tab-browser-starting",
+                                       "task-tab-scope-mismatch", "task-tab-recovery-wait", "task-tab-recovery-changed",
+                                       "task-tab-browser-starting",
                                        "task-tab-browser-unverified", "task-tab-browser-launch-unconfirmed") else "unconfirmed"
         reply["DailyTabHealth"] = self.health_result(request, group, health_code)
         return reply, status
+
+
+class GeminiUsageLane:
+    """Read the authenticated usage screen in an isolated page. No work IDs or arbitrary URLs accepted."""
+    URL = "https://gemini.google.com/usage"
+    PAGE_SECONDS = 12
+    REPLY_SECONDS = 32
+    SAMPLE_SECONDS = .5
+    # Scope is defined by the section heading, never by the position of the first number on the page.
+    SAMPLE = r"""() => {
+      if (location.origin !== 'https://gemini.google.com' || !/^\/usage\/?$/.test(location.pathname))
+        return {status:'redirect'};
+      const headings = [...document.querySelectorAll('strong,h2,h3,[role=heading]')]
+        .filter(n => n.getClientRects().length);
+      const current = /^(?:当前用量|当前使用量|目前用量|目前使用量|Current (?:usage|session)|5[- ]hour (?:usage|limit))$/i;
+      const weekly = /^(?:每周限额|每週限額|Weekly (?:usage|limit|limits))$/i;
+      function section(label, other) {
+        const found = headings.filter(n => label.test(n.innerText.trim()));
+        if (found.length !== 1) return null;
+        let box = found[0], reading = null;
+        for (let level = 0; level < 6 && box; ++level, box = box.parentElement) {
+          if (headings.some(n => box.contains(n) && other.test(n.innerText.trim()))) break;
+          const text = box.innerText.replace(/\s+/g,' ').trim();
+          if (text.length > 320) break;
+          const percentages = text.match(/\d+(?:[.,]\d+)?\s*[%％]/g) || [];
+          if (!percentages.length) continue;
+          if (percentages.length !== 1) break;
+          const used = /(?:已使用|已用|已用量|Used)\s*[:：]?\s*\d+(?:[.,]\d+)?\s*[%％]|\d+(?:[.,]\d+)?\s*[%％]\s*(?:used|consumed)/i.test(text);
+          const left = /(?:剩余|剩餘|Remaining)\s*[:：]?\s*\d+(?:[.,]\d+)?\s*[%％]|\d+(?:[.,]\d+)?\s*[%％]\s*(?:left|remaining)/i.test(text);
+          if (used === left) break;
+          const value = parseFloat(percentages[0].replace(',','.'));
+          if (!Number.isFinite(value) || value < 0 || value > 100) break;
+          const match = text.match(/(?:重置时间|重設時間|Resets?(?: at)?)\s*[:：]?\s*(?:今天\s*)?(\d{1,2}):([0-5]\d)(?:\s*([ap]m))?/i);
+          let reset = null;
+          if (match) {
+            let hour = Number(match[1]);
+            if (match[3]) hour = hour % 12 + (/pm/i.test(match[3]) ? 12 : 0);
+            if (hour < 24) {
+              const now = new Date(), next = new Date(now);
+              next.setHours(hour,Number(match[2]),0,0);
+              if (next <= now) next.setDate(next.getDate()+1);
+              if (next - now <= 301 * 60000) reset = Math.floor(next.getTime()/1000);
+            }
+          }
+          reading = {used:used ? value : 100-value, reset};
+          if (reset !== null || label === weekly) return reading;
+        }
+        return reading;
+      }
+      const window = section(current,weekly), week = section(weekly,current);
+      return window ? {status:'ok',used:window.used,reset:window.reset,weekly:week && week.used} : {status:'unavailable'};
+    }"""
+
+    def __init__(self, config, profile):
+        from threading import Lock
+        self.config, self.profile = config, profile
+        self.reading = {scope: Lock() for scope in ("daily", "dedicated")}
+
+    @staticmethod
+    def reply(client, values):
+        with client:
+            try:
+                client.send_bytes(json.dumps(values, allow_nan=False).encode())
+            except (EOFError, OSError):
+                pass  # The display went away.
+
+    def offer(self, client, message):
+        if set(message) != {"kind", "scope"} or message.get("scope") not in ("daily", "dedicated"):
+            self.reply(client, {"status": "invalid"})
+        elif not self.reading[message["scope"]].acquire(False):
+            self.reply(client, {"status": "busy"})
+        else:
+            Thread(target=self.process, args=(client, message["scope"]), daemon=True,
+                   name="gemini-account-usage").start()
+
+    def process(self, client, scope):
+        try:
+            try:
+                result = self.read(scope)
+            except (BrowserNotRunning, ConfigurationError, MemberReconnectRequired):
+                result = {"status": "connect"}
+            except Exception:
+                result = {"status": "unavailable"}
+            self.reply(client, result)
+        finally:
+            self.reading[scope].release()
+
+    @staticmethod
+    def normalize(values):
+        def percent(v):
+            return type(v) in (int, float) and 0 <= v <= 100
+        if not isinstance(values, dict) or values.get("status") != "ok" or not percent(values.get("used")):
+            return {"status": "redirect" if isinstance(values, dict) and values.get("status") == "redirect"
+                    else "unavailable"}
+        reset, weekly = values.get("reset"), values.get("weekly")
+        return {"status": "ok", "used": values["used"],
+                "weekly": weekly if percent(weekly) else None,
+                "reset": reset if type(reset) is int and time.time() < reset <= time.time()+301*60 else None}
+
+    def read(self, scope):
+        daily = scope == "daily"
+        if daily:
+            profile = str(Path(os.environ["LOCALAPPDATA"]) / "Google" / "Chrome" / "User Data")
+            _, token = DailyTokenTabPort().credential(sys.modules[__name__])
+            if not token:
+                return {"status": "connect"}
+            reader = Reader(daily_chrome_connector(self.config, token), profile, "DailyWorkDesk-用量",
+                            protect_member_reconnect=True)
+        else:
+            if is_default_chrome(self.profile):
+                return {"status": "connect"}
+            try:
+                endpoint = profile_debug_endpoint(self.profile)
+            except (ValueError, OSError):
+                return {"status": "connect"}
+            cfg = connector(self.config, "Gemini")
+            cfg["env"] = dict(cfg.get("env") or {}, PLAYWRIGHT_MCP_CDP_ENDPOINT=endpoint)
+            reader = Reader(cfg, self.profile)
+        try:
+            reader.initialize()
+            return self.read_page(reader, daily)
+        finally:
+            reader.close()
+
+    def read_page(self, reader, daily):
+        # The extension supplies a private blank page. On CDP create a background target with a
+        # unique marker. Keep the Page reference across navigation, including during cleanup.
+        code = r"""async initial => {
+          const daily = __DAILY__, url = __URL__, context = initial.context();
+          const marker = 'about:blank#dwd-usage-__NONCE__';
+          let page, session, targetId, loginRedirect;
+          try {
+            if (daily) {
+              if (initial.url() !== 'about:blank' || context.pages().length !== 1)
+                return {status:'unavailable'};
+              page = initial;
+            } else {
+              session = await context.browser().newBrowserCDPSession();
+              targetId = (await session.send('Target.createTarget',{url:marker,background:true})).targetId;
+              for (let i=0; i<30 && !page; ++i) {
+                page = context.pages().find(p => p.url() === marker);
+                if (!page) await initial.waitForTimeout(100);
+              }
+              if (!page) return {status:'unavailable'};
+            }
+            const end = Date.now() + __DEADLINE__;
+            const response = await page.goto(url,{waitUntil:'commit',timeout:__DEADLINE__});
+            if (response && /^https:\/\/accounts\.google\.com\//.test(response.url())) {
+              loginRedirect = response.url();
+              return {status:'redirect'};
+            }
+            let firstValueAt;
+            while (Date.now() < end) {
+              await page.waitForTimeout(__POLL__);
+              if (page.url() !== url && page.url() !== url + '/') return {status:'redirect'};
+              const sample = await page.evaluate(__SAMPLE__);
+              if (sample.status === 'ok') {
+                if (!firstValueAt) firstValueAt = Date.now();
+                if (sample.reset || Date.now() - firstValueAt >= 2 * __POLL__) return sample;
+              }
+            }
+            return {status:'unavailable'};
+          } finally {
+            if (page && !page.isClosed() && [url,url+'/',marker,'about:blank',loginRedirect].includes(page.url()))
+              await page.close();
+            if (session) {
+              if (!page && targetId) {
+                const info = (await session.send('Target.getTargetInfo',{targetId})).targetInfo;
+                if (info.url === marker) await session.send('Target.closeTarget',{targetId});
+              }
+              await session.detach();
+            }
+          }
+        }"""
+        code = (code.replace("__DAILY__", json.dumps(daily)).replace("__URL__", json.dumps(self.URL))
+                .replace("__NONCE__", uuid4().hex).replace("__DEADLINE__", str(self.PAGE_SECONDS * 1000))
+                .replace("__POLL__", str(int(self.SAMPLE_SECONDS * 1000))).replace("__SAMPLE__", self.SAMPLE))
+        raw = reader.tool("browser_run_code_unsafe", {"code": code}, timeout=self.PAGE_SECONDS + 8)
+        return self.normalize(json.loads(raw.split("### Result", 1)[1].split("###", 1)[0].strip()))
+
+
+class GptBillingReader(Reader):
+    """Read only the organization containing the project authenticated by /v1/models."""
+    PAGE_SECONDS = 30
+    POLL_MS = 350
+
+    @staticmethod
+    def verify_profile(profile):
+        # CIM enumeration can be cancelled even while Chrome is open. Confirm the
+        # browser process, user data directory and Windows session before attaching.
+        if not is_default_chrome(profile):
+            raise BrowserNotRunning()
+        try:
+            import psutil
+        except ImportError:
+            return check_browser(profile)
+        import ctypes
+
+        def session(pid):
+            value = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(value)):
+                raise OSError("session")
+            return value.value
+
+        current = session(os.getpid())
+        for process in psutil.process_iter(["name"]):
+            try:
+                if (process.info["name"] or "").casefold() != "chrome.exe" or session(process.pid) != current:
+                    continue
+                args = process.cmdline()
+                if not args or any(arg.startswith("--type=") or arg == "--user-data-dir" for arg in args):
+                    continue
+                paths = [arg.split("=", 1)[1] for arg in args if arg.casefold().startswith("--user-data-dir=")]
+                if not paths or (len(paths) == 1 and is_default_chrome(paths[0])):
+                    return
+            except (psutil.Error, OSError):
+                continue
+        raise BrowserNotRunning()
+
+    # Follow the platform's own project/settings link in the same authenticated document.
+    # Only hashed project/organization IDs enter this routine. It returns no account
+    # labels, project identifiers, page text or browser credentials.
+    READ = r"""async page => {
+      const proof = __PROOF__, end = Date.now() + __TIMEOUT__, poll = __POLL__;
+      const base = 'https://platform.openai.com/settings/organization/';
+      const target = base + 'billing/overview', section = proof.project ? 'projects' : 'general';
+      const isAt = url => page.url() === url || page.url() === url + '/';
+      const login = () => /^https:\/\/(?:auth\.openai\.com\/|platform\.openai\.com\/(?:login|signup)(?:[/?#]|$))/.test(page.url());
+      if (page.url() !== 'about:blank' || page.context().pages().length !== 1) return {status:'busy'};
+      try {
+        await page.goto(target,{waitUntil:'commit',timeout:end-Date.now()});
+        let previous, balance;
+        while (Date.now() < end) {
+          await page.waitForTimeout(poll);
+          if (login()) return {status:'login'};
+          if (!isAt(target)) return {status:'permission'};
+          const result = await page.evaluate(() => {
+            const labels = /^(?:API credit balance|Credit balance|API 额度余额|API 积分余额|API 余额|额度余额|可用额度)$/i;
+            const nodes = [...document.querySelectorAll('span,div,strong,h1,h2,h3,p')].filter(n=>
+              !n.children.length && n.getClientRects().length && labels.test(n.innerText.trim()));
+            if (nodes.length !== 1) return null;
+            const money = /^(?:-?(?:US)?\$-?)\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,8})?$/;
+            const number = value => value.replace(/US|\$|,|\s/g,'');
+            let box = nodes[0];
+            for (let i=0;i<4 && box.parentElement;i++) {
+              box=box.parentElement;
+              const lines=box.innerText.split(/\n/).map(s=>s.trim()).filter(Boolean);
+              if (!labels.test(lines[0]) || box.innerText.length>450) break;
+              if (lines.length<2) continue;
+              if (!money.test(lines[1]) || lines.filter(line=>money.test(line)).length!==1) break;
+              const value={status:'ok',usd:number(lines[1])};
+              const next=(lines[2]||'').match(/^下一笔到期额度[：:]\s*((?:US)?\$[\d,.]+)[，,]\s*到期日期为\s*(\d{4})年(\d{1,2})月(\d{1,2})日/);
+              if (next && money.test(next[1])) {
+                value.expires = next[2]+'-'+next[3].padStart(2,'0')+'-'+next[4].padStart(2,'0');
+                value.expiringUsd = number(next[1]);
+              }
+              return value;
+            }
+            return null;
+          });
+          if (result && JSON.stringify(result)===previous) {balance=result;break;}
+          previous=JSON.stringify(result);
+        }
+        if (!balance || !isAt(target)) return {status:'unavailable'};
+        const doc = await page.evaluateHandle(()=>document);
+        const link = page.locator('a[href="/settings/organization/'+section+'"]:visible');
+        if (await link.count() !== 1 || await link.evaluate(a=>a.href) !== base+section) return {status:'permission'};
+        await link.click({timeout:Math.max(1,end-Date.now())});
+        let sawIds = false;
+        while (Date.now() < end) {
+          await page.waitForTimeout(poll);
+          if (login()) return {status:'login'};
+          if (isAt(target)) continue;
+          if (!isAt(base+section) || !await doc.evaluate(d=>d===document).catch(()=>false)) return {status:'mismatch'};
+          const status = await page.evaluate(async proof => {
+            const project = !!proof.project;
+            const fields = [];
+            if (project) {
+              for (const table of document.querySelectorAll('table')) {
+                const ids = [...table.querySelectorAll('thead th')].filter(h=>
+                  /^(?:ID|Project ID|项目\s*ID|项目编号)$/i.test(h.innerText.trim()) && h.getClientRects().length);
+                if (ids.length !== 1) continue;
+                for (const body of table.tBodies)
+                  for (const row of body.rows) {
+                    const cell = row.cells[ids[0].cellIndex];
+                    if (cell && cell.colSpan === 1 && cell.querySelector('button')) fields.push(cell);
+                  }
+              }
+            } else {
+              for (const field of document.querySelectorAll('input[readonly],input[disabled],code')) {
+                const caption = (field.labels && field.labels[0]?.innerText) ||
+                  field.getAttribute('aria-label') || field.closest('label')?.innerText ||
+                  field.parentElement?.parentElement?.innerText || '';
+                if (/^(?:organization ID|组织\s*ID|组织编号)(?:\s|$)/i.test(caption.trim())) fields.push(field);
+              }
+            }
+            let ids = 0;
+            for (const field of fields) {
+              if (!field.getClientRects().length) continue;
+              const id = (field.value || field.innerText || '').trim();
+              if (!(project ? /^proj[_-][\w-]{8,128}$/ : /^(?:org-?|user-)[\w-]{8,128}$/).test(id)) continue;
+              ++ids;
+              const digest = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(id));
+              const hex = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+              if (hex === (proof.project || proof.org)) return 'match';
+            }
+            if (/you (?:do not|don't) have (?:access|permission)|access denied|没有权限|无权访问/i.test(document.body?.innerText||'')) return 'permission';
+            return ids ? 'other' : 'loading';
+          },proof);
+          if (status === 'permission') return {status};
+          if (status === 'match' && isAt(base+section) && await doc.evaluate(d=>d===document).catch(()=>false))
+            return {...balance,matched:true};
+          if (status === 'other' && sawIds) return {status:'mismatch'};
+          sawIds = status === 'other';
+        }
+        return {status:'unavailable'};
+      } finally {
+        if (!page.isClosed() && (isAt(base+section) || isAt(target) || isAt(base+'billing') ||
+            page.url()==='about:blank' || login())) await page.close();
+      }
+    }"""
+
+    @classmethod
+    def read(cls, config):
+        try:
+            proof = json.loads(sys.stdin.readline(256))
+            if (not isinstance(proof, dict) or set(proof) != {"project", "org"} or not any(proof.values()) or
+                    any(v is not None and not re.fullmatch("[0-9a-f]{64}", v) for v in proof.values())):
+                return {"status": "invalid"}
+            profile = str(Path(os.environ["LOCALAPPDATA"]) / "Google" / "Chrome" / "User Data")
+            _, token = DailyTokenTabPort().credential(sys.modules[__name__])
+            if not token:
+                return {"status": "connect"}
+            reader = cls(daily_chrome_connector(config, token), profile, protect_member_reconnect=True)
+            try:
+                reader.initialize()
+                code = (cls.READ.replace("__PROOF__", json.dumps(proof))
+                        .replace("__TIMEOUT__", str(cls.PAGE_SECONDS * 1000)).replace("__POLL__", str(cls.POLL_MS)))
+                raw = reader.tool("browser_run_code_unsafe", {"code": code}, timeout=cls.PAGE_SECONDS + 6)
+                result = json.loads(raw.split("### Result", 1)[1].split("###", 1)[0].strip())
+                if result.get("status") in ("login", "connect", "permission", "busy", "mismatch"):
+                    return {"status": result["status"]}
+                if result.get("status") == "ok" and result.get("matched") is True:
+                    return {key: result.get(key) for key in ("status", "matched", "usd", "expires", "expiringUsd")}
+            finally:
+                reader.close()
+        except (BrowserNotRunning, ConfigurationError, MemberReconnectRequired):
+            return {"status": "connect"}
+        except (TimeoutError, BrowserActionError):
+            return {"status": "busy"}
+        except Exception:
+            pass  # Browser diagnostics may contain account text.
+        return {"status": "unavailable"}
+
+
+def read_gemini_usage(config, profile, executable, scope):
+    # Use the same demand-started broker as the work's conversations. No Chrome launch or binding change.
+    if scope not in ("daily", "dedicated"):
+        return {"status": "connect"}
+    try:
+        with connect_browser_session(config, profile, executable) as client:
+            client.send_bytes(json.dumps({"kind": "account-usage", "scope": scope}).encode())
+            if not client.poll(GeminiUsageLane.REPLY_SECONDS):
+                return {"status": "busy"}
+            reply = json.loads(client.recv_bytes(4096))
+            if reply.get("status") in ("connect", "busy"):
+                return {"status": reply["status"]}
+            return GeminiUsageLane.normalize(reply)
+    except Exception:
+        return {"status": "unavailable"}
 
 
 def run_gemini_session(config, profile, executable):
@@ -6578,6 +7846,7 @@ def run_gemini_session(config, profile, executable):
     daily_due = {}
     actions_path, actions = None, None
     renewed = deque(maxlen=128)
+    usage = GeminiUsageLane(config, profile)
     deepseek = DeepSeekBrokerLane(config, str(daily_profile), executable)
 
     def authorized_request(work, target, kind, item):
@@ -6658,6 +7927,9 @@ def run_gemini_session(config, profile, executable):
                 client.close()
                 continue
             if isinstance(message, dict):
+                if message.get("kind") == "account-usage":
+                    usage.offer(client, message)
+                    continue
                 # Read-only version handshake: the running backend reports the hash of the
                 # module it actually loaded. No work data, no URL, no authorization needed.
                 if message.get("kind") == "version-probe":
@@ -6695,7 +7967,7 @@ def run_gemini_session(config, profile, executable):
                         try:
                             task_group = task_tab_router.group_for(request)
                         except ConfigurationError as exc:
-                            task_tab_router.disconnect(work)
+                            task_tab_router.disconnect(bot_scope(request) or work)
                             status = str(exc)
                             reply = actions.registered_upload_reply(request, status, status)
                             client.send_bytes(json.dumps({"reply": reply, "status": status}).encode())
@@ -6703,10 +7975,17 @@ def run_gemini_session(config, profile, executable):
                         if task_group is None and re.fullmatch(r"[A-Za-z0-9_-]{1,60}", work):
                             task_group = "DailyWorkDesk-" + work
                         if task_group is not None:
-                            reply, status = task_tab_router.dispatch(actions, request, task_group, kind)
+                            reply, status = task_tab_router.dispatch(actions, request, task_group, kind,
+                                renew=lambda: authorized_request(work, target, kind, item))
                             client.send_bytes(json.dumps({"reply": reply, "status": status}).encode())
                             continue
-                        task_tab_router.disconnect(work)
+                        if kind != "history":
+                            task_tab_router.disconnect(bot_scope(request) or work)
+                    if kind == "history":
+                        status = "未找到当前工作的专属标签组，仅显示本地缓存"
+                        reply = {"Thread": target, "State": status, "ObservationOnly": True, "Messages": []}
+                        client.send_bytes(json.dumps({"reply": reply, "status": status}).encode())
+                        continue
                     if dedicated and kind == "connect-daily-backup":
                         daily_reader = daily_connection(explicit=True)
                         channel = actions.BoundGeminiCommand(daily_reader)
@@ -6814,7 +8093,7 @@ def run_gemini_session(config, profile, executable):
                         if endpoint is not None:
                             offline_since.pop(identity, None)
                     if dedicated and not request.get("requireManagedGeminiControl") and identity in daily_due and actions.fallback_send_request(request) is not None:
-                        head = subprocess.run([executable, "--gemini-queue", work], capture_output=True,
+                        head = subprocess.run([executable, "--gemini-queue", work, target], capture_output=True,
                                               timeout=8, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
                         if not request.get("autoReconnect") or json.loads(head.stdout.decode("utf-8-sig")).get("NextSendId") != item:
                             daily_due.pop(identity, None)
@@ -6858,7 +8137,7 @@ def run_gemini_session(config, profile, executable):
                             return None
                         renewed.append(identity)
                         try:
-                            head = subprocess.run([executable, "--gemini-queue", work], capture_output=True,
+                            head = subprocess.run([executable, "--gemini-queue", work, target], capture_output=True,
                                                   timeout=8, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
                             if json.loads(head.stdout.decode("utf-8-sig")).get("NextSendId") != item:
                                 return None
@@ -6914,18 +8193,33 @@ const send = [...document.querySelectorAll('button,[role="button"]')].filter(b =
     (/^(发送|发送消息|Send|Send message)$/i.test(b.getAttribute('aria-label') || b.getAttribute('title') || '') ||
      b.matches('[data-testid="send-button"],[data-testid="send-message-button"],[role="button"].ds-button--primary.ds-button--filled.ds-button--circle')));
 const previewSelector='[data-testid="attachment-preview"],[data-testid="attachment-chip"],[data-testid="file-preview"],[data-testid="attachment-item"],[data-file-name]';
-const attached = [...document.querySelectorAll('input[type=file]')].some(e => e.files && e.files.length) ||
-    [...document.querySelectorAll(previewSelector+',[aria-label],[title]')].some(e => visible(e) &&
-     (!e.closest('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message') &&
-      (e.matches(previewSelector) ||
-       /^(移除附件|删除附件|Remove attachment|Remove file)(?:$|[:： ])/i.test(e.getAttribute('aria-label') || e.getAttribute('title') || ''))));
+// Native DeepSeek composer cards. Their unlabeled close controls are separate from the preview button.
+const nativeCards='.d5fa3d1b,._25c7358';
+const composerHistory='.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message';
+const removeLabel=/^(?:(?:移除|删除|取消)(?:附件|图片|文件)|(?:Remove|Delete) (?:attachment|image|file))(?:$|[:： ])/i;
+const isImageFileName=name=>/\.(png|jpe?g|gif|webp|bmp|avif|hei[cf]|tiff?)$/i.test(name);
+function draftCards(root){
+    const selectors=nativeCards+','+previewSelector;
+    return [...(root||document).querySelectorAll(selectors)].filter(n=>visible(n)&&!n.closest(composerHistory)&&
+        !n.parentElement?.closest(selectors));
+}
+function draftFilesPresent(root){
+    return draftCards(root).length>0||[...(root||document).querySelectorAll('input[type=file]')].some(n=>n.files?.length)||
+        [...(root||document).querySelectorAll('img[alt],button[aria-label],[role="button"][aria-label],button[title]')].some(n=>
+            visible(n)&&!n.closest(composerHistory)&&
+            (removeLabel.test(n.getAttribute('aria-label')||n.getAttribute('title')||'')||
+             n.matches('img[alt]')&&n.closest('button,[role="button"]')&&isImageFileName(n.alt.trim())));
+}
+const attached=draftFilesPresent(null);
 function attachmentScope(editor,button){
     if(!editor||!button)return null;
+    let scoped=null;
     for(let root=editor.parentElement;root&&root!==document.body;root=root.parentElement){
-        if(root.querySelector('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message'))return null;
-        if(root.contains(button)&&[...root.querySelectorAll('input[type=file]')].some(n=>!n.disabled&&!n.webkitdirectory))return root;
+        if(root.querySelector(composerHistory)||
+           editors.some(n=>n!==editor&&root.contains(n)))break;
+        if(root.contains(button)&&root.querySelector('input[type=file],'+nativeCards+','+previewSelector))scoped=root;
     }
-    return null;
+    return scoped;
 }
 function attachmentInputs(root,files){
     if(!root)return [];
@@ -6936,21 +8230,131 @@ function attachmentInputs(root,files){
             (a.startsWith('.')&&f.name.toLowerCase().endsWith(a))));
     });
 }
+const localImageSrc=img=>img.currentSrc||img.getAttribute('src')||'';
+function freshDraftImages(root,own){
+    if(!own?.beforeImages||own.scope!==root)return [];
+    return [...root.querySelectorAll('img')].filter(n=>visible(n)&&!n.closest(composerHistory)&&
+        (!own.beforeImages.has(n)||own.beforeImages.get(n)!==localImageSrc(n))&&
+        /^(blob:|data:image\/)/i.test(localImageSrc(n)));
+}
+function nativeImageDraftNames(root,own,files){
+    if(!own?.beforeImages||own.scope!==root||!own.selected)return [];
+    const verified=own.selected.filter(f=>isImageFileName(f.name)).map(f=>f.name).sort();
+    if(JSON.stringify(verified)!==JSON.stringify(files.map(f=>f.name).sort()))return [];
+    const images=[...root.querySelectorAll('img')].filter(img=>visible(img)&&!img.closest(composerHistory)&&
+        img.closest('button,[role="button"]')&&
+        (!own.beforeImages.has(img)||own.beforeImages.get(img)!==localImageSrc(img))&&
+        (isImageFileName((img.getAttribute('alt')||'').trim())||/^(blob:|data:image\/)/i.test(localImageSrc(img))));
+    if(images.length!==files.length)return [];
+    const names=[];
+    for(const img of images){
+        const tree=img.closest('button,[role="button"]');
+        if(!root.contains(tree)||!visible(tree)||!img.complete||!img.naturalWidth||!localImageSrc(img)||
+           tree.getAttribute('aria-busy')==='true')return [];
+        const name=(img.getAttribute('alt')||'').trim();
+        if(!verified.includes(name))return [];
+        names.push(name);
+    }
+    return names.sort();
+}
+function verifiedImageDraft(root,own,files){
+    if(!own?.images||own.scope!==root||own.images.length!==files.length||
+       JSON.stringify(own.selected.map(f=>f.name).sort())!==JSON.stringify(files.map(f=>f.name).sort()))return false;
+    const fresh=freshDraftImages(root,own);
+    return fresh.length===own.images.length&&own.images.every(({node,src})=>
+        fresh.includes(node)&&node.complete&&node.naturalWidth>0&&localImageSrc(node)===src);
+}
+async function authenticateDraftImages(root,own){
+    if(!own?.selected?.length||own.scope!==root||
+       !own.selected.every(f=>/^image\//i.test(f.type)))return;
+    const fresh=freshDraftImages(root,own);
+    if(fresh.length!==own.selected.length||fresh.some(n=>!n.complete||!n.naturalWidth))return;
+    if(own.images?.every(({node,src})=>fresh.includes(node)&&localImageSrc(node)===src))return;
+    const matches=[];
+    const remaining=own.selected.slice();
+    for(const node of fresh){
+        const src=localImageSrc(node);
+        let blob;
+        try {
+            const resp=await fetch(src);
+            if(!resp.ok)return;
+            blob=await resp.blob();
+        } catch (_) {return;}
+        if(!remaining.some(f=>f.size===blob.size&&f.type===blob.type))return;
+        const got=new Uint8Array(await blob.arrayBuffer());
+        let found=-1;
+        for(let i=0;i<remaining.length;i++){
+            const f=remaining[i];
+            if(f.size!==blob.size||f.type!==blob.type)continue;
+            const wanted=new Uint8Array(await f.arrayBuffer());
+            if(got.every((b,j)=>b===wanted[j])){found=i;break;}
+        }
+        if(found<0||localImageSrc(node)!==src)return;
+        remaining.splice(found,1);
+        matches.push({node,src});
+    }
+    own.images=matches;
+}
+function sameAttachmentSelection(own,files){
+    if(!own?.selected||own.selected.length!==files.length||!own.scope?.isConnected)return false;
+    if(JSON.stringify(own.selected.map(f=>f.name).sort())!==JSON.stringify(files.map(f=>f.name).sort()))return false;
+    const active=own.input?.files;
+    if(active?.length)return active.length===own.selected.length&&
+        [...active].every((f,i)=>f===own.selected[i]);
+    // Some image pickers clear the native input after React accepts it.
+    return attachmentState(own.scope,files)==='DWD_UPLOAD_READY';
+}
 function attachmentState(root,files){
     if(!root)return 'DWD_UPLOAD_UNCONFIRMED';
     const previews=[...root.querySelectorAll(previewSelector)].filter(n=>visible(n) &&
       !n.parentElement?.closest(previewSelector) && !n.closest('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message'));
     const status=[...root.querySelectorAll('[data-upload-state],[data-upload-status],[role=alert],[role=progressbar],[aria-busy=true]')].filter(n=>visible(n)&&
       !n.closest('.ds-virtual-list-visible-items,[data-message-id],[data-message-author-role],[data-message-role],.ds-message'));
+    const cards=draftCards(root).filter(n=>n.matches(nativeCards));
+    if(cards.some(n=>n.matches('.b909beb4,._6e3a316')||n.querySelector('.f90eff51')))return 'DWD_UPLOAD_FAILED';
+    if(cards.some(n=>n.matches('._660dfb3')||n.querySelector('.fb3b3771._8c4103e,._53e06d4')))return 'DWD_UPLOAD_BUSY';
     const attr=n=>[n.getAttribute('data-upload-state'),n.getAttribute('data-upload-status')].join(' ');
     if([...previews,...status].some(n=>/\b(failed|failure|error)\b/i.test(attr(n))||
         /上传失败|未能上传|upload failed|failed to upload/i.test(n.textContent||'')))return 'DWD_UPLOAD_FAILED';
     if([...previews,...status].some(n=>/\b(uploading|pending|processing|scanning)\b/i.test(attr(n))||
         n.matches('[role=progressbar],[aria-busy=true]')))return 'DWD_UPLOAD_BUSY';
-    const names=previews.map(n=>(n.getAttribute('data-file-name')||
+    const names=previews.filter(n=>!n.closest(nativeCards)).map(n=>(n.getAttribute('data-file-name')||
       n.querySelector('[data-file-name]')?.getAttribute('data-file-name')||
       n.querySelector('[data-testid="attachment-name"],[data-testid="file-name"]')?.textContent||'').trim()).sort();
-    return JSON.stringify(names)===JSON.stringify(files.map(f=>f.name).sort())?'DWD_UPLOAD_READY':'DWD_UPLOAD_UNCONFIRMED';
+    const expected=files.map(f=>f.name).sort();
+    const owned=window.__dailyWorkDeskDeepSeekDraft;
+    const images=expected.filter(isImageFileName);
+    if(cards.length){
+        const nativeNames=nativeImageDraftNames(root,owned,files.filter(f=>isImageFileName(f.name)));
+        const documents=cards.filter(n=>n.matches('._25c7358')).map(n=>(n.querySelector('.e70accd6')?.textContent||'').trim());
+        const provenImages=nativeNames.length===images.length?nativeNames:
+            images.length===expected.length&&verifiedImageDraft(root,owned,files)?images:[];
+        return cards.length===provenImages.length+documents.length&&
+            JSON.stringify([...names,...provenImages,...documents].sort())===JSON.stringify(expected)
+                ? 'DWD_UPLOAD_READY':'DWD_UPLOAD_UNCONFIRMED';
+    }
+    if(JSON.stringify(names)===JSON.stringify(expected))return 'DWD_UPLOAD_READY';
+    if(names.length>expected.length||names.some(n=>n&&!expected.includes(n)))return 'DWD_UPLOAD_UNCONFIRMED';
+    const ready=verifiedImageDraft(root,owned,files)||
+        JSON.stringify(nativeImageDraftNames(root,owned,files))===JSON.stringify(expected);
+    return ready?'DWD_UPLOAD_READY':'DWD_UPLOAD_UNCONFIRMED';
+}
+const sendReady=b=>b&&b.isConnected&&!b.disabled&&!b.classList.contains('ds-button--disabled')&&
+    b.getAttribute('aria-disabled')!=='true';
+function writeDraftText(field,text){
+    if(field instanceof HTMLTextAreaElement)
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,text);
+    else field.innerText=text;
+    field.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,
+        inputType:text?'insertText':'deleteContentBackward',data:text||null}));
+}
+function removeDraftControl(card){
+    const matches=[...card.querySelectorAll('button,[role="button"],.c8b3f8a6,._8402d8c')].filter(n=>visible(n)&&
+        !n.disabled&&n.getAttribute('aria-disabled')!=='true'&&
+        ((card.matches('.d5fa3d1b')&&n.matches('.c8b3f8a6'))||
+         (card.matches('._25c7358')&&n.matches('._8402d8c'))||
+         removeLabel.test(n.getAttribute('aria-label')||n.getAttribute('title')||'')));
+    return matches.length===1?matches[0]:null;
 }
 """
 
@@ -6960,6 +8364,17 @@ def deepseek_json_result(raw):
     return json.loads(value)
 
 
+DEEPSEEK_PROVEN_NO_CLICK = frozenset({
+    "DWD_NOT_CLICKED", "DWD_COMPOSER_UNAVAILABLE", "DWD_SEND_UNAVAILABLE",
+    "DWD_UPLOAD_UNCONFIRMED", "DWD_UPLOAD_FAILED", "DWD_UPLOAD_DEADLINE",
+})
+
+
+def deepseek_prepare_budget(deadline, has_files):
+    seconds = min(38 if has_files else 12, deadline - time.time() - 10)
+    return seconds if seconds > 2 else 0
+
+
 def deepseek_click_outcome(raw):
     # Same click vocabulary as Gemini; no transport response is not a confirmed click.
     if not isinstance(raw, str):
@@ -6967,7 +8382,8 @@ def deepseek_click_outcome(raw):
     result = raw.split("### Ran", 1)[0]
     for outcome in ("DWD_CLICKED", "DWD_NOT_CLICKED", "DWD_EARLIER_CLICK", "DWD_SEND_UNAVAILABLE",
                     "DWD_BOUNDARY_CHANGED", "DWD_DRAFT_CHANGED", "DWD_COMPOSER_UNAVAILABLE",
-                    "DWD_UPLOAD_UNAVAILABLE", "DWD_UPLOAD_UNCONFIRMED", "DWD_UPLOAD_FAILED", "DWD_UPLOAD_DEADLINE"):
+                    "DWD_UPLOAD_UNAVAILABLE", "DWD_UPLOAD_UNCONFIRMED", "DWD_UPLOAD_FAILED", "DWD_UPLOAD_DEADLINE",
+                    "DWD_DRAFT_CLEAR_UNAVAILABLE"):
         if ('"' + outcome + '"') in result:
             return outcome
     return "DWD_CLICK_UNKNOWN"
@@ -7000,18 +8416,22 @@ def deepseek_direct_tail_rows(observed):
     return rows
 
 
-def deepseek_direct_pair(question, answer):
+def deepseek_direct_pair(question, answer, *, legacy=False):
     qid, aid = question["Id"], answer["Id"]
     number = int(aid.split(":")[1])
     if (question.get("Author") != "用户" or answer.get("Author") != "DeepSeek" or number <= 0
             or answer.get("Optimistic") or answer.get("NativeParentId") not in (None, "", qid, "用户:" + qid)):
         return None
-    q = question.get("ReceiptBody") or question.get("Text")
+    legacy_receipt = question.get("LegacyReceipt") if legacy else None
+    if legacy and not legacy_receipt:
+        return None
+    q = legacy_receipt["Text"] if legacy_receipt else question.get("ReceiptBody") or question.get("Text")
     a = answer.get("Markdown") or answer.get("Text")
     if not isinstance(q, str) or not q.strip() or not isinstance(a, str) or not a.strip():
         return None
     # Provider's rendered adjacent question+answer; identity uses the positive reply, not the temporary question key.
-    fingerprint = sha256(json.dumps([q, question.get("AttachmentNames") or [], a.strip()],
+    names = (legacy_receipt or question).get("AttachmentNames") or []
+    fingerprint = sha256(json.dumps([q, names, a.strip()],
                                     ensure_ascii=False).encode("utf-8")).hexdigest()
     return number, fingerprint, a.strip()
 
@@ -7034,7 +8454,8 @@ def deepseek_direct_tail_reply(observed, baseline, expected, names):
         return None
     prev = deepseek_direct_pair(rows[-4], rows[-3])
     pair = deepseek_direct_pair(rows[-2], rows[-1])
-    if (not prev or not pair or prev[0] != int(token[1]) or prev[1] != token[3]
+    legacy = deepseek_direct_pair(rows[-4], rows[-3], legacy=True) if prev else None
+    if (not prev or not pair or prev[0] != int(token[1]) or token[3] not in (prev[1], legacy[1] if legacy else None)
             or pair[0] <= int(token[2]) or not web_prompt_matches(rows[-2], expected, names)):
         return None
     # Do not take a new answer for an old question whose positive ID is already in the baseline range.
@@ -7452,7 +8873,7 @@ class DeepSeekDailyDelivery:
             tail_ids = deepseek_direct_tail_baseline(observed) if tail_mode or (
                 prepare and (observed.get("deepseekPageRows") or observed.get("deepseekRowsIssue") == "invalid-row-key")) else None
             if tail_mode and not req.get("send"):
-                if req.get("clickConfirmed") is not True:
+                if req.get("clickConfirmed") is not True and req.get("receiptLookup") is not True:
                     return dict(result, Code="receipt-unconfirmed", Detail="click-unconfirmed")
                 attempt = req["attempt"]
                 if not deepseek_receipt_recheck_allowed(attempt, self.click_rechecks):
@@ -7521,17 +8942,79 @@ class DeepSeekDailyDelivery:
                    const editor = await p.evaluateHandle(v=>{
                        if(![v.target,v.target+'/'].includes(location.href))return null;
                        COMPOSER
-                       if(editors.length!==1||val(editors[0]).length||pending()||attached||send.length!==1)return null;
+                       if(editors.length!==1||pending()||send.length!==1)return null;
                        return editors[0];
                    },v);
+                   let replacedDraft=false;
                    try {
                        const field=editor.asElement();
                        if(!field)return 'DWD_COMPOSER_UNAVAILABLE';
+                       if(!bound())return 'DWD_BOUNDARY_CHANGED';
+                       const cleared=await p.evaluate(async ({field,target,deadline})=>{
+                           COMPOSER
+                           const found=attachmentScope(field,send[0]);
+                           const stillBound=()=>Date.now()<deadline&&[target,target+'/'].includes(location.href)&&field.isConnected&&
+                               !pending()&&(!found||found.isConnected&&found.contains(field));
+                           if(editors.length!==1||editors[0]!==field||send.length!==1||!stillBound())return 'DWD_DRAFT_CHANGED';
+                           if(attached&&!found)return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                           const oldText=val(field), oldCards=found?draftCards(found):[];
+                           const inputFiles=()=>found?[...found.querySelectorAll('input[type=file]')].filter(n=>n.files?.length):[];
+                           const oldFiles=new Map(inputFiles().map(input=>[input,[...input.files]]));
+                           const sameFiles=()=>inputFiles().every(input=>{
+                               const before=oldFiles.get(input);
+                               return before?.length===input.files.length&&[...input.files].every((file,i)=>file===before[i]);
+                           });
+                           if(oldCards.some(card=>!removeDraftControl(card)))return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                           if(attached&&!oldCards.length&&!oldFiles.size)
+                               return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                           const until=Math.min(deadline,Date.now()+5000);
+                           for(const card of oldCards){
+                               const current=draftCards(found);
+                               const remove=removeDraftControl(card);
+                               if(!stillBound()||!sameFiles()||val(field)!==oldText||current.some(n=>!oldCards.includes(n)))return 'DWD_DRAFT_CHANGED';
+                               if(!current.includes(card)||!remove?.isConnected||Date.now()>=until)return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                               remove.click();
+                               do {
+                                   await new Promise(r=>setTimeout(r,80));
+                                   if(!stillBound()||!sameFiles()||val(field)!==oldText||draftCards(found).some(n=>!oldCards.includes(n)))return 'DWD_DRAFT_CHANGED';
+                               } while(draftCards(found).includes(card)&&Date.now()<until);
+                               if(draftCards(found).includes(card))return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                           }
+                           if(!stillBound()||!sameFiles()||val(field)!==oldText)return 'DWD_DRAFT_CHANGED';
+                           for(const input of inputFiles()){
+                               input.value='';
+                               input.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+                               input.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
+                           }
+                           if(!stillBound()||val(field)!==oldText)return 'DWD_DRAFT_CHANGED';
+                           if(draftFilesPresent(null))return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                           if(oldText)writeDraftText(field,'');
+                           if(!stillBound()||val(field))return 'DWD_DRAFT_CLEAR_UNAVAILABLE';
+                           delete window.__dailyWorkDeskDeepSeekDraft;
+                           return oldText||oldCards.length||oldFiles.size?'DWD_OLD_DRAFT_CLEARED':'DWD_DRAFT_CLEARED';
+                       },{field,target:v.target,deadline:v.deadline});
+                       replacedDraft=cleared==='DWD_OLD_DRAFT_CLEARED';
+                       if(!replacedDraft&&cleared!=='DWD_DRAFT_CLEARED')return cleared;
+                       const fillBody=()=>p.evaluate(({v,field})=>{
+                           COMPOSER
+                           if(Date.now()>=v.deadline)return 'DWD_UPLOAD_DEADLINE';
+                           if(![v.target,v.target+'/'].includes(location.href))return 'DWD_BOUNDARY_CHANGED';
+                           if(editors.length!==1||editors[0]!==field||pending())return 'DWD_DRAFT_CHANGED';
+                           const own=window.__dailyWorkDeskDeepSeekDraft;
+                           if(v.hasFiles?(own?.attempt!==v.attempt||own.editor!==field||!own.scope.isConnected):attached)
+                               return 'DWD_DRAFT_CHANGED';
+                           const existing=val(field);
+                           if(existing)return v.hasFiles&&existing===v.text?'DWD_BODY_READY':'DWD_DRAFT_CHANGED';
+                           if(v.text)writeDraftText(field,v.text);
+                           return val(field)===v.text?'DWD_BODY_READY':'DWD_NOT_CLICKED';
+                       },{v:{target:v.target,attempt:v.attempt,text:v.text,hasFiles:!!v.files.length,deadline:v.deadline},field});
                        if(v.files.length){
                            const start=await p.evaluate(v=>{
                                COMPOSER
+                               if(Date.now()>=v.deadline)return 'DWD_UPLOAD_DEADLINE';
                                if(![v.target,v.target+'/'].includes(location.href)||editors.length!==1||
-                                  send.length!==1||val(editors[0])||pending()||attached)return 'DWD_DRAFT_CHANGED';
+                                  send.length!==1||pending())return 'DWD_DRAFT_CHANGED';
+                               if(val(editors[0])||attached)return 'DWD_DRAFT_CHANGED';
                                const scope=attachmentScope(editors[0],send[0]), inputs=attachmentInputs(scope,v.files);
                                if(inputs.length!==1)return 'DWD_UPLOAD_UNAVAILABLE';
                                const input=inputs[0], files=new DataTransfer();
@@ -7540,35 +9023,49 @@ class DeepSeekDailyDelivery:
                                    if(data.length!==f.size)return 'DWD_UPLOAD_UNAVAILABLE';
                                    files.items.add(new File([data],f.name,{type:f.type}));
                                }
-                               window.__dailyWorkDeskDeepSeekDraft={attempt:v.attempt,editor:editors[0],scope};
+                               window.__dailyWorkDeskDeepSeekDraft={attempt:v.attempt,editor:editors[0],scope,
+                                   beforeImages:new Map([...scope.querySelectorAll('img')].map(n=>[n,localImageSrc(n)]))};
                                input.files=files.files;
                                if(input.files.length!==v.files.length || [...input.files].some((f,i)=>
                                     f.name!==v.files[i].name||f.size!==v.files[i].size))return 'DWD_UPLOAD_UNCONFIRMED';
+                               window.__dailyWorkDeskDeepSeekDraft.input=input;
+                               window.__dailyWorkDeskDeepSeekDraft.selected=[...input.files];
                                input.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
                                input.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
                                return 'DWD_UPLOAD_SELECTED';
                            },v);
                            if(start!=='DWD_UPLOAD_SELECTED')return start;
-                           let readyAt=null;
+                           // File selection often renders the card before DeepSeek enables Send.
+                           // Enter the exact body now so the composer can reach its ready state.
+                           if(!bound())return 'DWD_BOUNDARY_CHANGED';
+                           const body=await fillBody();
+                           if(body!=='DWD_BODY_READY')return body;
+                           let readyAt=null,lastState='DWD_UPLOAD_UNCONFIRMED';
                            while(Date.now()<v.deadline){
                                if(!bound())return 'DWD_BOUNDARY_CHANGED';
-                               const state=await p.evaluate(v=>{
+                               const state=await p.evaluate(async v=>{
                                    COMPOSER
                                    const own=window.__dailyWorkDeskDeepSeekDraft;
                                    if(own?.attempt!==v.attempt||editors.length!==1||editors[0]!==own.editor||
-                                      !own.scope.isConnected||pending()||val(own.editor))return 'DWD_DRAFT_CHANGED';
-                                   return attachmentState(own.scope,v.files);
-                               },{attempt:v.attempt,files:v.files.map(f=>({name:f.name}))});
+                                      !own.scope.isConnected||pending()||v.text!==val(own.editor))return 'DWD_DRAFT_CHANGED';
+                                   const initial=attachmentState(own.scope,v.files);
+                                   if(initial==='DWD_UPLOAD_UNCONFIRMED')await authenticateDraftImages(own.scope,own);
+                                   const state=initial==='DWD_UPLOAD_UNCONFIRMED'?attachmentState(own.scope,v.files):initial;
+                                   if(state==='DWD_UPLOAD_READY'&&!sendReady(send.length===1?send[0]:null))return 'DWD_SEND_UNAVAILABLE';
+                                   return state;
+                               },{attempt:v.attempt,text:v.text,files:v.files.map(f=>({name:f.name}))});
                                if(state==='DWD_DRAFT_CHANGED'||state==='DWD_UPLOAD_FAILED')return state;
+                               lastState=state;
                                readyAt=state==='DWD_UPLOAD_READY'?(readyAt??Date.now()):null;
                                if(readyAt!==null&&Date.now()-readyAt>=v.settle)break;
                                await new Promise(r=>setTimeout(r,350));
                            }
-                           if(Date.now()>=v.deadline)return 'DWD_UPLOAD_DEADLINE';
-                       }
-                       if(v.text){
-                           try { await field.fill(v.text,{timeout:2500}); }
-                           catch (_) { return 'DWD_NOT_CLICKED'; }
+                           if(Date.now()>=v.deadline)return ['DWD_UPLOAD_UNCONFIRMED','DWD_SEND_UNAVAILABLE'].includes(lastState)
+                               ? lastState : 'DWD_UPLOAD_DEADLINE';
+                       } else {
+                           if(!bound())return 'DWD_BOUNDARY_CHANGED';
+                           const body=await fillBody();
+                           if(body!=='DWD_BODY_READY')return body;
                        }
                    } finally { await editor.dispose(); }
                    if(!bound())return 'DWD_BOUNDARY_CHANGED';
@@ -7580,30 +9077,65 @@ class DeepSeekDailyDelivery:
                        if(editors.length!==1||val(editors[0])!==v.text||pending())return 'DWD_DRAFT_CHANGED';
                        if(v.files.length){
                            const own=window.__dailyWorkDeskDeepSeekDraft;
-                           if(own?.attempt!==v.attempt||editors[0]!==own.editor||!own.scope.isConnected)
+                           if(own?.attempt!==v.attempt||editors[0]!==own.editor||!sameAttachmentSelection(own,v.files))
                                return 'DWD_DRAFT_CHANGED';
                            const state=attachmentState(own.scope,v.files);
                            if(state!=='DWD_UPLOAD_READY')return state==='DWD_UPLOAD_FAILED'?state:'DWD_UPLOAD_UNCONFIRMED';
                        } else if(attached) return 'DWD_DRAFT_CHANGED';
                        const b=send.length===1 ? send[0] : null;
-                       if(!b||!b.isConnected||b.disabled||b.classList.contains('ds-button--disabled')||
-                          b.getAttribute('aria-disabled')==='true')return 'DWD_SEND_UNAVAILABLE';
+                       if(!sendReady(b))return 'DWD_SEND_UNAVAILABLE';
                        b.click();
                        return 'DWD_CLICKED';
                    },v);
                 }"""
-                raw = reader.tool("browser_run_code_unsafe", {"code": re.sub(r"(?m)^[ \t]*COMPOSER$", lambda _: DEEPSEEK_COMPOSER, operation).replace("PAYLOAD", payload, 1)},
-                                  timeout=max(1, min(45, req["deadline"] - time.time())) if files else 12)
-                return dict(result, Code=deepseek_click_outcome(raw))
+                # Separate preparation transport from the only operation that can click.
+                boundary = "                   // Re-find the button after reactive rendering. Click once, on the current control."
+                prepare_op, click_tail = operation.split(boundary, 1)
+                prepare_op += "return replacedDraft?'DWD_PREPARED_AFTER_DRAFT_CLEAR':'DWD_PREPARED';}"
+                click_op = operation.split("                   const editor", 1)[0] + boundary + click_tail
+                meta = json.dumps({**json.loads(payload), "files": [{"name": f["name"]} for f in files]}, ensure_ascii=True)
+                def submit(op, values, timeout):
+                    script = re.sub(r"(?m)^[ \t]*COMPOSER$", lambda _: DEEPSEEK_COMPOSER, op)
+                    return reader.tool("browser_run_code_unsafe", {"code": script.replace("PAYLOAD", values, 1)}, timeout=timeout)
+                # Browser work must expire before the broker/client deadline,
+                # with enough time left to emit a no-click result or make the one click.
+                prep_budget = deepseek_prepare_budget(req["deadline"], bool(files))
+                if not prep_budget:
+                    return dict(result, Code="DWD_NOT_CLICKED", Detail="prepare-budget-exhausted")
+                prep_payload = json.dumps({**json.loads(payload),
+                                           "deadline": (time.time() + max(0.1, prep_budget - 2)) * 1000}, ensure_ascii=True)
+                try:
+                    raw = submit(prepare_op, prep_payload, prep_budget)
+                except (RuntimeError, TimeoutError, OSError, EOFError, BrowserActionError) as exc:
+                    self.tabs.reconcile_operation_error(sys.modules[__name__], group, exc)
+                    return dict(result, Code="DWD_NOT_CLICKED", Detail="pre-click-transport-" + type(exc).__name__)
+                prepared = raw.split("### Ran", 1)[0] if isinstance(raw, str) else ""
+                after_clear = '"DWD_PREPARED_AFTER_DRAFT_CLEAR"' in prepared
+                if not after_clear and '"DWD_PREPARED"' not in prepared:
+                    state = deepseek_click_outcome(raw)
+                    return dict(result, Code=state if state not in ("DWD_CLICKED", "DWD_CLICK_UNKNOWN") else "DWD_NOT_CLICKED",
+                                Detail="attachment-or-composer-not-ready" if files else "composer-not-ready")
+                if req["deadline"] - time.time() <= 2:
+                    return dict(result, Code="DWD_NOT_CLICKED", Detail="click-budget-exhausted")
+                try:
+                    raw = submit(click_op, meta, min(8, req["deadline"] - time.time() - 1))
+                except (RuntimeError, TimeoutError, OSError, EOFError, BrowserActionError) as exc:
+                    self.tabs.reconcile_operation_error(sys.modules[__name__], group, exc)
+                    return dict(result, Code="DWD_CLICK_UNKNOWN",
+                                Detail=("attachments-ready-" if files else "composer-ready-") + "click-transport-" + type(exc).__name__)
+                return dict(result, Code=deepseek_click_outcome(raw),
+                            Detail=("old-draft-cleared-" if after_clear else "") +
+                            ("attachments-ready-click-stage" if files else "composer-ready-click-stage"))
             if baseline is None:
                 guard = "if(![" + json.dumps(target) + "," + json.dumps(target + "/") + "].includes(location.href))return false;"
                 raw = reader.tool("browser_evaluate", {"function": "()=>{" + guard + DEEPSEEK_COMPOSER +
-                    "return editors.length===1&&!val(editors[0])&&!pending()&&!attached&&send.length===1;}"})
+                    "return editors.length===1&&!pending()&&send.length===1&&(" +
+                    ("true" if prepare else "!val(editors[0])&&!attached") + ");}"})
                 ready = deepseek_json_result(raw) is True and not observed.get("active") and not observed.get("excludedPartial")
                 return dict(result, Code="ready" if ready else "composer-not-ready", UserIds=user_ids)
             native = req.get("native")
             # Trusted only from the local workbench authorization response, never the browser.
-            clicked = req.get("clickConfirmed") is True
+            clicked = req.get("clickConfirmed") is True or req.get("receiptLookup") is True
             attempt = req["attempt"]
             paired = None
             if clicked and not native:
@@ -7814,7 +9346,7 @@ class DeepSeekBrokerLane:
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             req = json.loads(verify.stdout.decode("utf-8-sig"))
             if (req.get("target") != target or req.get("workId") != work or
-                    req.get("group") != "DailyWorkDesk-DeepSeek-" + work):
+                    req.get("group") != "DailyWorkDesk-DeepSeek-" + (bot_scope(req) or work)):
                 return result
             if not current():
                 return dict(result, Code="browser-session-deadline")
@@ -7829,7 +9361,12 @@ class DeepSeekBrokerLane:
             # FIX 2026-12-07: use the local 'deadline' parsed from message above.
             # 'command' only exists in serve_deepseek(), never in this method; the old
             # expression raised NameError on every valid request and killed the lane thread.
-            return self.adapter.run(target, dict(req, deadline=deadline))
+            result = self.adapter.run(target, dict(req, deadline=deadline))
+            # Retire the broker's local duplicate guard only with the same
+            # pre-click proof the durable worker requires. Ambiguous replies keep it.
+            if mode == "send" and result.get("Code") in DEEPSEEK_PROVEN_NO_CLICK:
+                self.sent_attempts.pop(attempt, None)
+            return result
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, ConfigurationError, subprocess.SubprocessError):
             return result
 
@@ -8162,6 +9699,10 @@ if __name__ == "__main__":
         run_gemini_session(*sys.argv[2:])
     elif sys.argv[1:2] == ["--deepseek-local-session"]:
         serve_deepseek(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--gemini-usage"]:
+        print(json.dumps(read_gemini_usage(*sys.argv[2:6]), allow_nan=False))
+    elif sys.argv[1:2] == ["--gpt-balance"] and len(sys.argv) == 3:
+        print(json.dumps(GptBillingReader.read(sys.argv[2]), allow_nan=False))
     elif sys.argv[1:2] == ["--backend-version-probe"]:
         config, profile, executable = sys.argv[2:5]
         try:

@@ -17,6 +17,37 @@ namespace DailyWorkDesk
         private const string DeepSeekClickPending = DeepSeekStage + "已点击，待原页确认送达";
         private const string DeepSeekClickRecheck = DeepSeekStage + "已点击，正在有界只读复查原页配对";
         private const string DeepSeekClickTimedOut = DeepSeekStage + "已点击但原页未确认送达；保留原单，不自动重发";
+        private const string DeepSeekClickUnknown = DeepSeekStage + "点击结果未知，仅核对原页，不自动重发";
+        private const string DeepSeekUnknownTimedOut = DeepSeekStage + "未能确认是否发出；保留原单，不自动重发";
+        private const string DeepSeekUnknownDisconnected = DeepSeekStage + "连接中断，未能确认是否发出；保留原单，不自动重发";
+
+        private static bool IsDeepSeekUnknownReceipt(RequestItem item)
+        {
+            return item.Receipt == DeepSeekClickUnknown || item.Receipt == DeepSeekUnknownTimedOut ||
+                item.Receipt == DeepSeekUnknownDisconnected || item.Receipt == DeepSeekStage + "已登记尝试，仅核对回执";
+        }
+
+        internal static bool CanRetryBeforeDeepSeekClick(string code)
+        {
+            switch (code)
+            {
+                case "DWD_NOT_CLICKED":
+                case "DWD_COMPOSER_UNAVAILABLE":
+                case "DWD_SEND_UNAVAILABLE":
+                case "DWD_UPLOAD_UNCONFIRMED":
+                case "DWD_UPLOAD_FAILED":
+                case "DWD_UPLOAD_DEADLINE":
+                    return true;
+                default: return false;
+            }
+        }
+
+        private static FileInfo[] DeepSeekRetryEvidence(string marker)
+        {
+            var parent = new DirectoryInfo(Path.GetDirectoryName(marker));
+            return parent.Exists ? parent.GetFiles(Path.GetFileName(marker) + ".no-click.*")
+                .OrderByDescending(file => file.LastWriteTimeUtc).ToArray() : new FileInfo[0];
+        }
 
         private static bool HasConfirmedDeepSeekClick(RequestItem item)
         {
@@ -29,8 +60,10 @@ namespace DailyWorkDesk
             DateTimeOffset last;
             // An already-clicked ticket is reconciled read-only for a bounded window.
             // This must outlast a release switch; it can never start a second send.
-            return item.Destination == "DeepSeek" && item.State == "受阻" && item.Receipt == DeepSeekClickTimedOut &&
-                DateTimeOffset.TryParse(item.UpdatedAt, out last) && DateTimeOffset.UtcNow - last < TimeSpan.FromHours(24);
+            return item.Destination == "DeepSeek" && item.State == "受阻" &&
+                (item.Receipt == DeepSeekClickTimedOut || IsDeepSeekUnknownReceipt(item)) &&
+                DateTimeOffset.TryParse(item.UpdatedAt, out last) &&
+                DateTimeOffset.UtcNow - last < (item.Receipt == DeepSeekClickTimedOut ? TimeSpan.FromHours(24) : TimeSpan.FromMinutes(10));
         }
 
         private sealed class DeepSeekAttachRequest
@@ -175,7 +208,12 @@ namespace DailyWorkDesk
 
         private string DeepSeekAttemptMarker(string requestId)
         {
-            return Path.Combine(work.DirectoryPath, "deepseek-direct-attempts", requestId + ".json");
+            return DeepSeekAttemptMarker(work.DirectoryPath,requestId);
+        }
+
+        internal static string DeepSeekAttemptMarker(string directory, string requestId)
+        {
+            return Path.Combine(directory, "deepseek-direct-attempts", requestId + ".json");
         }
 
         private bool ExpireUnstartedDeepSeek(DispatchQueue queue, RequestItem snapshot)
@@ -312,7 +350,7 @@ namespace DailyWorkDesk
             if (!File.Exists(marker)) return false;
             var baseline = json.Deserialize<string[]>(File.ReadAllText(marker, Encoding.UTF8));
             string body, native = DeepSeekCachedReceipt(item, baseline, File.GetCreationTimeUtc(marker),
-                chat.Source(item.WorkId, "DeepSeek"), out body);
+                chat.SourceForTarget(item.WorkId,"DeepSeek",item.Target), out body);
             if (native == null) return false;
             var posts = new WorkGroupLedger(work.DirectoryPath).Read(item.WorkId, null);
             if (posts.Count(p => p.Deliveries != null && p.Deliveries.Any(d => d.Member == "DeepSeek" &&
@@ -329,7 +367,7 @@ namespace DailyWorkDesk
                     if (value != null && value.SequenceEqual(baseline, StringComparer.Ordinal)) return false;
                 }
             }
-            if (coordination.WebUrlFor(item.WorkId, "DeepSeek") != item.Target) return false;
+            if (!chat.CurrentRequestTarget(item,true)) return false;
             if (item.State != "已转交") queue.Update(item.Id, "已转交", DeepSeekDelivered + native);
             new WebRelay(work, queue, coordination, "DeepSeek").FinishVerifiedDeepSeek(
                 item.Id, body, item.Target, DeepSeekDelivered + native);
@@ -342,8 +380,7 @@ namespace DailyWorkDesk
             Coordination.WithTicketLock(original.Id, () => {
                 var item = queue.Read().FirstOrDefault(x => x.Id == original.Id);
                 if (item == null || (!IsDirectDeepSeek(item) && !CanObserveDeepSeekReceipt(item))) return false;
-                var binding = chat.Binding(item.WorkId).Contacts.SingleOrDefault(x => x.Agent == "DeepSeek");
-                if (binding == null || !chat.CanCollect(item.WorkId, binding) || binding.Target != item.Target ||
+                if (!chat.CurrentRequestTarget(item) ||
                     Coordination.NormalizeWebUrl("DeepSeek", item.Target) != item.Target)
                 {
                     queue.Update(item.Id, "受阻", "DeepSeek 原对话绑定已变更，暂停并保留原请求。");
@@ -357,14 +394,32 @@ namespace DailyWorkDesk
                     SetDeepSeekWait(queue, item, "日常 Chrome 连接配置不可用");
                     return false;
                 }
-                string group = "DailyWorkDesk-DeepSeek-" + item.WorkId;
                 string directory = Path.Combine(work.DirectoryPath, "deepseek-direct-attempts");
                 string marker = DeepSeekAttemptMarker(item.Id);
                 bool hasMarker = File.Exists(marker);
+                var settings = ModelSettings.Read(work.DirectoryPath);
+                var retries = DeepSeekRetryEvidence(marker);
+                if (!hasMarker && retries.Length > 0)
+                {
+                    if (!settings.AutoReconnectDeepSeek || retries.Length > settings.DeepSeekRecoveryLimit)
+                    {
+                        queue.Update(item.Id, "受阻", DeepSeekStage + "确认未点击；自动重试已关闭或达到上限");
+                        RecordDeepSeekStage(item, "retry", new DeepSeekObservation { Code = "retry-stopped" });
+                        return false;
+                    }
+                    if (DateTime.UtcNow - retries[0].LastWriteTimeUtc < TimeSpan.FromMinutes(settings.DeepSeekRecoveryInterval))
+                        return false;
+                    if (WebRelay.DirectDeadlinePassed(item))
+                    {
+                        queue.Update(item.Id, "已取消", DeepSeekStage + "确认未点击；已到投递期限");
+                        RecordDeepSeekStage(item, "retry", new DeepSeekObservation { Code = "retry-expired" });
+                        return false;
+                    }
+                }
                 string[] baseline = hasMarker ? json.Deserialize<string[]>(File.ReadAllText(marker, Encoding.UTF8)) : null;
                 if ((hasMarker || CanObserveDeepSeekReceipt(item)) && baseline == null) return false;
                 string native = item.State == "已转交" ? item.Receipt.Substring(DeepSeekDelivered.Length) : null;
-                var observed = DeepSeekBrowser(cfg, profile, group, item, baseline, native, false);
+                var observed = DeepSeekBrowser(cfg, profile, item, baseline, native, false);
                 RecordDeepSeekStage(item, native != null ? "reply" : baseline != null ? "delivery" : "prepare", observed);
                 if (observed == null || observed.Thread != item.Target)
                 {
@@ -394,7 +449,7 @@ namespace DailyWorkDesk
                         RecordDeepSeekStage(item, "prepare", new DeepSeekObservation { Code = "expired-without-attempt" });
                         return false;
                     }
-                    if (coordination.WebUrlFor(item.WorkId, "DeepSeek") != item.Target) return false;
+                    if (!chat.CurrentRequestTarget(item,true)) return false;
                     Directory.CreateDirectory(directory);
                     using (var file = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                     {
@@ -403,14 +458,28 @@ namespace DailyWorkDesk
                         file.Flush(true);
                     }
                     queue.Update(item.Id, "处理中", DeepSeekStage + "已登记尝试，仅核对回执");
-                    var sent = DeepSeekBrowser(cfg, profile, group, item, observed.UserIds, null, true);
+                    var sent = DeepSeekBrowser(cfg, profile, item, observed.UserIds, null, true);
                     string code = sent != null && sent.Thread == item.Target ? sent.Code : null;
+                    RecordDeepSeekStage(item, "send-attempt", sent);
+                    if (CanRetryBeforeDeepSeekClick(code) && settings.AutoReconnectDeepSeek &&
+                        retries.Length < settings.DeepSeekRecoveryLimit && !WebRelay.DirectDeadlinePassed(item))
+                    {
+                        // Retire only an attempt proven not to have clicked. Keep its previous baseline
+                        // for diagnostics and count it across restarts. A new attempt rechecks the live
+                        // binding, history, idle composer and attachments before it can click.
+                        File.SetLastWriteTimeUtc(marker, DateTime.UtcNow);
+                        File.Move(marker, marker + ".no-click." + (retries.Length + 1));
+                        SetDeepSeekWait(queue, item, "确认未点击，等待日常 Chrome 恢复后重试");
+                        RecordDeepSeekStage(item, "retry", new DeepSeekObservation { Code = "retry-scheduled", Detail = code });
+                        return false;
+                    }
                     switch (code)
                     {
                         case "DWD_NOT_CLICKED":
                         case "DWD_COMPOSER_UNAVAILABLE":
                         case "DWD_SEND_UNAVAILABLE":
                         case "DWD_DRAFT_CHANGED":
+                        case "DWD_DRAFT_CLEAR_UNAVAILABLE":
                         case "DWD_BOUNDARY_CHANGED":
                         case "DWD_UPLOAD_UNAVAILABLE":
                         case "DWD_UPLOAD_UNCONFIRMED":
@@ -477,6 +546,11 @@ namespace DailyWorkDesk
             return contact.Target;
         }
 
+        private bool DeepSeekHistoryBound(string workId,string target)
+        {
+            return target != null && !work.IsDemo && IsDeepSeekWorkKey(workId) && chat.BoundTo(workId,"DeepSeek",target);
+        }
+
         // Immutable, binding-scoped cursor: the first verified idle snapshot establishes
         // the start without ingesting it. Duplicate handling remains in SharedConversation.
         private string FilterNewDeepSeekHistory(string workId, string target, DeepSeekObservation observation)
@@ -491,7 +565,7 @@ namespace DailyWorkDesk
             string file = Path.Combine(folder, key + ".cursor");
             string status = null;
             Coordination.WithTicketLock("work-" + key, () => {
-                if (target != BoundDeepSeekHistoryTarget(workId))
+                if (!DeepSeekHistoryBound(workId,target))
                 {
                     status = "history-binding-mismatch";
                     return false;
@@ -576,7 +650,7 @@ namespace DailyWorkDesk
 
         private void ReadDeepSeekHistory(string workId, string target)
         {
-            if (target == null || target != BoundDeepSeekHistoryTarget(workId)) return;
+            if (target == null || !DeepSeekHistoryBound(workId,target)) return;
             // Match Gemini: an eligible and unconfirmed direct send gets the first read of the tab.
             if (new DispatchQueue(work).Read().Any(row => row.WorkId == workId && row.Target == target &&
                 row.State == "处理中" && IsDirectDeepSeek(row) && !HasConfirmedDeepSeekClick(row) &&
@@ -607,7 +681,7 @@ namespace DailyWorkDesk
                     ReportDeepSeekHistory(workId, target, "history-binding-mismatch");
                     return;
                 }
-                if (target != BoundDeepSeekHistoryTarget(workId)) return;
+                if (!DeepSeekHistoryBound(workId,target)) return;
                 var snapshot = observation.History;
                 // DIAG-MARK deepseek-history: page reader replied; record code before any old/new judgement.
                 ReportDeepSeekDiag(workId, target, "observation",
@@ -619,6 +693,12 @@ namespace DailyWorkDesk
                 if (observation.Code == "history-observed" && snapshot != null && snapshot.Thread == target &&
                     (snapshot.State == "已同步" || snapshot.State == "生成中"))
                 {
+                    if(monitorRead)
+                    {
+                        if(observation.HistoryBaselineSafe && observation.Detail!="history-deferred-row-key")
+                            monitorProof=GroupMonitorEvidence.Capture("DeepSeek",snapshot);
+                        return;
+                    }
                     var checkpointStatus = FilterNewDeepSeekHistory(workId, target, observation);
                     if (checkpointStatus != null) { ReportDeepSeekHistory(workId, target, checkpointStatus, observation.HistoryBinding); return; }
                     chat.Ingest(workId, "DeepSeek", snapshot, verifiedDeepSeekPage: true);
@@ -704,7 +784,7 @@ namespace DailyWorkDesk
 
         private void ReportDeepSeekDiag(string workId, string target, string point, string detail)
         {
-            if (target != BoundDeepSeekHistoryTarget(workId)) return;
+            if (!DeepSeekHistoryBound(workId,target)) return;
             try
             {
                 File.AppendAllText(Path.Combine(work.DirectoryPath, "deepseek-history-diag.log"),
@@ -719,7 +799,7 @@ namespace DailyWorkDesk
             // Browser history observation is separate from send/receipt; trace no URL or content.
             string code = stage.Split(new[] { ' ' }, 2)[0];
             if (!System.Text.RegularExpressions.Regex.IsMatch(code, @"\A[a-z0-9-]{1,80}\z")) code = "history-unknown";
-            if (target != BoundDeepSeekHistoryTarget(workId)) return;
+            if (!DeepSeekHistoryBound(workId,target)) return;
             try { SaveDeepSeekHistoryStatus(workId, target, code, binding); }
             catch (IOException) { /* Status display must not block the observer. */ }
             string scope = "history:" + workId;
@@ -739,26 +819,28 @@ namespace DailyWorkDesk
             if (work.IsDemo || (mode != "observe" && mode != "send" && mode != "probe" && mode != "attach" && mode != "history") ||
                 String.IsNullOrWhiteSpace(workId) || !System.Text.RegularExpressions.Regex.IsMatch(workId, @"\A[A-Za-z0-9_-]{1,60}\z"))
                 throw new InvalidDataException("DeepSeek 控制请求格式不正确。");
-            var contact = chat.Binding(workId).Contacts.SingleOrDefault(x => x.Agent == "DeepSeek");
+            var contact = chat.ContactForTarget(workId,"DeepSeek",target);
             if (contact == null || !chat.CanCollect(workId, contact) || contact.Target != target ||
                 target == null || Coordination.NormalizeWebUrl("DeepSeek", target) != target)
                 throw new InvalidDataException("DeepSeek 原对话绑定未核对。");
-            var group = "DailyWorkDesk-DeepSeek-" + workId;
+            var bot = chat.BotRoutes.Find(workId,"DeepSeek",target);
+            string botScope = bot == null ? null : bot.Key;
+            var group = "DailyWorkDesk-DeepSeek-" + (botScope ?? workId);
             if (mode == "attach")
             {
                 var ticket = ReadDeepSeekAttach(workId);
                 if (ticket == null || ticket.Nonce != requestId || ticket.Target != target)
                     throw new InvalidDataException("没有匹配的深度求索原页接管请求。");
-                return new { workId, target, group, body = "", baseline = (string[])null, send = false, openNonce = requestId };
+                return new { workId, target, group, botScope, body = "", baseline = (string[])null, send = false, openNonce = requestId };
             }
             if (mode == "history" && requestId == "-" && contact.Dedicated)
-                return new { workId, target, group, body = "", send = false, history = true };
+                return new { workId, target, group, botScope, body = "", send = false, history = true };
             if (mode == "probe" && requestId == "-")
-                return new { workId, target, group, body = "", baseline = (string[])null, send = false };
+                return new { workId, target, group, botScope, body = "", baseline = (string[])null, send = false };
             var item = new DispatchQueue(work).Read().FirstOrDefault(row => row.Id == requestId &&
                 row.WorkId == workId && row.Target == target &&
                 (IsDirectDeepSeek(row) || (mode == "observe" && CanObserveDeepSeekReceipt(row))));
-            if (item == null)
+            if (item == null || !chat.CurrentRequestTarget(item))
                 throw new InvalidDataException("该原页请求不属于本轮直投。");
             var files = WebRelay.DirectAttachmentManifest(item, new DispatchQueue(work));
             var marker = DeepSeekAttemptMarker(item.Id);
@@ -770,12 +852,16 @@ namespace DailyWorkDesk
             if (baseline == null && CanObserveDeepSeekReceipt(item))
                 throw new InvalidDataException("回执核对缺少发送前基线。");
             bool canRecover = mode == "observe" && baseline == null && item.State == "处理中" &&
-                !WebRelay.DirectDeadlinePassed(item) && ModelSettings.Read(work.DirectoryPath).AutoReconnectGemini;
-            return new { workId, target, group, body = item.Body ?? "", baseline, native, attempt = item.Id, send,
+                !WebRelay.DirectDeadlinePassed(item) && ModelSettings.Read(work.DirectoryPath).AutoReconnectDeepSeek;
+            return new { workId, target, group, botScope, body = item.Body ?? "", baseline, native, attempt = item.Id, send,
                 attachments = files.Select(f => new { f.Name, f.Bytes, Path = send ? f.Path : null }).ToArray(),
                 attachmentSettleSeconds = ModelSettings.Read(work.DirectoryPath).AttachmentSettleSeconds,
                 canRecover, executable = work.CommandExecutable,
-                clickConfirmed = baseline != null && HasConfirmedDeepSeekClick(item) };
+                clickConfirmed = baseline != null && HasConfirmedDeepSeekClick(item),
+                receiptLookup = !send && baseline != null && IsDeepSeekUnknownReceipt(item) &&
+                    new DispatchQueue(work).Read().Count(r => r.Destination == "DeepSeek" &&
+                        r.WorkId == item.WorkId && r.Target == item.Target &&
+                        DeepSeekReceiptText(r.Body) == DeepSeekReceiptText(item.Body)) == 1 };
         }
 
         internal bool RecoverDeepSeekBrowserIfAbsent(string workId, string target, string requestId)
@@ -894,7 +980,7 @@ namespace DailyWorkDesk
             catch (UnauthorizedAccessException) { }
         }
 
-        private DeepSeekObservation DeepSeekBrowser(string config, string profile, string group,
+        private DeepSeekObservation DeepSeekBrowser(string config, string profile,
             RequestItem item, string[] baseline, string native, bool send)
         {
             try

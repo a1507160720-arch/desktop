@@ -49,6 +49,7 @@ namespace DailyWorkDesk
 
         private string AssignmentHold(RequestItem item)
         {
+            if(GroupMonitor.LegacyDecision(work,item)) return "旧判断已隔离，不向执行对话投递。";
             if (!IsAutomaticAssignment(item)) return null;
             var conversation = new SharedConversation(work, new Coordination(work), queue);
             if (!conversation.WorkBuddyListeningEnabled(item.WorkId)) return AssignmentPaused;
@@ -80,10 +81,10 @@ namespace DailyWorkDesk
             home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".workbuddy");
         }
 
+        internal const string WorkflowSeparator="\n\n--- 全局 WorkBuddy 工作流程（适用于所有 WorkBuddy 任务）---\n";
         internal static bool TryAppendWorkflow(string body, string workflow, out string outbound)
         {
-            outbound = String.IsNullOrEmpty(workflow) ? body : body +
-                "\n\n--- 全局 WorkBuddy 工作流程（适用于所有 WorkBuddy 任务）---\n" + workflow;
+            outbound = String.IsNullOrEmpty(workflow) ? body : body + WorkflowSeparator + workflow;
             return (body ?? "").Length <= BodyLimit + ContextLimit &&
                 (workflow ?? "").Length <= Coordination.WorkBuddyWorkflowLimit;
         }
@@ -109,21 +110,32 @@ namespace DailyWorkDesk
 
         private void Run(CancellationToken stop)
         {
-            using (var gate = OpenDesktopGate())
+            while (!stop.IsCancellationRequested)
             {
-                while (!stop.IsCancellationRequested)
+                try
                 {
-                    if (Enter(gate, 0))
+                    using (var gate = OpenDesktopGate())
                     {
-                        try { Pass(stop); }
-                        catch (IOException error) { Program.LogRuntimeFailure(error); }
-                        catch (InvalidDataException error) { Program.LogRuntimeFailure(error); }
-                        catch (UnauthorizedAccessException error) { Program.LogRuntimeFailure(error); }
-                        catch (ArgumentException error) { Program.LogRuntimeFailure(error); }
-                        catch (InvalidOperationException error) { Program.LogRuntimeFailure(error); }
-                        catch (System.ComponentModel.Win32Exception error) { Program.LogRuntimeFailure(error); }
-                        finally { gate.ReleaseMutex(); }
+                        while (!stop.IsCancellationRequested)
+                        {
+                            if (Enter(gate, 0))
+                            {
+                                try { Pass(stop); }
+                                finally { gate.ReleaseMutex(); }
+                            }
+                            stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(2));
+                        }
                     }
+                }
+                catch (Exception error)
+                {
+                    if (stop.IsCancellationRequested) return;
+                    try
+                    {
+                        Program.LogRuntimeFailure(error);
+                        WorkBuddyRuntime.Record(work.DirectoryPath, "delivery_listener_recovered", error.GetType().Name);
+                    }
+                    catch (OutOfMemoryException) { /* Logging can also exhaust memory. Retry after the normal poll interval. */ }
                     stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(2));
                 }
             }
@@ -132,7 +144,8 @@ namespace DailyWorkDesk
         private List<RequestItem> CurrentRequests(DateTimeOffset? cutoff)
         {
             return queue.Read().Where(item => item.Destination == WorkBuddyHistory.Provider &&
-                PendingInbox.CanDispatch(cutoff, item)).ToList();
+                PendingInbox.CanDispatch(cutoff, item) &&
+                (item.Delivered || !GroupMonitor.LegacyDecision(work,item))).ToList();
         }
 
         private void Pass(CancellationToken stop)
@@ -141,6 +154,13 @@ namespace DailyWorkDesk
             string revision = queue.RequestRevision() + "|" + cutoff;
             if (revision == emptyRevision) return;
             var requests = CurrentRequests(cutoff);
+            var settings = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+            foreach (var entry in requests)
+            {
+                if (stop.IsCancellationRequested) return;
+                ExpirePending(entry,settings);
+            }
+            requests = CurrentRequests(cutoff);
             var activeWorks = work.Read(WorkStore.Now.Date).Work.ToDictionary(item => item.WorkId);
             foreach (var item in requests.Where(CanRecoverWorkflowBlock))
             {
@@ -148,7 +168,7 @@ namespace DailyWorkDesk
                 WorkEvent owner;
                 string path;
                 if (!activeWorks.TryGetValue(item.WorkId, out owner)) continue;
-                var session = history.OpenDeliverySession(owner, item.Target, out path);
+                var session = history.OpenDeliverySession(owner, item, out path);
                 if (session == null || !IsIdle(session.Status) || AssignmentHold(item) != null || !ReviewDeliveryAllowed(item)) continue;
                 var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
                 RecoverWorkflowBlock(queue, item, rows);
@@ -157,7 +177,7 @@ namespace DailyWorkDesk
             var pending = requests.Where(item => item.State == "待转交").OrderBy(item => item.CreatedAt, StringComparer.Ordinal).ToList();
             var running = requests.Where(item => item.State == "处理中").ToList();
             var reviewing = requests.Where(item => item.State == "受阻" &&
-                (item.Delivered || (NeedsReview(item) && item.WorkBuddyClaim != null))).ToList();
+                (item.Delivered || ((NeedsReview(item) || WorkBuddyQueuePolicy.Failed(item)) && item.WorkBuddyClaim != null))).ToList();
             if (pending.Count == 0 && running.Count == 0 && reviewing.Count == 0)
             {
                 if (!requests.Any(CanRecoverWorkflowBlock)) emptyRevision = revision;
@@ -177,7 +197,7 @@ namespace DailyWorkDesk
                 if (workerOwned && item.State == "处理中" && item.WorkBuddyClaim != null) continue;
                 WorkEvent owner;
                 string path = null;
-                var session = activeWorks.TryGetValue(item.WorkId, out owner) ? history.OpenDeliverySession(owner, item.Target, out path) : null;
+                var session = activeWorks.TryGetValue(item.WorkId, out owner) ? history.OpenDeliverySession(owner, item, out path) : null;
                 string review = null;
                 if (item.State == "受阻")
                 {
@@ -209,6 +229,7 @@ namespace DailyWorkDesk
             foreach (var item in pending)
             {
                 if (stop.IsCancellationRequested) return;
+                if (ExpirePending(item,settings)) continue;
                 string hold = AssignmentHold(item);
                 if (hold != null)
                 {
@@ -244,24 +265,27 @@ namespace DailyWorkDesk
                     continue;
                 }
 
+                var primary = WorkBuddyOptions.Read(work.DirectoryPath);
+                var runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
+                string pause;
+                var options = AvailableRoute(primary,runtime,out pause);
+                if (options == null) { Wait(item,pause); continue; }
                 WorkEvent owner;
                 string path = null;
-                var session = activeWorks.TryGetValue(item.WorkId, out owner) ? history.OpenDeliverySession(owner, item.Target, out path) : null;
+                var session = activeWorks.TryGetValue(item.WorkId, out owner) ? history.OpenDeliverySession(owner, item, out path) : null;
                 if (session == null || WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory) == null)
                 {
                     queue.AdvanceWorkBuddy(item, "受阻", "原对话、项目目录或工作绑定已变化，消息未发出。");
                     continue;
                 }
-                WorkBuddyRuntimeSettings runtime = WorkBuddyRuntimeSettings.Read(work.DirectoryPath);
                 var readiness = WorkBuddyReadinessPolicy.Check(session, path, item.Target, runtime, item.WorkId, requests);
                 if (!WorkBuddyReadinessPolicy.MaySend(readiness))
                 {
                     Wait(item, WorkBuddyReadinessPolicy.HoldReason(readiness));
                     continue;
                 }
-                WorkBuddyOptions options = WorkBuddyOptions.Read(work.DirectoryPath);
                 string node, cli;
-                if (!FindCli(home, out node, out cli) || !Ready(node, cli, options, stop))
+                if (!FindCli(home, out node, out cli) || (!options.AutoPaid && !Ready(node, cli, primary, stop)))
                 {
                     if (stop.IsCancellationRequested) return;
                     // CLI unavailability is transient (cold start, in-flight probe, brief auth
@@ -273,7 +297,7 @@ namespace DailyWorkDesk
                     WorkBuddyRuntime.Record(work.DirectoryPath, "cli_wait", item.Id + " · " + ProbeStatus);
                     continue;
                 }
-                var current = history.OpenDeliverySession(owner, item.Target, out path);
+                var current = history.OpenDeliverySession(owner, item, out path);
                 if (stop.IsCancellationRequested) return;
                 var lastReadiness = WorkBuddyReadinessPolicy.Check(current, path, item.Target, runtime, item.WorkId, queue.Read());
                 if (!WorkBuddyReadinessPolicy.MaySend(lastReadiness)) { Wait(item, WorkBuddyReadinessPolicy.HoldReason(lastReadiness)); continue; }
@@ -282,6 +306,7 @@ namespace DailyWorkDesk
                     queue.AdvanceWorkBuddy(item, "受阻", DesignReviewPermissionChanged);
                     continue;
                 }
+                if (ExpirePending(item,WorkBuddyRuntimeSettings.Read(work.DirectoryPath))) continue;
                 var claim = NewRequestId();
                 if (!PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), item)) continue;
                 if (!queue.AdvanceWorkBuddy(item, "处理中", ClaimPrefix + claim + options.Stamp)) continue;
@@ -347,8 +372,12 @@ namespace DailyWorkDesk
                 lastQuestion != null && lastQuestion.Id == native &&
                 (!explicitOutcome || item.Receipt.Contains(CliSuccessfulTerminal) || (item.Receipt.Contains(CliReplyBaseline) &&
                     !item.Receipt.EndsWith(baseline, StringComparison.Ordinal)));
+            var failure = NativeFailure(rows,native,item.WorkBuddyClaim) ?? RecordedFailure(item,native);
             if (finalReply)
-                queue.AdvanceWorkBuddy(item, "待验收", receipt + "，" + options.ModelLabel + " 回复已归集。");
+                queue.AdvanceWorkBuddy(item, "待验收", receipt + "，" + ConfirmedLabel(rows,native,options) + " 回复已归集。");
+            else if (failure != null)
+                StopWaiting(item,native,failure,explicitOutcome ? item.Receipt.Substring(item.Receipt.IndexOf(CliOutcomeMarker,StringComparison.Ordinal)) :
+                    CliOutcomeMarker + "native_error" + baseline,ProbeStamp(options));
             else if (explicitOutcome)
             {
                 if (!item.Delivered)
@@ -403,15 +432,27 @@ namespace DailyWorkDesk
                 string path;
                 lock (activeLock) if (activeTargets.Contains(item.Target)) continue;
                 if (!activeWorks.TryGetValue(item.WorkId, out owner)) continue;
-                var session = history.OpenDeliverySession(owner, item.Target, out path);
+                var session = history.OpenDeliverySession(owner, item, out path);
                 if (session == null || path == null) continue;
                 var rows = WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
                 var options = item.WorkBuddyOptions ?? WorkBuddyOptions.Read(work.DirectoryPath);
                 bool exactCliCompleted = item.WorkBuddyClaim != null &&
                     (item.Receipt ?? "").Contains(CliSuccessfulTerminal);
+                if (item.WorkBuddyClaim != null && NativeForRequest(rows,item.WorkBuddyClaim) != item.WorkBuddyNativeQuestionId) continue;
+                var failure = NativeFailure(rows,item.WorkBuddyNativeQuestionId,item.WorkBuddyClaim);
+                if (failure == null && !HasModelReply(rows,item.WorkBuddyNativeQuestionId,options,exactCliCompleted))
+                    failure = RecordedFailure(item,item.WorkBuddyNativeQuestionId);
+                if (failure != null)
+                {
+                    string original = item.Receipt ?? "";
+                    int mark = original.IndexOf(CliOutcomeMarker,StringComparison.Ordinal);
+                    StopWaiting(item,item.WorkBuddyNativeQuestionId,failure,mark < 0 ? CliOutcomeMarker + "native_error" +
+                        CliReplyBaseline + ModelReplyBaseline(rows,item.WorkBuddyNativeQuestionId,options) : original.Substring(mark),ProbeStamp(options));
+                    continue;
+                }
                 if (!HasModelReply(rows, item.WorkBuddyNativeQuestionId, options, exactCliCompleted)) continue;
                 queue.AdvanceWorkBuddy(item, "待验收", NativePrefix + item.WorkBuddyNativeQuestionId +
-                    "，" + options.ModelLabel + " 回复已核对（跨对话独立复核）。");
+                    "，" + ConfirmedLabel(rows,item.WorkBuddyNativeQuestionId,options) + " 回复已核对（跨对话独立复核）。");
             }
         }
 
@@ -446,4 +487,3 @@ namespace DailyWorkDesk
         }
     }
 }
-

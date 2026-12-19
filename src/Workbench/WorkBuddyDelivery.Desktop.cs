@@ -114,12 +114,14 @@ namespace DailyWorkDesk
                 case "待转交":
                     if (request.Receipt == DesktopOffer) return "等待绑定 Codex 接手。";
                     if (NotifiedCodex(request.Receipt) != null) return ContactingCodex;
-                    return request.Receipt ?? "已保存，正在发起投递。";
+                    return WorkBuddyQueuePolicy.DisplayState(request) == "额度受限" ?
+                        "WorkBuddy 额度受限，等待复核。" : "WorkBuddy 等待转交。";
                 case "处理中":
                     return request.Delivered ? "WorkBuddy 已收到，等待回复。" : (request.WorkBuddyClaim != null ? "WorkBuddy 已领取，正在处理。" : "Codex 已领取，正在投递。");
                 case "待验收":
                 case "完成": return "WorkBuddy 已回复。";
-                default: return request.Receipt;
+                default: return NeedsReview(request) ? "请核对 WorkBuddy 原对话。" :
+                    "WorkBuddy " + WorkBuddyQueuePolicy.DisplayState(request) + "。";
             }
         }
 
@@ -137,8 +139,10 @@ namespace DailyWorkDesk
         private object ClaimDesktop(string workId, string itemId, string codexThread)
         {
             var requests = queue.Read().Where(entry => entry.Destination == WorkBuddyHistory.Provider).ToList();
-            var item = requests.SingleOrDefault(entry => entry.Id == itemId && entry.WorkId == workId && IsDesktopOffer(entry));
+            var item = requests.SingleOrDefault(entry => entry.Id == itemId && entry.WorkId == workId && IsDesktopOffer(entry) && !GroupMonitor.LegacyDecision(work,entry));
             if (item == null) throw new InvalidDataException("这条 WorkBuddy 桌面投递无法领取，可能已过期或已被领取。");
+            if (ExpirePending(item,WorkBuddyRuntimeSettings.Read(work.DirectoryPath)))
+                throw new InvalidDataException("这条 WorkBuddy 消息已过期。");
             if (!ReviewDeliveryAllowed(item)) throw new InvalidDataException(DesignReviewPermissionChanged);
             var earlier = requests.Any(entry => entry.State == "处理中" ||
                 (entry.Target == item.Target && NeedsReview(entry) && !entry.Delivered));
@@ -176,7 +180,7 @@ namespace DailyWorkDesk
         internal static object VerifyDesktop(WorkStore work, string workId, string itemId, string codexThread)
         {
             var delivery = new WorkBuddyDelivery(work);
-            var item = delivery.queue.Read().SingleOrDefault(entry => entry.Id == itemId && entry.WorkId == workId &&
+            var item = delivery.queue.Read().SingleOrDefault(entry => entry.Id == itemId && entry.WorkId == workId && !GroupMonitor.LegacyDecision(work,entry) &&
                 entry.Destination == WorkBuddyHistory.Provider && entry.State == "处理中" && DesktopBaseline(entry.Receipt) != null);
             var owner = work.Read(WorkStore.Now.Date).Work.SingleOrDefault(candidate => candidate.WorkId == workId);
             if (work.IsDemo || item == null || owner == null)
@@ -198,6 +202,8 @@ namespace DailyWorkDesk
                 !SharedConversation.TryBeijingTime(item.WorkBuddyDesktopClaimedAt, out claimedAt) ||
                 WorkStore.Now - claimedAt >= TimeSpan.FromMinutes(5))
                 throw new InvalidDataException("WorkBuddy 原对话、所选模型、权限、空闲状态或历史基线已变化。");
+            if (WorkBuddyQueuePolicy.Expired(item,WorkStore.Now,WorkBuddyRuntimeSettings.Read(work.DirectoryPath).QueueMinutes))
+                throw new InvalidDataException("WorkBuddy 消息已过期，不能继续发送。");
             delivery.RequireNotifiedCodex(owner, item, codexThread);
             string body;
             if (item.WorkBuddyDesktopBodyHash != null &&
@@ -232,7 +238,7 @@ namespace DailyWorkDesk
         private List<ConversationMessage> ReadDesktopRows(WorkEvent owner, RequestItem item, out WorkBuddySession session)
         {
             string path;
-            session = history.OpenDeliverySession(owner, item.Target, out path);
+            session = history.OpenDeliverySession(owner, item, out path);
             return session == null ? null : WorkBuddyHistory.ReadLog(path, WorkBindings.WorkBuddyId(item.Target), session.Directory);
         }
 
@@ -343,4 +349,3 @@ namespace DailyWorkDesk
         }
     }
 }
-
