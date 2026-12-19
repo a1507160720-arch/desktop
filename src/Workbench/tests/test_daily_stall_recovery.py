@@ -155,7 +155,9 @@ class DailyStallRecovery(unittest.TestCase):
             self.assertIsNone(web.daily_history_gate(new, page))
             web.daily_history_checkpoint(new, web.daily_recovery_item(new)).write_text("用户:000", encoding="utf-8")
             page["Messages"].insert(0, dict(Author="用户", Id="用户:000", Text="previous turn", ReceiptOrdinal=0))
-            self.assertIn("尚未归属", web.use_daily_primary(self.reader, web, new)[1])
+            self.assertIn("尚未归属", web.daily_history_gate(new, page))
+            # The broken control connection still reports the outstanding recheck.
+            self.assertIn("等待重新核对绑定原页", web.use_daily_primary(self.reader, web, new)[1])
             self.channel.direct.assert_not_called()
             old["direct"]["Text"] = "你好？"
             old["recoveryRequestIds"] = {"用户:003": ["a-previous-user-send"]}
