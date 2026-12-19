@@ -25,7 +25,8 @@ class DailyGeminiFallbackTest(unittest.TestCase):
         self.channel.select.return_value = True
         self.channel.draft_state.return_value = True
         self.actions = SimpleNamespace(pending_daily_reopen=Mock(return_value=None),
-                                       resume_daily_reopen=Mock(return_value=None), BoundGeminiCommand=Mock(return_value=self.channel),
+                                       resume_daily_reopen=Mock(return_value=None),
+                                       fixed_gemini_refusal=reader.fixed_gemini_refusal, BoundGeminiCommand=Mock(return_value=self.channel),
                                        snapshot=Mock(return_value={**self.page}), gemini_action=Mock(return_value=(
                                            {**self.page}, "已点击发送，等待原对话消息回执")))
 

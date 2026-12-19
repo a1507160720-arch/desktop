@@ -62,7 +62,9 @@ class DailyStallRecovery(unittest.TestCase):
         page["Messages"].append(dict(Author="用户", Id="用户:abcdef01", Text="first", ReceiptOrdinal=0))
         self.assertIsNone(web.daily_history_gate(self.request, page))
         page["Messages"].append(dict(Author="用户", Id="用户:abcd0022", Text="review both files"))
-        self.assertIn("已有相同正文", web.daily_history_gate(self.request, page))
+        self.assertIn("尚未归属", web.daily_history_gate(self.request, page))
+        self.request["recoveryReturnIds"] = {"用户:abcd0022": ["other-batch"]}
+        self.assertIsNone(web.daily_history_gate(self.request, page))
         page["ReceiptHistorySafe"] = False
         self.assertIn("等待核对", web.daily_history_gate(self.request, page))
 
@@ -137,18 +139,23 @@ class DailyStallRecovery(unittest.TestCase):
             self.reader.close.assert_called_once()
             self.reader.tool.assert_not_called()
             self.channel.direct.assert_not_called()
-            self.channel.select.assert_called_with(self.target)
+            self.channel.select.assert_called_with(self.target, require_current=True)
             for ticket in (old, new):
                 self.assertTrue(web.daily_history_checkpoint(ticket, web.daily_recovery_item(ticket)).is_file())
             # The next broker poll uses a fresh authorized queue item and reads native history first.
             history.side_effect = None
             page = dict(Thread=self.target, State="生成中", Messages=[], ReceiptHistorySafe=False)
             history.return_value = page
-            self.assertIn("等待核对", web.use_daily_primary(self.reader, web, new)[1])
+            self.assertIn("正在生成", web.use_daily_primary(self.reader, web, new)[1])
             self.channel.direct.assert_not_called()
             page.update(State="已同步", ReceiptHistorySafe=True, ReceiptUnsafeThrough=-1,
                         Messages=[dict(Author="用户", Id="用户:001", Text="new question", ReceiptOrdinal=0)])
-            self.assertIn("已有相同正文", web.use_daily_primary(self.reader, web, new)[1])
+            # A control-only reconnect has no original anchor. Once known, the native ID
+            # (not a text match) protects turns following that anchor.
+            self.assertIsNone(web.daily_history_gate(new, page))
+            web.daily_history_checkpoint(new, web.daily_recovery_item(new)).write_text("用户:000", encoding="utf-8")
+            page["Messages"].insert(0, dict(Author="用户", Id="用户:000", Text="previous turn", ReceiptOrdinal=0))
+            self.assertIn("尚未归属", web.use_daily_primary(self.reader, web, new)[1])
             self.channel.direct.assert_not_called()
             old["direct"]["Text"] = "你好？"
             old["recoveryRequestIds"] = {"用户:003": ["a-previous-user-send"]}
