@@ -312,6 +312,13 @@ namespace DailyWorkDesk
             if(!WorkspaceLayout.InHeader(true,false) || WorkspaceLayout.InHeader(true,true) ||
                 WorkspaceLayout.InHeader(false,false) || WorkspaceLayout.InHeader(false,true))
                 throw new Exception("Only a collapsed T3code workspace uses the header.");
+            // An unshown ContentControl builds its visual children on the first layout pass.
+            Action arrange=delegate {
+                surface.Measure(new Size(940,575));
+                surface.Arrange(new Rect(0,0,940,575));
+                surface.UpdateLayout();
+            };
+            arrange();
             var editor=GroupBotControls<TextBox>(surface).Single(x=>AutomationProperties.GetName(x)=="群聊消息正文");
             var picker=GroupBotControls<ListBox>(surface).Single(x=>AutomationProperties.GetName(x)=="群聊任务");
             var picked=picker.SelectedItem;
@@ -321,9 +328,7 @@ namespace DailyWorkDesk
             foreach(bool expanded in new[]{true,false})
             {
                 SetWorkspaceExpanded(expanded);
-                surface.Measure(new Size(940,575));
-                surface.Arrange(new Rect(0,0,940,575));
-                surface.UpdateLayout();
+                arrange();
                 var group=(Grid)_taskGroup;
                 if(group.TranslatePoint(new Point(),surface).X!=(expanded?WorkspaceLayout.RailWidth:0) ||
                     editor.Text!=before || picker.SelectedItem!=picked || _monitorSidebar.Launcher!=marker ||
