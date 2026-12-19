@@ -24,7 +24,8 @@ class DailyGeminiFallbackTest(unittest.TestCase):
         self.channel = Mock()
         self.channel.select.return_value = True
         self.channel.draft_state.return_value = True
-        self.actions = SimpleNamespace(BoundGeminiCommand=Mock(return_value=self.channel),
+        self.actions = SimpleNamespace(pending_daily_reopen=Mock(return_value=None),
+                                       resume_daily_reopen=Mock(return_value=None), BoundGeminiCommand=Mock(return_value=self.channel),
                                        snapshot=Mock(return_value={**self.page}), gemini_action=Mock(return_value=(
                                            {**self.page}, "已点击发送，等待原对话消息回执")))
 
@@ -133,14 +134,15 @@ class DailyGeminiFallbackTest(unittest.TestCase):
         self.conn.tool = Mock()
         result, _ = reader.use_daily_primary(self.conn, self.actions, self.request, True)
         self.assertEqual(result["State"], "已显示日常 Chrome 原对话")
-        self.channel.select_explicit.assert_called_once_with(self.target, repair_external=True)
+        self.channel.select.assert_called_once_with(self.target)
         self.conn.tool.assert_called_once()
         self.actions.gemini_action.assert_not_called()
-        self.channel.select_explicit.return_value = False
+        self.channel.select.return_value = False
+        self.channel.match_count = 2
         self.channel.selection_status.return_value = "日常 Chrome 连接内的绑定原对话有 2 个，等待唯一标签"
         self.conn.tool.reset_mock()
         result, _ = reader.use_daily_primary(self.conn, self.actions, self.request, True)
-        self.assertIn("等待唯一标签", result["State"])
+        self.assertEqual(result["OpenCode"], "duplicate-in-connection")
         self.conn.tool.assert_not_called()
 
     def test_daily_tab_selection_accepts_tracking_query_only_for_same_conversation(self):
@@ -196,46 +198,44 @@ class DailyGeminiFallbackTest(unittest.TestCase):
         self.assertEqual(channel.match_count, 2)
         self.assertEqual(sum(call.args[0] == 'browser_run_code_unsafe' for call in conn.tool.call_args_list), 1)
 
-    def test_outside_groups_reconcile_only_the_requested_url_before_one_open(self):
-        blank = '### Tabs\n- 0: (current) Blank (about:blank)'
-        original = '### Tabs\n- 0: (current) Original (' + self.target + ')'
-        connection = SimpleNamespace(profile='daily', opened_bound_conversations=set(), initialize=Mock(),
-                                     tool=Mock(side_effect=[blank, blank, '', '', original, original]))
+    def test_external_page_is_activated_without_closing_or_duplicating_it(self):
+        connection = SimpleNamespace(profile="daily", opened_bound_conversations=set(), initialize=Mock(),
+                                     tool=Mock(return_value="### Tabs\n- 0: (current) Blank (about:blank)"))
         channel = reader.BoundGeminiCommand(connection)
-        with patch.object(reader, 'daily_external_tabs', return_value=True), \
-             patch.object(reader, 'close_bound_tabs', return_value=0) as repair:
-            self.assertTrue(channel.select(self.target, open_missing=True, repair_external=True,
-                                           allow_visible_inventory=True))
-            self.assertTrue(channel.select(self.target, open_missing=True, repair_external=True,
-                                           allow_visible_inventory=True))
-            repair.assert_called_once_with('daily', 'Gemini', self.target, timeout=12, require_idle=True)
-        navigations = [call for call in connection.tool.call_args_list if call.args[0] == 'browser_run_code_unsafe']
-        self.assertEqual(len(navigations), 1)
-        self.assertIn(self.target, navigations[0].args[1]['code'])
-
-    def test_outside_target_close_not_confirmed_never_opens_new_page(self):
-        connection = SimpleNamespace(profile='daily', opened_bound_conversations=set(), initialize=Mock(),
-                                     tool=Mock(return_value='### Tabs\n- 0: (current) Blank (about:blank)'))
-        channel = reader.BoundGeminiCommand(connection)
-        with patch.object(reader, 'daily_external_tabs', return_value=True), \
-             patch.object(reader, 'close_bound_tabs', side_effect=reader.ModelUnavailable('绑定原页有未发送草稿')):
+        with patch.object(reader, "daily_external_tabs", return_value=True), \
+             patch.object(reader, "daily_tab_operation", return_value=1) as activate, \
+             patch.object(reader, "close_bound_tabs") as close:
             self.assertFalse(channel.select(self.target, open_missing=True, repair_external=True,
                                             allow_visible_inventory=True))
-        self.assertIn('未发送草稿', channel.selection_status())
-        connection.tool.assert_called_once_with('browser_tabs', {'action': 'list'})
+            activate.assert_called_once_with("daily", "Gemini", self.target, 12, activate=True)
+            close.assert_not_called()
+        self.assertTrue(channel.external_activated)
+        connection.tool.assert_called_once_with("browser_tabs", {"action": "list"})
+
+    def test_outside_target_activation_unconfirmed_never_opens_new_page(self):
+        connection = SimpleNamespace(profile="daily", opened_bound_conversations=set(), initialize=Mock(),
+                                     tool=Mock(return_value="### Tabs\n- 0: (current) Blank (about:blank)"))
+        channel = reader.BoundGeminiCommand(connection)
+        with patch.object(reader, "daily_external_tabs", return_value=True), \
+             patch.object(reader, "daily_tab_operation", side_effect=reader.ModelUnavailable("绑定原页有未发送草稿")), \
+             patch.object(reader, "close_bound_tabs") as close:
+            self.assertFalse(channel.select(self.target, open_missing=True, repair_external=True,
+                                            allow_visible_inventory=True))
+            close.assert_not_called()
+        self.assertIn("未发送草稿", channel.selection_status())
+        connection.tool.assert_called_once_with("browser_tabs", {"action": "list"})
 
     def test_open_checks_for_a_copy_outside_the_managed_group(self):
-        original = '### Tabs\n- 0: (current) Original (' + self.target + ')'
-        blank = '### Tabs\n- 0: (current) Blank (about:blank)'
-        connection = SimpleNamespace(profile='daily', opened_bound_conversations={self.target}, initialize=Mock(),
-                                     tool=Mock(side_effect=[original, blank, '', '', original]))
+        original = "### Tabs\n- 0: (current) Original (" + self.target + ")"
+        connection = SimpleNamespace(profile="daily", opened_bound_conversations={self.target}, initialize=Mock(),
+                                     tool=Mock(return_value=original))
         channel = reader.BoundGeminiCommand(connection)
-        with patch.object(reader, 'daily_tab_operation', return_value=2) as inspect_tabs, \
-             patch.object(reader, 'close_bound_tabs', return_value=2) as repair:
-            self.assertTrue(channel.select_explicit(self.target, repair_external=True))
-            inspect_tabs.assert_called_once_with('daily', 'Gemini', self.target, 10, inspect=True)
-            repair.assert_called_once_with('daily', 'Gemini', self.target, timeout=12, require_idle=True)
-        self.assertEqual(sum(call.args[0] == 'browser_run_code_unsafe' for call in connection.tool.call_args_list), 1)
+        with patch.object(reader, "daily_bound_tab_count", return_value=2) as inspect_tabs, \
+             patch.object(reader, "close_bound_tabs") as close:
+            self.assertFalse(channel.select_explicit(self.target, singleton_count=1))
+            inspect_tabs.assert_called_once_with("daily", self.target, True, False, exhaustive=True)
+            close.assert_not_called()
+        connection.tool.assert_called_once_with("browser_tabs", {"action": "list"})
 
     def test_established_daily_page_errors_are_not_connection_errors(self):
         connection = SimpleNamespace(awaiting_extension=False, process=SimpleNamespace(poll=lambda: None))
@@ -255,6 +255,7 @@ class DailyGeminiFallbackTest(unittest.TestCase):
 
     def test_registered_review_leaves_unowned_draft_and_attachments_in_place(self):
         channel = reader.BoundGeminiCommand(Mock(), background=True)
+        channel.set_background_rendering = Mock()
         channel.waiting_for_earlier_click = Mock(return_value=False)
         channel.has_pending_upload = Mock(return_value=False)
         channel.has_prepared_draft = Mock(return_value=False)

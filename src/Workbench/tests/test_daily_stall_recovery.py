@@ -33,9 +33,11 @@ class DailyStallRecovery(unittest.TestCase):
                             executable=str(Path(temp.name) / "desk.exe"),
                             pending={"BatchId": "batch", "Text": "review both files"})
         self.reader = SimpleNamespace(profile="daily", opened_bound_conversations={self.target},
-                                      tool=Mock(return_value="DWD_CLOSED"))
+                                      tool=Mock(return_value='"DWD_CLOSED"'))
         self.channel = Mock()
         self.channel.select.return_value = True
+        self.channel.harvest_native_clicks.return_value = False
+        self.channel.reader = self.reader
         self.state = dict(safe=True, busy=False, epoch=1, turn="abcdef01", hash=[1], previews=[], progress=[])
         self.clock = 0
         self.channel.evaluate.side_effect = lambda *args: "DWD_SHARED_JSON_" + base64.b64encode(
@@ -53,7 +55,8 @@ class DailyStallRecovery(unittest.TestCase):
         self.reader.tool.assert_not_called()
         self.assertIn("已自动重开", self.poll(180))
         self.reader.tool.assert_called_once()
-        self.channel.select.assert_called_with(self.target, open_missing=True, repair_external=True)
+        self.channel.select.assert_called_with(self.target, open_missing=True, restore_missing=True,
+                                               require_current=True, allow_visible_inventory=False, auto_foreground=False)
         page = {"State": "已同步", "Messages": [], "ReceiptHistorySafe": True, "ReceiptUnsafeThrough": -1}
         self.assertTrue(web.daily_history_gate(self.request, page))
         page["Messages"].append(dict(Author="用户", Id="用户:abcdef01", Text="first", ReceiptOrdinal=0))
@@ -89,12 +92,12 @@ class DailyStallRecovery(unittest.TestCase):
             channel.verified_daily_attachment_prefix = Mock(side_effect=[0, -1, 1, -1, 2])
             channel.upload_daily_files(self.target, files, False, "direct:request")
             calls = channel.select_one_daily_file.call_args_list
-            self.assertEqual([(c.args[2],c.args[3][0]) for c in calls], [(0, "review.png"), (1, "chapter.docx")])
+            self.assertEqual([(c.args[2],c.args[3].name) for c in calls], [(0, "review.png"), (1, "chapter.docx")])
             channel.select_one_daily_file.reset_mock()
             channel.verified_daily_attachment_prefix.side_effect = [1,2]
             channel.upload_daily_files(self.target, files, False, "direct:request")
             self.assertEqual(channel.select_one_daily_file.call_count,1)
-            self.assertEqual(channel.select_one_daily_file.call_args.args[3][0],"chapter.docx")
+            self.assertEqual(channel.select_one_daily_file.call_args.args[3].name,"chapter.docx")
             channel.select_one_daily_file.reset_mock()
             channel.verified_daily_attachment_prefix.side_effect = [0] + [-1]*16
             with self.assertRaises(web.AttachmentUploadError):
