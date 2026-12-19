@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -14,6 +14,7 @@ namespace DailyWorkDesk
     public sealed class ConversationMessage
     {
         internal string WorkBuddyEffectiveModel, WorkBuddyRequestId;
+        internal WorkBuddyFailure WorkBuddyFailure;
         internal bool WorkBuddyInterleavedReply;
         public string Id { get; set; }
         public string Author { get; set; }
@@ -24,6 +25,10 @@ namespace DailyWorkDesk
         public string[] Files { get; set; }
         public string[] AttachmentNames { get; set; }
         public string[] LocalGeminiFiles { get; set; }
+        public GeminiGeneratedArtifact[] GeminiGeneratedArtifacts { get; set; }
+        public bool GeminiArtifactNeedsOriginal { get; set; }
+        public string[] GeminiPendingFiles { get; set; }
+        public int GeminiOriginalImageCount { get; set; }
         public int ImageCount { get; set; }
         public CodexArtifact[] CodexArtifacts { get; set; }
         internal string NativeTurnStart, NativeTurnInput, ComposerText;
@@ -58,6 +63,7 @@ namespace DailyWorkDesk
         internal List<string> SidecarAfter;
         internal string[] DisplayFiles;
         internal int TimelineIndex;
+        internal bool GeminiHistoryTail;
     }
 
     internal sealed class ConversationThread
@@ -116,8 +122,11 @@ namespace DailyWorkDesk
     {
         public bool NeedsGeminiRestore { get; set; }
         public bool ObservationOnly { get; set; }
+        public bool ComposerOnly { get; set; }
+        public bool ReceiptCheckDue { get; set; }
         public bool ReceiptHistorySafe { get; set; }
         public int? ReceiptUnsafeThrough { get; set; }
+        public bool HistoryTailSafe { get; set; }
         public bool DailyBackup { get; set; }
         public string CommandStatus { get; set; }
         public DailyGeminiTabHealth DailyTabHealth { get; set; }
@@ -477,7 +486,13 @@ namespace DailyWorkDesk
 
         internal bool PrefersDailyGemini(string id, string target)
         {
-            if (store.IsDemo || target == null || coordination.WebUrlFor(id, "Gemini") != target) return false;
+            if (store.IsDemo || target == null) return false;
+            if (coordination.WebUrlFor(id,"Gemini") != target)
+            {
+                if (BotRoutes.Find(id,"Gemini",target) == null || coordination.RequiresManagedGeminiControl(id)) return false;
+                return ReadGeminiBrowserOverride(id,coordination.WebUrlFor(id,"Gemini") ?? target)
+                    ?? ModelSettings.Read(store.DirectoryPath).DefaultDailyGemini;
+            }
             return ReadGeminiBrowserOverride(id, target) ?? ModelSettings.Read(store.DirectoryPath).DefaultDailyGemini;
         }
 
@@ -594,16 +609,19 @@ namespace DailyWorkDesk
         }
 
         internal void Ingest(string id, string provider, ConversationSource incoming, bool verifiedCodexRollout = false,
-            bool verifiedGeminiPage = false, bool scheduleGeminiSummary = true, bool verifiedWorkBuddyLog = false, bool verifiedDeepSeekPage = false)
+            bool verifiedGeminiPage = false, bool scheduleGeminiSummary = true, bool verifiedWorkBuddyLog = false, bool verifiedDeepSeekPage = false,
+            bool historyOnly = false)
         {
-            var c = Binding(id).Contacts.SingleOrDefault(item => item.Agent == provider);
+            var c = incoming == null ? null : ContactForTarget(id,provider,incoming.Thread);
             if (!CanCollect(id, c) || incoming == null || c.Target != incoming.Thread)
                 throw new InvalidDataException("仅可归集此工作已确认范围的原生对话。");
             if (provider == "WorkBuddy" && (!verifiedWorkBuddyLog || (!incoming.WorkBuddyDirectoryAligned &&
                 incoming.Messages != null && incoming.Messages.Count != 0)))
                 throw new InvalidDataException("WorkBuddy 只接受工作目录已核验的本机原生对话记录。");
             WithLock(id, () => {
-                var source = Source(id, provider);
+                var file = ConversationFile(id,provider,c.Target);
+                bool primarySource = file == Path.Combine(WorkFolder(id),provider+".json");
+                var source = Read<ConversationSource>(file);
                 var previous = source != null && source.Thread == c.Target ? source.Messages ?? new List<ConversationMessage>() :
                     new List<ConversationMessage>();
                 var snapshot = incoming.Messages ?? new List<ConversationMessage>();
@@ -625,6 +643,9 @@ namespace DailyWorkDesk
                     first = Math.Max(0, first);
                 }
                 var result = new List<ConversationMessage>(previous);
+                var historyOrder = provider=="Gemini" && verifiedGeminiPage && incoming.HistoryTailSafe ?
+                    snapshot.Skip(first).Where(m=>m!=null && !String.IsNullOrEmpty(m.Id))
+                        .Select(m=>NativeId(provider,c.Target,m.Id)).ToArray() : null;
                 var byId = previous.ToDictionary(m => m.Id, StringComparer.Ordinal);
                 if (provider == "DeepSeek" && verifiedDeepSeekPage)
                 {
@@ -692,6 +713,14 @@ namespace DailyWorkDesk
                         verifiedWorkBuddyLog && provider == WorkBuddyHistory.Provider &&
                         msg.WorkBuddyRequestId == null && Guid.TryParseExact(msg.Id, "D", out buddyUserId));
                     bool verifiedGeminiReply = nativeGemini && !question && !String.IsNullOrEmpty(parent);
+                    var generated = msg.GeminiGeneratedArtifacts;
+                    msg.GeminiGeneratedArtifacts = null;
+                    msg.GeminiArtifactNeedsOriginal = false;
+                    msg.GeminiPendingFiles = null;
+                    msg.LocalGeminiFiles = null;
+                    bool captureGemini = verifiedGeminiReply && generated != null &&
+                        Regex.IsMatch(msg.Id, @"\AGemini:r_[0-9a-fA-F]{8,64}\z") &&
+                        Regex.IsMatch(msg.QuestionId ?? "", @"\A用户:[0-9a-fA-F]{8,64}\z");
                     string nativeMarkdown = !String.IsNullOrWhiteSpace(msg.Markdown) && msg.Markdown.Length <= ReplyMarkdown.BodyLimit
                         ? msg.Markdown : null;
                     bool verifiedReply = !question && provider == "Codex" && verifiedCodexRollout;
@@ -763,11 +792,27 @@ namespace DailyWorkDesk
                         if (nativeGemini)
                         {
                             bool matches = verifiedGeminiReply && stored.Author == msg.Author && stored.Source == c.Target &&
-                                stored.QuestionId == parent && stored.Text == msg.Text && stored.Markdown == nativeMarkdown;
+                                stored.Thread == c.Target && stored.QuestionId == parent &&
+                                GeminiHistoryCheck.SameAnswer(stored.Text,msg.Text,captureGemini && GeminiHistoryCheck.HasImage(generated)) &&
+                                (stored.Markdown == nativeMarkdown ||
+                                    Regex.IsMatch(msg.Id, @"\AGemini:r_[0-9a-fA-F]{8,64}\z") &&
+                                    Regex.IsMatch(msg.QuestionId ?? "", @"\A用户:[0-9a-fA-F]{8,64}\z"));
+                            // Native rich text may render differently once the attachment loads.
+                            // Keep the saved body and verify identity before enriching that same reply.
                             if (stored.VerifiedGeminiReply != matches)
                             {
                                 stored.VerifiedGeminiReply = matches;
                                 enriched = true;
+                            }
+                            if (matches && captureGemini)
+                            {
+                                // Preserve explicitly archived original images. Polls may
+                                // later supply additional artifacts, but never re-add their previews.
+                                int knownOriginals = stored.GeminiOriginalImageCount;
+                                var additional = generated.Where(asset =>
+                                    asset == null || asset.Kind != "image" || knownOriginals-- <= 0).ToArray();
+                                if (additional.Length != 0)
+                                    enriched |= CaptureGeminiGenerated(id, stored, additional);
                             }
                         }
                         continue;
@@ -791,6 +836,7 @@ namespace DailyWorkDesk
                         ? DailyWorkDesk.CodexArtifacts.CaptureNative(msg.Text, msg.NativeTurnInput,
                             msg.NativeTurnStart, msg.RecordedAt, store.DirectoryPath) : null;
                     msg.AttachmentNames = attachmentNames;
+                    if (captureGemini) CaptureGeminiGenerated(id, msg, generated);
                     msg.ReplyFile = null;
                     if (question || (msg.Markdown != null && msg.Markdown.Length > ReplyMarkdown.BodyLimit)) msg.Markdown = null;
                     DateTimeOffset stamp;
@@ -803,6 +849,12 @@ namespace DailyWorkDesk
                     result.Add(msg);
                     if (!msg.ObservedOnly || afterPriorTail) appended.Add(msg);
                     byId.Add(messageId, msg);
+                }
+                if (historyOrder!=null && historyOrder.Length!=0)
+                {
+                    var ordered=MergeGeminiOrder(previous,result,historyOrder);
+                    enriched |= !result.SequenceEqual(ordered);
+                    result=ordered;
                 }
                 incoming.VerifiedCodexState = null;
                 if (provider == "Codex")
@@ -828,7 +880,7 @@ namespace DailyWorkDesk
                 List<WorkBuddyDispatchReview> workBuddyFastPath = null;
                 bool verifiedWorkBuddySource = (provider == "Codex" && verifiedCodexRollout) ||
                     (provider == "Gemini" && verifiedGeminiPage) || (provider == "DeepSeek" && verifiedDeepSeekPage);
-                if (verifiedWorkBuddySource && c.Dedicated && snapshot.Count != 0)
+                if (!historyOnly && primarySource && verifiedWorkBuddySource && c.Dedicated && snapshot.Count != 0)
                 {
                     if (incoming.WorkBuddyAssignmentsSince == null)
                         incoming.WorkBuddyAssignmentsSince = WorkStore.Now.ToString("o", CultureInfo.InvariantCulture);
@@ -847,7 +899,7 @@ namespace DailyWorkDesk
                     source.WorkBuddyDirectoryAligned == incoming.WorkBuddyDirectoryAligned &&
                     source.WorkBuddyGeneratingQuestionId == incoming.WorkBuddyGeneratingQuestionId &&
                     result.Count == previous.Count && !enriched) return;
-                if (provider == "Gemini" && verifiedGeminiPage && scheduleGeminiSummary && incoming.State == "已同步")
+                if (primarySource && provider == "Gemini" && verifiedGeminiPage && scheduleGeminiSummary && incoming.State == "已同步")
                 {
                     // Resume after the last previously observed turn. A first snapshot may contain years of history.
                     var observed = snapshot.Skip(first).Where(m => m != null).Select(m =>
@@ -865,7 +917,8 @@ namespace DailyWorkDesk
                 {
                     var old = new HashSet<string>(previous.Select(message => message.Id), StringComparer.Ordinal);
                     var fresh = result.Where(message => !old.Contains(message.Id) && DotCodexReply(message) &&
-                        byId.ContainsKey(message.QuestionId) && !IsListenerNotice(byId[message.QuestionId].Text, id)).ToList();
+                        byId.ContainsKey(message.QuestionId) && !IsListenerNotice(byId[message.QuestionId].Text, id) &&
+                        !GroupMonitorPolicy.Protocol(message.Text) && !GroupMonitorPolicy.Protocol(byId[message.QuestionId].Text)).ToList();
                     if (fresh.Count != 0 && DotCodexTarget(id) == c.Target)
                         foreach (var reply in fresh)
                             if (reply.Text.Length <= ReplyMarkdown.BodyLimit)
@@ -873,7 +926,9 @@ namespace DailyWorkDesk
                 }
                 incoming.Messages = result;
                 incoming.ObservedAt = WorkStore.Now.ToString("o", CultureInfo.InvariantCulture);
-                Write(Path.Combine(WorkFolder(id), provider + ".json"), incoming);
+                if (ConversationFile(id,provider,c.Target) != file)
+                    throw new InvalidDataException("归集时对话绑定已变化。");
+                Write(file,incoming);
                 PublishFastWorkBuddyDispatch(id, workBuddyFastPath);
             });
         }
@@ -899,7 +954,7 @@ namespace DailyWorkDesk
 
         private List<ConversationMessage> DocumentReviewMessages(string id, string target)
         {
-            var source = Source(id, "Gemini");
+            var source = SourceForTarget(id,"Gemini",target);
             return source != null && source.Thread == target && source.Messages != null ? source.Messages : new List<ConversationMessage>();
         }
 
@@ -1069,6 +1124,8 @@ namespace DailyWorkDesk
                 var codexQuestions = codexTarget == null ? new HashSet<string>() :
                     new HashSet<string>(source.Messages.Where(m => m.Author == "用户" &&
                         !IsCodexContextWrapper(m.Text) && !IsListenerNotice(m.Text, id)).Select(m => m.Id));
+                if (provider=="Gemini" && source.Messages.Count>0)
+                    source.Messages.Last().GeminiHistoryTail=true;
                 foreach (var message in source.Messages)
                 {
                     if (provider == "Codex" && message.Author == "用户" && IsCodexContextWrapper(message.Text)) continue;
@@ -1111,7 +1168,7 @@ namespace DailyWorkDesk
                     rows.Add(new ConversationMessage { Id = t.Id + ":response", Author = t.DesignPartner ?? "Codex",
                         Text = last.Status == Coordination.Resolved ? ReplyMarkdown.FullEventText(store.DirectoryPath, last) : last.Note,
                         Thread = t.DesignUrl ?? thread, Source = last.Link ?? thread,
-                        RecordedAt = last.RecordedAt, Files = files, QuestionId = t.Id + ":request",
+                        RecordedAt = last.RecordedAt, Files = Coordination.ReplyDeliveryPaths(store.DirectoryPath, t, files), QuestionId = t.Id + ":request",
                         Result = last.Status == Coordination.Resolved ? last : null });
                 if (!String.IsNullOrWhiteSpace(t.CodexReview))
                     rows.Add(new ConversationMessage { Id = t.Id + ":verified", Author = "Codex", Text = t.CodexReview,
@@ -1120,8 +1177,16 @@ namespace DailyWorkDesk
             }
             var buddyTarget = WorkBindings.WorkBuddyContact(coordination.Route(), id).Target;
             var requests = dispatch.Read().Where(r => r.WorkId == id && (IsAgent(r.Destination) ||
-                (r.Destination == WorkBuddyHistory.Provider && r.Target != null && r.Target == buddyTarget && r.State != "已取消") ||
+                (r.Destination == WorkBuddyHistory.Provider && r.Target != null && (r.Target == buddyTarget || BotRoutes.HasPointer(r.Id)) && r.State != "已取消") ||
                 DispatchQueue.IsWorkDotMessage(r))).ToDictionary(r => r.Id);
+            AppendBotTurns(id,rows,requests.Values);
+            // Earlier clients cached provider failures as assistant messages. Keep the journal
+            // and native source intact, but do not project them as answers to a failed turn.
+            var failedTurns = new HashSet<string>(requests.Values.Where(r => WorkBuddyQueuePolicy.Failed(r) &&
+                r.WorkBuddyNativeQuestionId != null).Select(r => NativeId(WorkBuddyHistory.Provider,r.Target,
+                    r.WorkBuddyNativeQuestionId)),StringComparer.Ordinal);
+            if (failedTurns.Count != 0)
+                rows.RemoveAll(m => m.Native && m.Author == WorkBuddyHistory.Provider && failedTurns.Contains(m.QuestionId));
             var geminiState = requests.Values.Any(WebRelay.IsDirectPending) ? GeminiFirstState(id) : null;
             var geminiRelay = geminiState == null || !inlineCodexSummaries ? null : new WebRelay(store, dispatch, coordination);
             var workBuddyAssignments = requests.Values.Any(IsWorkBuddyFlagAssignment) ?
@@ -1140,10 +1205,12 @@ namespace DailyWorkDesk
                         req.GeminiQuestionReceipt == null ? null : NativeId("Gemini", req.Target, req.GeminiQuestionReceipt),
                     ClaimedGeminiNativeId = geminiRelay == null ? null : geminiRelay.ClaimedAttachmentTurnId(req),
                     Recipient = req.Destination, ReferenceId = reference, Delivered = req.Delivered,
-                    DeliveryDetail = req.Destination == WorkBuddyHistory.Provider ? req.Receipt :
+                    DeliveryDetail = req.Destination == WorkBuddyHistory.Provider ? WorkBuddyQueuePolicy.DisplayState(req) :
                         req.State == "已取消" && req.Receipt == WebRelay.DirectExpired ? WebRelay.DirectExpired :
                         geminiState != null && geminiState.CommandRequestId == req.Id &&
-                        geminiState.GeminiUrl == req.Target && WebRelay.IsDirectPending(req) ? geminiState.CommandStatus : null,
+                        geminiState.GeminiUrl == req.Target && WebRelay.IsDirectPending(req) ? geminiState.CommandStatus :
+                        geminiState != null && WebRelay.IsDirectPending(req) && geminiState.DeliveryChecks != null &&
+                            geminiState.DeliveryChecks.ContainsKey(req.Id) ? geminiState.DeliveryChecks[req.Id].Detail : null,
                     DeliveryState = req.State == "处理中" && (req.Receipt ?? "").Contains("未确认") ? Coordination.Unknown : req.State,
                     ThreadRootId = req.GeminiReplyRoot ?? RecordedThreadRoot(req.SharedWorkContext) });
             }
@@ -1502,6 +1569,16 @@ namespace DailyWorkDesk
                 var read = web[0];
                 if (replyId == null && !GeminiReceiptMatches(saved.Text, read)) continue;
                 saved.HasReceiptedCopy = read.HasReceiptedCopy = true;
+                if (read.VerifiedGeminiReply)
+                {
+                    // The archived receipt is the row shown in the unified view.
+                    // Carry assets from the exact source before hiding its duplicate row.
+                    saved.LocalGeminiFiles = read.LocalGeminiFiles;
+                    saved.GeminiArtifactNeedsOriginal = read.GeminiArtifactNeedsOriginal;
+                    saved.GeminiPendingFiles = read.GeminiPendingFiles;
+                    saved.GeminiHistoryTail = read.GeminiHistoryTail;
+                    saved.VerifiedGeminiReply = true;
+                }
                 originals[read.Id] = saved;
             }
         }

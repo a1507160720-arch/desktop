@@ -310,6 +310,7 @@ namespace DailyWorkDesk
                     if (turn.Latest.Note.StartsWith(CodexDirectDelivery.Steered, StringComparison.Ordinal)) return "已引导";
                     if (turn.Latest.Note.StartsWith(CodexDesktopSteer.Invoked, StringComparison.Ordinal)) return "已触发引导";
                     if (turn.Latest.Note.StartsWith(CodexDesktopSteer.Unconfirmed, StringComparison.Ordinal)) return "引导待核对";
+                    if (turn.DesktopDelivery != null) return "已送达";
                     if (turn.Latest.Note.StartsWith(CodexDirectDelivery.Started, StringComparison.Ordinal)) return "已启动回合";
                     return "等待 Codex";
                 case Coordination.Unknown: return "提交待核对";
@@ -444,7 +445,7 @@ namespace DailyWorkDesk
             WorkContactReport report;
             try { report = _services.Coordination.ReadWorkBindings(workId).Single(); }
             catch (Exception error) { ShowBanner(error.Message, true); return; }
-            var dialog = new Window { Owner = this, Title = "绑定对话", Width = 760, Height = 570, MinWidth = 520,
+            var dialog = new Window { Owner = this, Title = "绑定对话", Width = 880, Height = 610, MinWidth = 610,
                 MaxHeight = SystemParameters.WorkArea.Height - 24,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 FontFamily = FontFamily, FontSize = 14, Background = CreateBrush("#F8FAFC") };
@@ -460,30 +461,60 @@ namespace DailyWorkDesk
             close.Click += delegate { dialog.Close(); };
             DockPanel.SetDock(close, Dock.Bottom);
             form.Children.Add(close);
-            form.Children.Add(BuildWorkBindingPages(report));
+            try { form.Children.Add(BuildWorkBindingPages(report)); }
+            catch (Exception error) { ShowBanner("群成员绑定读取失败。"+error.Message,true); return; }
             dialog.Content = form;
             dialog.ShowDialog();
         }
 
-        private TabControl BuildWorkBindingPages(WorkContactReport report)
+        private FrameworkElement BuildWorkBindingPages(WorkContactReport report)
         {
-            var tabs = SettingsNavigation();
+            var work = report.WorkId;
+            var snapshot = _services.BotWorkspace.Open(work, report.Title);
+            var members = TaskGroupMember.ListFor(work, report.Title, snapshot.Roster,
+                provider => _services.AvailableBotTarget(work, provider));
+            var panel = new DockPanel();
+            var rail = new ListBox { Width = 212, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0,0,10,0) };
+            AutomationProperties.SetName(rail, "群成员绑定");
+            ScrollViewer.SetHorizontalScrollBarVisibility(rail, ScrollBarVisibility.Disabled);
+            DockPanel.SetDock(rail, Dock.Left);
+            panel.Children.Add(rail);
+            var pane = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            panel.Children.Add(pane);
+            var pages = new Dictionary<string,UIElement>();
+            rail.SelectionChanged += (sender,args) => {
+                if (args.OriginalSource != rail || rail.SelectedItem == null) return;
+                pane.Content = pages[(string)((ListBoxItem)rail.SelectedItem).Tag];
+                pane.ScrollToTop();
+            };
+            Action<string,string,string,string,UIElement> add = (key,name,provider,kind,element) => {
+                var title = new TextBlock { Text=name, TextWrapping=TextWrapping.Wrap, FontWeight=FontWeights.SemiBold };
+                var header = new StackPanel { Margin = new Thickness(6,5,6,5) };
+                header.Children.Add(title);
+                header.Children.Add(FollowCompact(provider+" · "+kind,11,"#475569"));
+                var item = new ListBoxItem { Tag=key, Content=header, ToolTip=name+" · "+provider+" · "+kind };
+                AutomationProperties.SetName(item,name+" · "+provider+" · "+kind);
+                pages.Add(key,element);
+                rail.Items.Add(item);
+            };
+            foreach (var member in members.Where(m => m.IsRole))
+            {
+                var choice = snapshot.Manage.Single(c => c.Key == member.Key);
+                add(member.Key, member.Name, member.Provider, "独立对话", BuildMemberBinding(report, choice));
+            }
             foreach (var contact in report.Contacts)
             {
-                var state = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4),
-                    Margin = new Thickness(0, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
-                Action<WorkContact> updateState = binding => {
-                    state.Background = CreateBrush(binding.Dedicated ? "#16A34A" : "#94A3B8");
-                    state.ToolTip = binding.Dedicated ? "已绑定原对话" : "未绑定独立对话";
-                };
-                var page = AddSettingsPage(tabs, contact.Agent, BuildWorkBindingRow(report.WorkId, contact, updateState), contact.Agent);
-                var header = new DockPanel();
-                DockPanel.SetDock(state, Dock.Right);
-                header.Children.Add(state);
-                var label = page.Header as UIElement;
-                page.Header = null;
-                header.Children.Add(label);
-                page.Header = header;
+                var member = members.SingleOrDefault(m => m.Key == contact.Agent);
+                var name = member == null ? contact.Agent : member.Name;
+                var card = new StackPanel();
+                var state = FollowCompact("",12,"#475569");
+                state.Margin = new Thickness(12,10,12,0);
+                card.Children.Add(state);
+                card.Children.Add(BuildWorkBindingRow(work,contact,binding => {
+                    state.Text = name+" · "+(binding.Dedicated ? "工作主对话" : "配置工作主对话");
+                }));
+                add(contact.Agent,name,contact.Agent,"工作主对话",card);
             }
             var dot = new StackPanel { Margin = new Thickness(12) };
             dot.Children.Add(FollowHeading("Dot · 全局入口"));
@@ -493,10 +524,129 @@ namespace DailyWorkDesk
             open.IsEnabled = !_services.UsesDemoData;
             open.Click += delegate { OpenConversationSource(WorkBindings.Dot().Target); };
             dot.Children.Add(open);
-            AddSettingsPage(tabs, "Dot", dot, "Dot");
-            tabs.SelectedIndex = 0;
-            return tabs;
+            var local = members.SingleOrDefault(m => m.Key == "Dot");
+            add("Dot",local == null ? "Dot" : local.Name,"Dot","全局入口",dot);
+            rail.SelectedIndex = 0;
+            return panel;
         }
+
+        private FrameworkElement BuildMemberBinding(WorkContactReport report, BotChoice choice)
+        {
+            string work=report.WorkId, provider=choice.Agent.Provider, key=choice.Key;
+            var bot = choice.Existing;
+            bool codex = choice.Agent.Independent;
+            var body = new StackPanel { Margin=new Thickness(12) };
+            body.Children.Add(FollowHeading(bot.Name));
+            body.Children.Add(FollowCompact(provider+" · 独立对话",12,"#475569"));
+            var input = new TextBox { Text=bot.Target, IsReadOnly=codex, Padding=new Thickness(7),
+                Margin=new Thickness(0,10,0,7), TextWrapping=TextWrapping.Wrap };
+            AutomationProperties.SetName(input,bot.Name+" 原对话链接");
+            body.Children.Add(input);
+            var actions=new WrapPanel();
+            var threads = new ComboBox { Visibility=Visibility.Collapsed, Margin=new Thickness(0,0,0,7), MaxDropDownHeight=300 };
+            AutomationProperties.SetName(threads,"选择 "+bot.Name+" 的对话");
+            body.Children.Add(threads);
+            var save = MakeActionButton(codex ? "选择已有对话" : "保存绑定","#2563EB","#FFFFFF","#2563EB");
+            var open = MakeActionButton("打开原对话","#FFFFFF","#1D4ED8","#BFDBFE");
+            var check = MakeActionButton("核对成员绑定","#FFFFFF","#1D4ED8","#BFDBFE");
+            foreach (var button in new[] { save, open, check }) {
+                button.Margin=new Thickness(0,0,7,5);
+                actions.Children.Add(button);
+            }
+            actions.IsEnabled=!_services.UsesDemoData;
+            body.Children.Add(actions);
+            var status=FollowText("","#475569");
+            var details=FollowText("","#475569");
+            body.Children.Add(status);
+            body.Children.Add(details);
+            var workspace=_services.BotWorkspace;
+            Func<BotWorkspaceSnapshot,BotChoice> current = snapshot => {
+                var live = snapshot.Manage.SingleOrDefault(c => c.Key==key && c.Agent.Provider==provider);
+                if (live==null || live.Existing==null || !live.Existing.Joined ||
+                    live.Binding!=bot.BindingKey || live.Caption!=bot.Name || live.Existing.Role!=bot.Role)
+                    throw new InvalidDataException("成员或原对话已变化，请重新打开绑定窗口。");
+                return live;
+            };
+            Action refresh = () => {
+                details.Text="";
+                current(workspace.Open(work,report.Title));
+                if (codex) { details.Text=bot.ThreadTitle ?? ""; return; }
+                var chat=_services.Conversation;
+                chat.BotRoutes.Check(work,bot);
+                var source=chat.SourceForTarget(work,provider,bot.Target);
+                string channel = provider=="Gemini" ? (chat.PrefersDailyGemini(work,bot.Target) ? "日常 Chrome" : "专用 Chrome") :
+                    provider=="DeepSeek" ? "日常 Chrome" : "本机应用";
+                details.Text = "当前通道 · "+channel+"\n该成员最近归集 · "+(source==null ? "暂无记录" : source.State);
+            };
+            check.Click += delegate {
+                try {
+                    refresh();
+                    status.Text = input.Text.Trim()==bot.Target && threads.SelectedItem==null ? "已核对该成员的绑定，未操作网页。" : "链接尚未保存，显示的是当前绑定。";
+                } catch (Exception error) { status.Text=error.Message; }
+            };
+            open.Click += async delegate {
+                actions.IsEnabled=input.IsEnabled=false;
+                try {
+                    if (input.Text.Trim()!=bot.Target || (threads.Visibility==Visibility.Visible && threads.SelectedItem!=null)) throw new InvalidDataException("请先保存该成员的原对话链接。");
+                    refresh();
+                    var target=bot.Target;
+                    if (codex) OpenConversationSource(target,work);
+                    else await Task.Run(() => _services.Coordination.OpenBoundWebSource(provider,target,work));
+                    status.Text="已请求打开「"+bot.Name+"」的原对话。";
+                } catch (Exception error) { status.Text=error.Message; }
+                finally { actions.IsEnabled=input.IsEnabled=true; }
+            };
+            save.Click += async delegate {
+                var dialog=Window.GetWindow(body);
+                System.ComponentModel.CancelEventHandler waitForSave=(sender,args)=>args.Cancel=true;
+                dialog.Closing+=waitForSave;
+                actions.IsEnabled=input.IsEnabled=threads.IsEnabled=false;
+                try {
+                    var snapshot=workspace.Open(work,report.Title);
+                    var live=current(snapshot);
+                    if (codex) {
+                        if (threads.Visibility!=Visibility.Visible) {
+                            status.Text="正在读取本机可用对话…";
+                            threads.ItemsSource=await Task.Run(()=>workspace.Available(snapshot,live));
+                            threads.SelectedIndex=-1;
+                            threads.Visibility=Visibility.Visible;
+                            save.Content="保存绑定";
+                            threads.IsEnabled=true;
+                            if (body.IsVisible) threads.IsDropDownOpen=true;
+                            status.Text="选择一条可用对话后保存。";
+                            return;
+                        }
+                        var picked=threads.SelectedItem as RoleThread;
+                        if (picked==null) throw new InvalidDataException("请先选择对话。");
+                        var change=new BotSetup {
+                            Name=bot.Name, Join=bot.Joined, Duties=bot.Role, Conversation=BotConversation.Pick, Thread=picked
+                        };
+                        status.Text="正在保存成员绑定…";
+                        bot=await Task.Run(()=>workspace.Save(snapshot,live,change));
+                        threads.ItemsSource=null;
+                        threads.Visibility=Visibility.Collapsed;
+                        save.Content="选择已有对话";
+                    } else {
+                        bot=workspace.Save(snapshot,live,new BotSetup {
+                            Name=bot.Name, Join=bot.Joined, Conversation=BotConversation.Link, Link=input.Text
+                        });
+                    }
+                    input.Text=bot.Target;
+                    refresh();
+                    status.Text="已保存「"+bot.Name+"」的独立绑定。";
+                } catch (Exception error) { status.Text=error.Message; }
+                finally {
+                    dialog.Closing-=waitForSave;
+                    actions.IsEnabled=input.IsEnabled=threads.IsEnabled=true;
+                }
+            };
+            body.Loaded += delegate {
+                try { refresh(); } catch (Exception error) { status.Text=error.Message; }
+            };
+            return body;
+        }
+
+
 
         private UIElement BuildGeminiWorkflowEditor(bool expanded = false)
         {
@@ -603,57 +753,19 @@ namespace DailyWorkDesk
                 browserRow.Children.Add(browserChoice);
                 browserRow.Children.Add(applyBrowser);
                 advanced.Children.Add(browserRow);
-                var automatic = new Expander { Header = "日常 Chrome 免重复授权",
-                    Margin = new Thickness(0, 4, 0, 4) };
-                var credentialPanel = new StackPanel { Margin = new Thickness(14, 4, 0, 0) };
-                automatic.Content = credentialPanel;
-                credentialPanel.Children.Add(FollowText("在日常 Chrome 的 Playwright 扩展中打开 Manage clients，将连接令牌粘贴到这里。该令牌允许扩展连接当前 Chrome 配置，工作台使用它打开已绑定的 Gemini 原对话。令牌由 Windows 加密保存在本机。"));
-                var credential = new PasswordBox { MaxLength = 256, Padding = new Thickness(6),
-                    Margin = new Thickness(0, 4, 0, 4) };
-                AutomationProperties.SetName(credential, "Playwright 连接令牌");
-                credentialPanel.Children.Add(credential);
-                var credentialActions = new StackPanel { Orientation = Orientation.Horizontal };
-                var saveCredential = MakeActionButton("保存令牌", "#EFF6FF", "#1D4ED8", "#BFDBFE");
-                var clearCredential = MakeActionButton("清除令牌", "#FFFFFF", "#334155", "#CBD5E1");
-                clearCredential.Margin = new Thickness(6, 0, 0, 0);
-                credentialActions.Children.Add(saveCredential);
-                credentialActions.Children.Add(clearCredential);
-                credentialPanel.Children.Add(credentialActions);
-                advanced.Children.Add(automatic);
+                var extensionSettings = MakeActionButton("打开 Playwright Extension 全局设置", "#FFFFFF", "#1D4ED8", "#CBD5E1");
+                extensionSettings.HorizontalAlignment = HorizontalAlignment.Left;
+                extensionSettings.Margin = new Thickness(0, 4, 0, 4);
+                extensionSettings.Click += delegate { OpenWorkbenchSettings("Playwright Extension"); };
+                advanced.Children.Add(extensionSettings);
                 advanced.Children.Add(BuildGeminiWorkflowEditor());
                 body.Children.Add(new Expander { Header = "浏览器与全局规程", Content = advanced,
                     Margin = new Thickness(0, 7, 0, 0) });
-                Action credentialState = () => {
-                    bool configured = GeminiDailyChromeCredential.IsConfigured;
-                    automatic.Header = "日常 Chrome 免重复授权 · " + (configured ? "已配置" : "待配置");
-                    clearCredential.IsEnabled = configured;
-                };
-                credentialState();
-                saveCredential.Click += delegate {
-                    try
-                    {
-                        GeminiDailyChromeCredential.Save(credential.Password);
-                        credential.Clear();
-                        credentialState();
-                        status.Text = "已保存令牌。工作台将自动连接日常 Chrome。";
-                    }
-                    catch (Exception error) { status.Text = error.Message; }
-                };
-                clearCredential.Click += delegate {
-                    try
-                    {
-                        GeminiDailyChromeCredential.Remove();
-                        credential.Clear();
-                        credentialState();
-                        status.Text = "已清除令牌。";
-                    }
-                    catch (Exception error) { status.Text = error.Message; }
-                };
                 enableBrowserControls = enabled => browserRow.IsEnabled = enabled && !_services.UsesDemoData && contact.Dedicated;
                 updateBrowserControls = binding => {
                     var route = _services.Conversation.GeminiBrowserRouteOverride(workId, binding.Target);
                     browserChoice.SelectedIndex = route == true ? 1 : route == false ? 2 : 0;
-                    automatic.Visibility = binding.GeminiDaily && !_services.UsesDemoData ? Visibility.Visible : Visibility.Collapsed;
+
                     enableBrowserControls(true);
                 };
                 applyBrowser.Click += async delegate {

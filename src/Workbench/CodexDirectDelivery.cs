@@ -8,6 +8,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using System.Xml;
 
 namespace DailyWorkDesk
 {
@@ -28,7 +29,7 @@ namespace DailyWorkDesk
         internal List<CodexChatMessage> Messages = new List<CodexChatMessage>();
     }
 
-    internal sealed class CodexDirectDelivery
+    internal sealed partial class CodexDirectDelivery
     {
         internal const string Steered = "已引导 Codex 回合 ";
         internal const string Started = "已启动 Codex 回合 ";
@@ -45,6 +46,109 @@ namespace DailyWorkDesk
         }
 
         internal static CodexChatPage ReadChat(CoordinationRoute route, string directory, string cursor)
+        {
+            return ReadHistory(route, directory, cursor, (result, path, revision) => {
+                var page = ParseChatPage(result);
+                page.RevisionPath = path;
+                page.Revision = revision;
+                return page;
+            });
+        }
+
+        internal sealed class DesktopReceipt
+        {
+            internal string TurnId;
+            internal string MessageId;
+        }
+
+        internal static string ReadDesktopRelayReceipt(CoordinationRoute route, string directory, string turnId, string prompt)
+        {
+            var receipt = FindDesktopRelayReceipt(route, directory, turnId, prompt);
+            return receipt == null ? null : receipt.MessageId;
+        }
+
+        internal static DesktopReceipt FindDesktopRelayReceipt(CoordinationRoute route, string directory, string turnId, string prompt,
+            string sourceThreadId = null)
+        {
+            return ReadHistory(route, directory, null, (result, path, revision) => {
+                string expected = prompt.Replace("\r\n", "\n");
+                var turns = ((IList)Field(result, "data")).Cast<object>();
+                var matches = turns.Where(turn => turnId == null || Equals(Field(turn, "id"), turnId))
+                    .SelectMany(turn => ((Field(turn, "items") as IList) ?? new object[0]).Cast<object>()
+                        .Where(item => Equals(Field(item, "type"), "functionCallOutput") &&
+                            Equals(Field(item, "name"), "send_message_to_thread") &&
+                            Equals(Field(item, "namespace"), "codex_app") &&
+                            DesktopRelayMatches(Field(item, "output") as string, expected, sourceThreadId))
+                        .Select(item => new DesktopReceipt {
+                            TurnId = Field(turn, "id") as string, MessageId = Field(item, "id") as string
+                        }))
+                    .Take(2).ToArray();
+                return matches.Length == 1 && !String.IsNullOrWhiteSpace(matches[0].MessageId) &&
+                    !String.IsNullOrWhiteSpace(matches[0].TurnId) ? matches[0] : null;
+            });
+        }
+
+        internal static DesktopReceipt FindProgramWakeReceipt(CoordinationRoute route, string directory, string prompt)
+        {
+            return ReadHistory(route, directory, null, (result, path, revision) => {
+                string expected = NormalizeQueuedUserText(prompt);
+                var matches = ((IList)Field(result, "data")).Cast<object>()
+                    .SelectMany(turn => ((Field(turn, "items") as IList) ?? new object[0]).Cast<object>()
+                        .Where(item => Equals(Field(item, "type"), "userMessage") &&
+                            String.Equals(NormalizeQueuedUserText(UserText(item)), expected, StringComparison.Ordinal))
+                        .Select(item => new DesktopReceipt {
+                            TurnId = Field(turn, "id") as string, MessageId = Field(item, "id") as string
+                        }))
+                    .Take(2).ToArray();
+                return matches.Length == 1 && !String.IsNullOrWhiteSpace(matches[0].MessageId) &&
+                    !String.IsNullOrWhiteSpace(matches[0].TurnId) ? matches[0] : null;
+            });
+        }
+
+        internal static string NormalizeQueuedUserText(string value)
+        {
+            // Steering a queued message can append a terminal line break.
+            return value.Replace("\r\n", "\n").TrimEnd('\n');
+        }
+
+        private static string UserText(object item)
+        {
+            var parts = (Field(item, "content") as IList) ?? new object[0];
+            return String.Join("\n", parts.Cast<object>().Where(part => Equals(Field(part, "type"), "text"))
+                .Select(part => Field(part, "text") as string));
+        }
+
+        private static bool DesktopRelayMatches(string output, string expected, string sourceThreadId)
+        {
+            string source;
+            return String.Equals(DesktopRelayInput(output, out source), expected, StringComparison.Ordinal) &&
+                (sourceThreadId == null || String.Equals(source, sourceThreadId, StringComparison.Ordinal));
+        }
+
+        private static string DesktopRelayInput(string output, out string sourceThread)
+        {
+            sourceThread = null;
+            if (output == null || !output.StartsWith("<codex_delegation>", StringComparison.Ordinal))
+                return null;
+            try
+            {
+                var document = new XmlDocument { XmlResolver = null };
+                using (var source = new StringReader(output))
+                using (var reader = XmlReader.Create(source, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit }))
+                    document.Load(reader);
+                XmlElement root = document.DocumentElement;
+                XmlNodeList inputs = root.SelectNodes("input");
+                var sources = root.SelectNodes("source_thread_id");
+                if (root.Name != "codex_delegation" || inputs.Count != 1 || sources.Count != 1)
+                    return null;
+                sourceThread = sources[0].InnerText;
+                return inputs[0].InnerText;
+            }
+            catch (XmlException) { return null; }
+        }
+
+        private static T ReadHistory<T>(CoordinationRoute route, string directory, string cursor,
+            Func<object, string, DateTime, T> parse)
         {
             // A separate reader can open persisted turns even when the desktop control socket is unavailable.
             using (var child = Process.Start(new ProcessStartInfo(route.CodexExe, "app-server") {
@@ -73,10 +177,7 @@ namespace DailyWorkDesk
                         threadId = route.ThreadId, cursor, limit = 8, itemsView = "full", sortDirection = "desc"
                     }, 12000);
                     if (!(Field(result, "data") is IList)) throw new IOException("Codex 暂未返回对话历史。");
-                    var page = ParseChatPage(result);
-                    page.RevisionPath = path;
-                    page.Revision = revision;
-                    return page;
+                    return parse(result, path, revision);
                 }
                 finally
                 {
@@ -110,6 +211,7 @@ namespace DailyWorkDesk
                     var id = Field(item, "id") as string;
                     if (String.IsNullOrEmpty(id)) continue;
                     string body = null;
+                    bool isUser = kind == "userMessage";
                     if (kind == "userMessage")
                     {
                         var parts = Field(item, "content") as IList;
@@ -120,8 +222,20 @@ namespace DailyWorkDesk
                     }
                     else if (kind == "agentMessage" && !Equals(Field(item, "phase"), "commentary"))
                         body = Field(item, "text") as string;
+                    else if (kind == "functionCallOutput" && Equals(Field(item, "name"), "send_message_to_thread") &&
+                        Equals(Field(item, "namespace"), "codex_app"))
+                    {
+                        string sourceThread;
+                        var input = DesktopRelayInput(Field(item, "output") as string, out sourceThread);
+                        if (input != null && input.StartsWith("[DWD-CODEX-RELAY ", StringComparison.Ordinal) &&
+                            MainWindow.AssistantAttachmentTicketId(input) != null)
+                        {
+                            body = input;
+                            isUser = true;
+                        }
+                    }
                     if (!String.IsNullOrWhiteSpace(body))
-                        page.Messages.Add(new CodexChatMessage { Id = id, IsUser = kind == "userMessage", Text = body });
+                        page.Messages.Add(new CodexChatMessage { Id = id, IsUser = isUser, Text = body });
                 }
             }
             return page;

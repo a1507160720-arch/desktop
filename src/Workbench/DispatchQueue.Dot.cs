@@ -15,6 +15,8 @@ namespace DailyWorkDesk
         internal const string TaskGroupDotPreamble = TaskGroupDotNotice.DefaultText;
         private const string TaskGroupDotContext = "dailyworkdesk:t3code:dot-relay:v1";
         private const string TaskGroupDotNoticeContext = "dailyworkdesk:t3code:dot-relay:v2:";
+        private const string TaskGroupDotLoopContext = "dailyworkdesk:t3code:dot-loop:v1:";
+        private const string TaskGroupDotPilotContext = "dailyworkdesk:t3code:dot-pilot:v1:";
         private const string TaskGroupDotSilentReceipt = "Dot 已阅，无需回复。";
 
         internal RequestItem PublishTaskGroupDot(GroupPost post, GroupDelivery route, string title, IList<RequestFileDraft> files)
@@ -24,16 +26,76 @@ namespace DailyWorkDesk
                 throw new InvalidDataException("Dot 群聊投递不属于当前任务。");
             string notice = TaskGroupDotNotice.Read(work.DirectoryPath);
             if (notice.Length > TaskGroupDotNotice.Limit) throw new InvalidDataException("Dot 须知事项超过长度限制，请先到设置中保存有效文本。");
+            string context = post.DotWakeMode == CodexDotWake.PilotMode
+                ? TaskGroupDotPilotContext + post.Id + "\n" + notice : String.IsNullOrEmpty(post.LoopDotGrantId)
+                ? TaskGroupDotNoticeContext + notice : TaskGroupDotLoopContext + post.Id + "\n" + notice;
             return Publish(DotDestination, null, title, post.Body, post.WorkId,
-                files, sharedWorkContext: TaskGroupDotNoticeContext + notice, groupKey: route.Ticket);
+                files, sharedWorkContext: context, groupKey: route.Ticket);
         }
 
         internal static bool IsTaskGroupDotRelay(RequestItem item)
         {
             return item != null && item.Destination == DotDestination && IsDirectDotId(item.Id) &&
                 (((item.SharedWorkContext ?? "").StartsWith(TaskGroupDotNoticeContext, StringComparison.Ordinal)) ||
+                 LoopDotPostId(item) != null || PilotDotPostId(item) != null ||
                  (item.SharedWorkContext == TaskGroupDotContext &&
                   (item.Body ?? "").StartsWith(TaskGroupDotPreamble + "\n\n", StringComparison.Ordinal)));
+        }
+
+        private static string LoopDotPostId(RequestItem item)
+        {
+            return RoutedDotPostId(item, TaskGroupDotLoopContext);
+        }
+
+        private static string PilotDotPostId(RequestItem item)
+        {
+            return RoutedDotPostId(item, TaskGroupDotPilotContext);
+        }
+
+        private static string RoutedDotPostId(RequestItem item, string prefix)
+        {
+            string value = item.SharedWorkContext ?? "";
+            if (!value.StartsWith(prefix, StringComparison.Ordinal)) return null;
+            int offset = prefix.Length;
+            if (value.Length <= offset + 32 || value[offset + 32] != '\n')
+                throw new InvalidDataException("Dot 循环工单编号无法核验。");
+            string postId = value.Substring(offset, 32);
+            if (!Regex.IsMatch(postId, @"\A[0-9a-f]{32}\z"))
+                throw new InvalidDataException("Dot 循环工单编号无效。");
+            return postId;
+        }
+
+        internal bool CanDispatchTaskGroupLoopDot(RequestItem item, string postId)
+        {
+            return item.State == Pending && LoopDotPostId(item) == postId &&
+                PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), item);
+        }
+
+        internal bool ReserveTaskGroupDotWake(string workId, string id, string attempt)
+        {
+            return WithDotTaskLock(id, () => {
+                var task = DotTask(workId, id);
+                if (!IsTaskGroupDotRelay(task) || task.State != Pending ||
+                    !PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), task))
+                    throw new InvalidDataException("此群聊 Dot 工单已经离开待领取状态。");
+                Directory.CreateDirectory(Path.GetDirectoryName(attempt));
+                try
+                {
+                    using (var stream = new FileStream(attempt, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                        stream.Flush(true);
+                    return true;
+                }
+                catch (IOException)
+                {
+                    if (!File.Exists(attempt)) throw;
+                    return false;
+                }
+            });
+        }
+
+        internal static bool IsSilentGroupReceipt(RequestItem item)
+        {
+            return item != null && item.State == "完成" && item.Receipt == TaskGroupDotSilentReceipt && IsTaskGroupDotRelay(item);
         }
 
         internal RequestItem FinishTaskGroupDotSilently(string workId, string id, string token)
@@ -41,8 +103,7 @@ namespace DailyWorkDesk
             string claimId = DotClaimId(id, token);
             return WithDotTaskLock(id, () => {
                 var task = DotTask(workId, id);
-                if (!IsTaskGroupDotRelay(task) ||
-                    !requests.Events().Any(r => r.WorkId == id && r.EventId == claimId))
+                if (!IsTaskGroupDotRelay(task) || CurrentDotClaim(id) != claimId)
                     throw new InvalidDataException("仅凭当前群聊 Dot 领取凭证，才能静默完成该事项。");
                 if (task.State == "完成" && task.Receipt == TaskGroupDotSilentReceipt) return task;
                 if (task.State != "处理中" && (task.State != "待验收" || task.Receipt != TaskGroupDotSilentReceipt))
@@ -87,22 +148,100 @@ namespace DailyWorkDesk
             return ReadDirectDotInput(request);
         }
 
+
+        // Resolve a single wake ID and validate the v2 ticket before exposing its input.
+        private RequestItem VerifiedWakeInput(string postId, out string workId, out string ticket)
+        {
+            var post = CodexDotWake.ReadIndexedPost(work.DirectoryPath, postId);
+            workId = post.WorkId;
+            var row = post.Deliveries.Single(d => d.Member == DotDestination);
+            ticket = row.Ticket;
+            var request = DotTask(workId, ticket);
+            if (!IsTaskGroupDotRelay(request) ||
+                (!request.SharedWorkContext.StartsWith(TaskGroupDotNoticeContext, StringComparison.Ordinal) &&
+                 LoopDotPostId(request) != postId && PilotDotPostId(request) != postId) ||
+                request.Body != post.Body)
+                throw new InvalidDataException("工作台唤醒原帖与工单不匹配。");
+            return request;
+        }
+
+        internal object ReadWakeInput(string postId)
+        {
+            string workId, ticket;
+            var request = VerifiedWakeInput(postId, out workId, out ticket);
+            if (request.State == Pending && PilotDotPostId(request) != null)
+                return WithPilotDotPost(request, () => ReadDirectDotInput(request, true));
+            var approval = request.State == Pending && LoopDotPostId(request) != null
+                ? new UiReviewLoop(work).VerifyDotAuthorization(work, workId, postId) : null;
+            return ReadDirectDotInput(request, true, approval);
+        }
+
+        internal object CompleteWakeText(string postId, string expected, string reply)
+        {
+            string workId, ticket;
+            var task = VerifiedWakeInput(postId, out workId, out ticket);
+            if (task.State == Pending && PilotDotPostId(task) != null)
+            {
+                var pilotWork = workId;
+                var pilotTicket = ticket;
+                return WithPilotDotPost(task, () => CompleteWakeTextCore(postId, pilotWork, pilotTicket, expected, reply));
+            }
+            if (task.State == Pending && LoopDotPostId(task) != null)
+                return new UiReviewLoop(work).WithDotAuthorization(work, workId, postId, authorization => {
+                    if (authorization.Ticket != ticket) throw new InvalidDataException("循环领取工单已变化。");
+                    return CompleteWakeTextCore(postId, workId, ticket, expected, reply);
+                });
+            return CompleteWakeTextCore(postId, workId, ticket, expected, reply);
+        }
+
+        private object CompleteWakeTextCore(string postId, string workId, string ticket, string expected, string reply)
+        {
+            string w = workId, t = ticket;
+            return WithDotTaskLock<object>(t, () => {
+                string currentWork, currentTicket;
+                var q = VerifiedWakeInput(postId, out currentWork, out currentTicket);
+                if (currentWork != w || currentTicket != t || q.Body != expected || q.Attachments.Count != 0)
+                    throw new InvalidDataException("原帖已变更或含附件，未领取。");
+                if (q.State != Pending)
+                    return new { Id = postId, State = q.State, Claimed = false, Verified = false };
+                string token = Guid.NewGuid().ToString("N");
+                ClaimDotTaskCore(w, t, token);
+                var result = reply == null ? FinishTaskGroupDotSilently(w, t, token) :
+                    FinishDotTask(w, t, token, reply, null);
+                var feedbackEntry = ReadFeedback(w).SingleOrDefault(e => e.EventId == "result-" + t && e.Next == t);
+                bool verified = result.State == "完成" &&
+                    (reply == null ? feedbackEntry == null && result.Receipt == TaskGroupDotSilentReceipt :
+                     feedbackEntry != null && ReplyMarkdown.FullEventText(work.DirectoryPath, feedbackEntry) == reply);
+                if (!verified) throw new InvalidDataException("原帖回执未能读回。");
+                return new { Id = postId, State = result.State, Claimed = true, Verified = true };
+            });
+        }
+
         internal object ReadDotWorkInput(string workId, string id)
         {
             var request = DotTask(workId, id);
             if (!IsWorkDotMessage(request)) throw new InvalidDataException("该事项不是发给此工作的 Dot 留言。");
+            if (request.State == Pending && PilotDotPostId(request) != null)
+                return WithPilotDotPost(request, () => ReadDirectDotInput(request));
             return ReadDirectDotInput(request);
         }
 
-        private object ReadDirectDotInput(RequestItem request)
+        private object ReadDirectDotInput(RequestItem request, bool wake = false, UiReviewLoop.DotAuthorization approval = null)
         {
             bool relay = IsTaskGroupDotRelay(request);
             bool legacy = relay && request.SharedWorkContext == TaskGroupDotContext;
             string userBody = !relay ? null : legacy ? request.Body.Substring((TaskGroupDotPreamble + "\n\n").Length) : request.Body;
-            string notice = !relay ? null : legacy ? TaskGroupDotPreamble : request.SharedWorkContext.Substring(TaskGroupDotNoticeContext.Length);
+            string loopPost = relay ? LoopDotPostId(request) : null;
+            string pilotPost = relay ? PilotDotPostId(request) : null;
+            string notice = !relay ? null : legacy ? TaskGroupDotPreamble : request.SharedWorkContext.Substring(
+                pilotPost != null ? TaskGroupDotPilotContext.Length + 33 :
+                loopPost == null ? TaskGroupDotNoticeContext.Length : TaskGroupDotLoopContext.Length + 33);
             string body = !relay || legacy ? request.Body : TaskGroupDotNotice.Compose(userBody, notice);
-            return new { request.Id, request.WorkId, Body = body, request.State, request.CreatedAt, TaskGroupRelay = relay,
+            return new { request.Id, request.WorkId, Body = wake ? userBody : body, request.State, request.CreatedAt, TaskGroupRelay = relay,
                 TaskGroupRelayVersion = !relay ? 0 : legacy ? 1 : 2, UserBody = userBody, DotNotice = notice,
+                GeminiHistoryCommand = relay ? GeminiHistoryCheck.Command(request.WorkId) : null,
+                GeminiHistoryUsage = relay ? GeminiHistoryCheck.Usage : null,
+                LoopAuthorization = approval,
                 Files = request.Attachments.Select(file => {
                     if (!RequestAttachment.KeyPattern.IsMatch(file.StorageKey))
                         throw new InvalidDataException("Dot 附件索引无效。");
@@ -254,6 +393,7 @@ namespace DailyWorkDesk
         {
             var cutoff = PendingInbox.Read(work.DirectoryPath);
             return Read().Where(r => IsDotTask(r) && r.State == Pending && PendingInbox.CanDispatch(cutoff, r) &&
+                !GroupMonitor.LegacyDecision(work,r) &&
                 (workId == null || workId == r.WorkId)).OrderBy(r => r.CreatedAt, StringComparer.Ordinal)
                 .Select(r => new { r.Id, r.WorkId, r.Title, r.CreatedAt, GeminiUploadBatch = GeminiUploadAuditBatch(r), TaskGroupRelay = IsTaskGroupDotRelay(r) });
         }
@@ -261,7 +401,8 @@ namespace DailyWorkDesk
         internal RequestItem DotTask(string workId, string id)
         {
             var item = Read().SingleOrDefault(r => r.Id == id && r.WorkId == workId && IsDotTask(r));
-            if (item == null) throw new InvalidDataException("此工作没有对应的 Dot 执行事项。");
+            if (item == null || (item.State==Pending && GroupMonitor.LegacyDecision(work,item)))
+                throw new InvalidDataException("此工作没有对应的 Dot 执行事项。");
             return item;
         }
 
@@ -273,7 +414,146 @@ namespace DailyWorkDesk
             return "dot-claim-" + DotHash(id + "|" + claim.ToString("N"));
         }
 
+        private string CurrentDotClaim(string id)
+        {
+            return requests.Events().Where(r => r.WorkId == id && r.Status == "处理中" &&
+                r.Blocker == DotClaimReceipt && r.EventId.StartsWith("dot-claim-", StringComparison.Ordinal))
+                .Select(r => r.EventId).LastOrDefault();
+        }
+
+        private string GroupDotTicket(string workId, string postId, bool wakeRecovery = false)
+        {
+            var post = new WorkGroupLedger(work.DirectoryPath).ReadPost(workId, postId);
+            var row = post.Deliveries.SingleOrDefault(d => d.Member == DotDestination);
+            if (row == null || row.Target != "task-dot:" + workId ||
+                row.Ticket != WorkGroupLedger.QueueKey(post, row))
+                throw new InvalidDataException("原帖没有可核对的 Dot 工单。");
+            if (wakeRecovery) CodexDotWake.CreateNotice(post, row);
+            return row.Ticket;
+        }
+
+        private string GroupDotClaimPath(string id)
+        {
+            return Path.Combine(work.DirectoryPath, "dot-group-claims-v1", id + ".dat");
+        }
+
+        private string SavedGroupDotClaim(string id)
+        {
+            var path = GroupDotClaimPath(id);
+            var token = ProtectedLocalSecret.Read(path);
+            if (token != null) return token;
+            token = Guid.NewGuid().ToString("N");
+            ProtectedLocalSecret.Save(path, token);
+            return token;
+        }
+
+        private void PreserveGroupDotClaim(RequestItem task, string token)
+        {
+            if (!IsTaskGroupDotRelay(task)) return;
+            var path = GroupDotClaimPath(task.Id);
+            var stored = ProtectedLocalSecret.Read(path);
+            if (stored == null || DotClaimId(task.Id, stored) != DotClaimId(task.Id, token))
+                ProtectedLocalSecret.Save(path, token);
+        }
+
+        internal RequestItem ClaimGroupDotTask(string workId, string postId)
+        {
+            var id = GroupDotTicket(workId, postId);
+            var task = DotTask(workId, id);
+            if (task.State == Pending && PilotDotPostId(task) != null)
+                return WithPilotDotPost(task, () => ClaimGroupDotTaskCore(workId, id));
+            if (task.State == Pending && LoopDotPostId(task) != null)
+                return new UiReviewLoop(work).WithDotAuthorization(work, workId, postId, authorization => {
+                    if (authorization.Ticket != id) throw new InvalidDataException("循环领取工单已变化。");
+                    return ClaimGroupDotTaskCore(workId, id);
+                });
+            return ClaimGroupDotTaskCore(workId, id);
+        }
+
+        private RequestItem ClaimGroupDotTaskCore(string workId, string id)
+        {
+            return WithDotTaskLock(id, () => {
+                var task = DotTask(workId, id);
+                if (!IsTaskGroupDotRelay(task)) throw new InvalidDataException("此工单不属于 Dot 群聊。");
+                var token = task.State == Pending ? SavedGroupDotClaim(id) : ProtectedLocalSecret.Read(GroupDotClaimPath(id));
+                if (token == null)
+                    throw new InvalidDataException("此工单使用旧版领取，需要领取方原凭证或核对后恢复。");
+                return ClaimDotTaskCore(workId, id, token);
+            });
+        }
+
+        internal RequestItem FinishGroupDotTask(string workId, string postId, string body, string[] files)
+        {
+            var id = GroupDotTicket(workId, postId);
+            return WithDotTaskLock(id, () => {
+                if (!IsTaskGroupDotRelay(DotTask(workId, id)))
+                    throw new InvalidDataException("此工单不属于 Dot 群聊。");
+                var token = ProtectedLocalSecret.Read(GroupDotClaimPath(id));
+                if (token == null) throw new InvalidDataException("未找到此原帖的本机领取记录。");
+                return FinishDotTaskFiles(workId, id, token, body, files);
+            });
+        }
+
+        internal RequestItem RecoverGroupDotClaim(string workId, string postId, string expectedClaim)
+        {
+            if (!Regex.IsMatch(expectedClaim ?? "", @"\Adot-claim-[0-9a-f]{64}\z"))
+                throw new InvalidDataException("请提供核对过的旧领取事件编号。");
+            var id = GroupDotTicket(workId, postId, wakeRecovery: true);
+            var pending = DotTask(workId, id);
+            if (PilotDotPostId(pending) != null)
+                return WithPilotDotPost(pending, () => RecoverGroupDotClaimCore(workId, id, expectedClaim));
+            return RecoverGroupDotClaimCore(workId, id, expectedClaim);
+        }
+
+        private RequestItem RecoverGroupDotClaimCore(string workId, string id, string expectedClaim)
+        {
+            return WithDotTaskLock(id, () => {
+                var task = DotTask(workId, id);
+                var currentClaim = CurrentDotClaim(id);
+                if (!IsTaskGroupDotRelay(task) || task.State != "处理中" ||
+                    ReadFeedback(workId).Any(e => e.Next == id))
+                    throw new InvalidDataException("只可恢复尚无原帖回执且仍在处理的 Dot 工单。");
+                if (currentClaim != expectedClaim)
+                    throw new InvalidDataException("领取记录已变化，请重新核对原帖。");
+                var entry = requests.Events().Last(r => r.WorkId == id && r.EventId == expectedClaim);
+                var now = WorkStore.Now;
+                if (now <= DateTimeOffset.Parse(entry.RecordedAt, CultureInfo.InvariantCulture))
+                    throw new InvalidDataException("本机时间早于领取记录，等待时间校准后恢复。");
+                var token = SavedGroupDotClaim(id);
+                var replacement = DotClaimId(id, token);
+                if (replacement == currentClaim) return task;
+                entry.EventId = replacement;
+                entry.RecordedAt = now.ToString("o", CultureInfo.InvariantCulture);
+                requests.ImportEvent(entry, null);
+                if (CurrentDotClaim(id) != replacement)
+                    throw new InvalidDataException("未能核实新的 Dot 领取记录。");
+                return DotTask(workId, id);
+            });
+        }
+
         internal RequestItem ClaimDotTask(string workId, string id, string token)
+        {
+            var pending = DotTask(workId, id);
+            if (pending.State == Pending && PilotDotPostId(pending) != null)
+                return WithPilotDotPost(pending, () => ClaimDotTaskCore(workId, id, token));
+            string postId = LoopDotPostId(pending);
+            if (postId != null && pending.State == Pending)
+                return new UiReviewLoop(work).WithDotAuthorization(work, workId, postId, authorization => {
+                    if (authorization.Ticket != id) throw new InvalidDataException("循环领取工单已变化。");
+                    return ClaimDotTaskCore(workId, id, token);
+                });
+            return ClaimDotTaskCore(workId, id, token);
+        }
+
+        private T WithPilotDotPost<T>(RequestItem request, Func<T> action)
+        {
+            var post = new WorkGroupLedger(work.DirectoryPath).ReadPost(request.WorkId, PilotDotPostId(request));
+            if (post.DotWakeMode != CodexDotWake.PilotMode || post.Deliveries.Single().Ticket != request.Id)
+                throw new InvalidDataException("Dot 子单未绑定当前试跑。");
+            return new UiCoordinationPilot(work).WithDotChild(post, action);
+        }
+
+        private RequestItem ClaimDotTaskCore(string workId, string id, string token)
         {
             string claimId = DotClaimId(id, token);
             return WithDotTaskLock(id, () => {
@@ -282,10 +562,17 @@ namespace DailyWorkDesk
                     throw new InvalidDataException("此核对事项请使用正文指定的附件回执核对命令。");
                 if (task.State == "已取消") throw new InvalidDataException("此 Dot 事项已取消。");
                 var history = requests.Events().Where(r => r.WorkId == id).ToList();
-                if (history.Any(r => r.EventId == claimId)) return task;
+                if (CurrentDotClaim(id) == claimId)
+                {
+                    PreserveGroupDotClaim(task, token);
+                    return task;
+                }
+                if (history.Any(r => r.EventId == claimId))
+                    throw new InvalidDataException("此 Dot 领取凭证已经失效。");
                 if (task.State != Pending) throw new InvalidDataException("此 Dot 事项已被领取。");
                 if (!PendingInbox.CanDispatch(PendingInbox.Read(work.DirectoryPath), task))
                     throw new InvalidDataException("此 Dot 事项早于待处理事项起点，已移出待领队列。");
+                PreserveGroupDotClaim(task, token);
                 var claim = history.Last();
                 claim.EventId = claimId;
                 claim.RecordedAt = WorkStore.Now.ToString("o", CultureInfo.InvariantCulture);
@@ -341,8 +628,7 @@ namespace DailyWorkDesk
             var claimId = DotClaimId(id, token);
             return WithDotTaskLock(id, () => {
                 var task = DotTask(workId, id);
-                if (!IsWorkDotMessage(task) || task.State != "处理中" ||
-                    !requests.Events().Any(r => r.WorkId == id && r.EventId == claimId))
+                if (!IsWorkDotMessage(task) || task.State != "处理中" || CurrentDotClaim(id) != claimId)
                     throw new InvalidDataException("仅当前领取者可以向同一工作原消息追加进度。");
                 var entry = new WorkEvent { EventId = "dot-progress-" + DotHash(id + "|" + updateKey),
                     WorkId = workId, Project = DotDestination, Title = "Dot 工作进度", Status = "反馈",
@@ -436,7 +722,7 @@ namespace DailyWorkDesk
             string claimId = DotClaimId(id, token);
             return WithDotTaskLock(id, () => {
                 var task = DotTask(workId, id);
-                if (task.State == "已取消" || !requests.Events().Any(r => r.WorkId == id && r.EventId == claimId))
+                if (task.State == "已取消" || CurrentDotClaim(id) != claimId)
                     throw new InvalidDataException("Dot 交付须持有此工作的有效领取凭证。");
                 if (paths.Length == 0 && !IsDirectDotTask(task))
                     throw new InvalidDataException("此执行事项需要交付文件。");

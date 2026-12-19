@@ -21,7 +21,9 @@ namespace DailyWorkDesk
         private const string WorkFileDirection = "工作资料";
         private ComboBox _fileHistoryDay, _fileHistoryWork, _fileHistoryDirection, _fileHistoryFormat;
         private TextBox _fileHistorySearch;
-        private TextBlock _fileHistoryCount, _fileHistoryEmpty;
+        private TextBlock _fileHistoryCount, _fileHistoryEmpty, _fileHistoryFilterSummary, _fileHistoryEmptyHint;
+        private Button _fileHistoryReset, _fileHistoryEmptyReset;
+        private StackPanel _fileHistoryEmptyPanel;
         private DataGrid _fileHistoryGrid;
         private DockPanel _fileHistoryPage;
         private ListCollectionView _fileHistoryRows;
@@ -55,7 +57,7 @@ namespace DailyWorkDesk
             public string MessageId { get; set; }
             public bool CanNavigate { get { return MessageId != null && MessageWork != null; } }
             public string Availability { get; set; }
-            public string StatusLabel { get { return Availability == "可用" ? "" : Availability; } }
+            public string StatusLabel { get { return Availability; } }
             public string Details { get { return Source + "  ·  " + Time; } }
             public string FileType
             {
@@ -188,7 +190,7 @@ namespace DailyWorkDesk
         {
             if (_fileHistoryPage == null) BuildFileHistory();
             if (_contentHost.Content != _fileHistoryPage) _contentHost.Content = _fileHistoryPage;
-            if (_fileHistoryRows == null) _fileHistoryEmpty.Text = "正在读取文件记录…";
+            if (_fileHistoryRows == null) SetFileHistoryEmpty("正在读取文件记录…", "", false);
             _fileHistoryRefreshRequested = true;
             if (_fileHistoryRefresh == null || _fileHistoryRefresh.IsCompleted)
                 _fileHistoryRefresh = LoadFileHistoryView();
@@ -220,7 +222,7 @@ namespace DailyWorkDesk
 
         private void ShowFileHistoryFailure(string message)
         {
-            if (_fileHistoryRows == null) _fileHistoryEmpty.Text = "暂时无法读取文件记录。";
+            if (_fileHistoryRows == null) SetFileHistoryEmpty("暂时无法读取文件记录", "重新打开文件记录页可重试。", false);
             ShowBanner("读取文件记录失败：" + message, true);
         }
 
@@ -276,9 +278,20 @@ namespace DailyWorkDesk
             int count = _fileHistoryRows.Count;
             int total = ((System.Collections.ICollection)_fileHistoryRows.SourceCollection).Count;
             _fileHistoryCount.Text = count == total ? "共 " + count + " 个文件" : "显示 " + count + " / " + total + " 个文件";
-            _fileHistoryEmpty.Text = _fileHistoryRows.SourceCollection.Cast<FileHistoryEntry>().Any()
-                ? "没有符合筛选条件的文件。" : "暂无请求附件或已回存的文件。";
-            _fileHistoryEmpty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var active = new List<string>();
+            if (day != null) active.Add("日期：" + _fileHistoryDay.SelectedItem);
+            if (work != null) active.Add("工作：" + _fileHistoryWork.SelectedItem);
+            if (direction != null) active.Add("来源：" + _fileHistoryDirection.SelectedItem);
+            if (format != null) active.Add("格式：" + _fileHistoryFormat.SelectedItem);
+            if (search.Length != 0) active.Add("搜索：" + search);
+            bool filtered = active.Count != 0;
+            _fileHistoryReset.IsEnabled = filtered;
+            _fileHistoryFilterSummary.Text = filtered ? string.Join("  ·  ", active) : "未设置筛选";
+            _fileHistoryFilterSummary.ToolTip = _fileHistoryFilterSummary.Text;
+            SetFileHistoryEmpty(total > 0 ? "没有符合条件的文件" : "暂无文件记录",
+                total > 0 ? "调整日期、工作、来源或格式，也可以换个关键词。" : "发送附件或收到返回文件后，会在这里保存记录。",
+                filtered);
+            _fileHistoryEmptyPanel.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
             _fileHistoryGrid.Visibility = count == 0 ? Visibility.Collapsed : Visibility.Visible;
         }
 
@@ -308,33 +321,69 @@ namespace DailyWorkDesk
             AutomationProperties.SetHelpText(_fileHistorySearch, "按 Ctrl+F 聚焦，可搜索文件名或交接事项。");
             _fileHistorySearch.TextChanged += delegate { ApplyFileHistoryFilter(); };
             filter.Children.Add(FileFilterField("搜索", _fileHistorySearch));
-            var reset = FilePanelButton("清除筛选", false);
-            reset.Margin = new Thickness(0, 0, 0, 6);
-            reset.Click += delegate {
-                _syncingFileHistory = true;
-                _fileHistoryDay.SelectedIndex = _fileHistoryWork.SelectedIndex = _fileHistoryDirection.SelectedIndex = _fileHistoryFormat.SelectedIndex = 0;
-                _fileHistorySearch.Clear();
-                _syncingFileHistory = false;
-                ApplyFileHistoryFilter();
-            };
-            filter.Children.Add(reset);
+            _fileHistoryReset = FilePanelButton("清除筛选", false);
+            _fileHistoryReset.Margin = new Thickness(0, 0, 0, 6);
+            _fileHistoryReset.IsEnabled = false;
+            _fileHistoryReset.Click += delegate { ResetFileHistoryFilters(); };
+            filter.Children.Add(_fileHistoryReset);
             DockPanel.SetDock(filter, Dock.Top);
             _fileHistoryPage.Children.Add(filter);
 
-            _fileHistoryCount = FollowCompact("", 12, "#475569");
-            _fileHistoryCount.Margin = new Thickness(1, 0, 0, 10);
-            DockPanel.SetDock(_fileHistoryCount, Dock.Top);
-            _fileHistoryPage.Children.Add(_fileHistoryCount);
+            var filterState = new DockPanel { Margin = new Thickness(1, 0, 0, 9), LastChildFill = true };
+            _fileHistoryCount = FollowCompact("", 12, "#334155");
+            _fileHistoryCount.Margin = new Thickness(0, 0, 15, 0);
+            _fileHistoryCount.FontWeight = FontWeights.SemiBold;
+            DockPanel.SetDock(_fileHistoryCount, Dock.Left);
+            filterState.Children.Add(_fileHistoryCount);
+            _fileHistoryFilterSummary = FollowCompact("未设置筛选", 12, "#475569");
+            _fileHistoryFilterSummary.TextTrimming = TextTrimming.CharacterEllipsis;
+            AutomationProperties.SetName(_fileHistoryFilterSummary, "当前文件筛选");
+            filterState.Children.Add(_fileHistoryFilterSummary);
+            DockPanel.SetDock(filterState, Dock.Top);
+            _fileHistoryPage.Children.Add(filterState);
             var content = new Grid();
             _fileHistoryPage.Children.Add(new Border { Child = content, Background = Brushes.White, BorderBrush = CreateBrush("#DDE6F0"),
                 BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(CardRadius), Padding = new Thickness(8, 6, 8, 6) });
             _fileHistoryGrid = CreateFileHistoryGrid();
             _fileHistoryGrid.Visibility = Visibility.Collapsed;
             content.Children.Add(_fileHistoryGrid);
-            _fileHistoryEmpty = FollowCompact("", 13, "#475569");
-            _fileHistoryEmpty.Margin = new Thickness(14, 12, 0, 0);
-            _fileHistoryEmpty.VerticalAlignment = VerticalAlignment.Top;
-            content.Children.Add(_fileHistoryEmpty);
+            _fileHistoryEmptyPanel = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(18, 42, 18, 18) };
+            _fileHistoryEmpty = FollowCompact("", 17, "#27374C");
+            _fileHistoryEmpty.FontWeight = FontWeights.SemiBold;
+            _fileHistoryEmpty.HorizontalAlignment = HorizontalAlignment.Center;
+            _fileHistoryEmptyHint = FollowCompact("", 12, "#64748B");
+            _fileHistoryEmptyHint.Margin = new Thickness(0, 8, 0, 10);
+            _fileHistoryEmptyHint.TextWrapping = TextWrapping.Wrap;
+            _fileHistoryEmptyHint.HorizontalAlignment = HorizontalAlignment.Center;
+            _fileHistoryEmptyReset = FilePanelButton("清除全部筛选", false);
+            _fileHistoryEmptyReset.HorizontalAlignment = HorizontalAlignment.Center;
+            AutomationProperties.SetName(_fileHistoryEmptyReset, "清除筛选以显示文件记录");
+            _fileHistoryEmptyReset.Click += delegate { ResetFileHistoryFilters(); };
+            _fileHistoryEmptyPanel.Children.Add(_fileHistoryEmpty);
+            _fileHistoryEmptyPanel.Children.Add(_fileHistoryEmptyHint);
+            _fileHistoryEmptyPanel.Children.Add(_fileHistoryEmptyReset);
+            content.Children.Add(_fileHistoryEmptyPanel);
+        }
+
+        private void ResetFileHistoryFilters()
+        {
+            _syncingFileHistory = true;
+            try
+            {
+                _fileHistoryDay.SelectedIndex = _fileHistoryWork.SelectedIndex = _fileHistoryDirection.SelectedIndex = _fileHistoryFormat.SelectedIndex = 0;
+                _fileHistorySearch.Clear();
+            }
+            finally { _syncingFileHistory = false; }
+            ApplyFileHistoryFilter();
+        }
+
+        private void SetFileHistoryEmpty(string title, string hint, bool offerReset)
+        {
+            _fileHistoryEmpty.Text = title;
+            _fileHistoryEmptyHint.Text = hint;
+            _fileHistoryEmptyHint.Visibility = hint.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            _fileHistoryEmptyReset.Visibility = offerReset ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private ComboBox AddFileFilter(Panel parent, string label, int width)
@@ -363,7 +412,7 @@ namespace DailyWorkDesk
                 CanUserDeleteRows = false, CanUserReorderColumns = false, CanUserResizeColumns = false, CanUserSortColumns = false,
                 HeadersVisibility = DataGridHeadersVisibility.Column, GridLinesVisibility = DataGridGridLinesVisibility.Horizontal,
                 HorizontalGridLinesBrush = CreateBrush("#EDF1F6"), Background = Brushes.White, BorderThickness = new Thickness(0),
-                RowHeight = 56, RowHeaderWidth = 0, SelectionMode = DataGridSelectionMode.Single };
+                RowHeight = 44, RowHeaderWidth = 0, SelectionMode = DataGridSelectionMode.Single };
             AutomationProperties.SetName(grid, "文件记录列表");
             if (!SystemParameters.HighContrast) StyleFileGrid(grid);
             ScrollViewer.SetHorizontalScrollBarVisibility(grid, ScrollBarVisibility.Disabled);
@@ -375,8 +424,7 @@ namespace DailyWorkDesk
             grid.Columns.Add(fileName);
             grid.Columns.Add(new DataGridTemplateColumn { Header = "来源", Width = new DataGridLength(92),
                 CellTemplate = new DataTemplate { VisualTree = FileTypeBadge() } });
-            var status = FileText("StatusLabel", "#9A3412", 12, false);
-            status.SetValue(FrameworkElement.MarginProperty, new Thickness(6, 0, 0, 0));
+            var status = FileHistoryStatusBadge();
             grid.Columns.Add(new DataGridTemplateColumn { Header = "状态", Width = new DataGridLength(76),
                 CellTemplate = new DataTemplate { VisualTree = status } });
             var actions = new FrameworkElementFactory(typeof(StackPanel));
@@ -460,7 +508,7 @@ namespace DailyWorkDesk
             var glyph = new FrameworkElementFactory(typeof(Border));
             glyph.SetValue(DockPanel.DockProperty, Dock.Left);
             glyph.SetValue(FrameworkElement.WidthProperty, 39.0);
-            glyph.SetValue(FrameworkElement.HeightProperty, 32.0);
+            glyph.SetValue(FrameworkElement.HeightProperty, 27.0);
             glyph.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 10, 0));
             glyph.SetValue(Border.BackgroundProperty, SystemParameters.HighContrast ? SystemColors.WindowBrush : CreateBrush("#EDF3FB"));
             glyph.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
@@ -472,8 +520,7 @@ namespace DailyWorkDesk
             var text = new FrameworkElementFactory(typeof(StackPanel));
             var name = FileText("DisplayName", "#17263D", 13, false);
             name.SetBinding(FrameworkElement.ToolTipProperty, new Binding("Name"));
-            name.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
-            name.SetValue(FrameworkElement.MaxHeightProperty, 34.0);
+            name.SetValue(TextBlock.TextWrappingProperty, TextWrapping.NoWrap);
             name.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
             text.AppendChild(name);
             var details = FileText("Details", "#64748B", 11, true);
@@ -481,6 +528,30 @@ namespace DailyWorkDesk
             text.AppendChild(details);
             row.AppendChild(text);
             return new DataTemplate { VisualTree = row };
+        }
+
+        private static FrameworkElementFactory FileHistoryStatusBadge()
+        {
+            var badge = new FrameworkElementFactory(typeof(Border));
+            badge.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            badge.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+            badge.SetValue(FrameworkElement.MarginProperty, new Thickness(6, 0, 0, 0));
+            badge.SetValue(Border.PaddingProperty, new Thickness(7, 2, 7, 2));
+            badge.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            var style = new Style(typeof(Border));
+            if (!SystemParameters.HighContrast)
+            {
+                style.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush("#EFF3F8")));
+                foreach (var value in new[] { new[] { "可用", "#E5F5EA" }, new[] { "仅定位", "#E9F2FF" }, new[] { "本机缺失", "#FFF3DF" } })
+                {
+                    var trigger = new DataTrigger { Binding = new Binding("StatusLabel"), Value = value[0] };
+                    trigger.Setters.Add(new Setter(Border.BackgroundProperty, CreateBrush(value[1])));
+                    style.Triggers.Add(trigger);
+                }
+            }
+            badge.SetValue(FrameworkElement.StyleProperty, style);
+            badge.AppendChild(FileText("StatusLabel", "#27374C", 11, false));
+            return badge;
         }
 
         private static FrameworkElementFactory FileTypeBadge()

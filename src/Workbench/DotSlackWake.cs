@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -10,6 +11,187 @@ using System.Windows.Controls;
 
 namespace DailyWorkDesk
 {
+    internal static class CodexDotWake
+    {
+        internal const string WorkId = "work-public-fixture";
+        internal const string ThreadId = "00000000-0000-4000-8000-000000000021";
+        internal const string Mode = "codex-slack-v1";
+        internal const string LoopMode = "loop-workbench-v1";
+        internal const string PilotMode = "coordination-pilot-v1";
+
+        internal static bool Supports(string workId, string boundTarget)
+        {
+            return false;
+        }
+
+        internal static bool Enabled(string data) { return false; }
+        internal static void SetEnabled(string data, bool enabled)
+        {
+            if (enabled) throw new NotSupportedException("公开版不支持私人中继。");
+        }
+
+        private static string IndexPath(string data, string id)
+        {
+            if (!Regex.IsMatch(id ?? "", @"\A[0-9a-f]{32}\z"))
+                throw new InvalidDataException("唤醒编号无效。");
+            return Path.Combine(data, "dot-codex-wake-v1", id + ".ref");
+        }
+        internal static void WriteIndex(string data, GroupPost post, bool fast = false)
+        {
+            var path = IndexPath(data, post.Id);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(post.WorkId);
+            if (fast)
+                using (var flag = new FileStream(path + ".single-call", FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                    flag.Flush(true);
+        }
+
+        internal static void EnsureFastIndex(string data, GroupPost post)
+        {
+            var path = IndexPath(data, post.Id);
+            if (!File.Exists(path))
+            {
+                WriteIndex(data, post, fast: true);
+                return;
+            }
+            if (File.ReadAllText(path, Encoding.UTF8) != post.WorkId)
+                throw new InvalidDataException("唤醒索引归属于其他工作。");
+            if (!File.Exists(path + ".single-call"))
+                using (var flag = new FileStream(path + ".single-call", FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                    flag.Flush(true);
+        }
+        internal static GroupPost ReadIndexedPost(string data, string id, bool fast = false)
+        {
+            var path = IndexPath(data, id);
+            if (fast && !File.Exists(path + ".single-call"))
+                throw new InvalidDataException("原帖没有有效的单次投递记录。");
+            var workId = File.ReadAllText(path, Encoding.UTF8);
+            if (!Regex.IsMatch(workId ?? "", @"\A[a-zA-Z0-9_-]{1,128}\z"))
+                throw new InvalidDataException("唤醒任务编号无效。");
+            var post = new WorkGroupLedger(data).ReadPost(workId, id);
+            var dot = System.Linq.Enumerable.Single(post.Deliveries, d => d.Member == "Dot");
+            RequireWakePost(post, dot);
+            return post;
+        }
+
+        internal static object Resolve(string data, string id)
+        {
+            var post = ReadIndexedPost(data, id);
+            var dot = System.Linq.Enumerable.Single(post.Deliveries, d => d.Member == "Dot");
+            string args = post.WorkId + " " + post.Id;
+            return new { post.Id, post.WorkId, post.DotWakeMode, Ticket = dot.Ticket,
+                Claim = "--dot-group-claim " + args,
+                Finish = "--dot-group-finish " + args + " <UTF8结果文件> [交付文件...]",
+                Verify = "--conversation-group-post " + args };
+        }
+
+        private static void RequireWakePost(GroupPost post, GroupDelivery dot)
+        {
+            if (post == null || !WakeModeMatches(post) || String.IsNullOrEmpty(post.WorkId) || dot == null ||
+                dot.Member != "Dot" || dot.Target != "task-dot:" + post.WorkId ||
+                dot.Ticket != WorkGroupLedger.QueueKey(post, dot) || dot.State != "已登记")
+                throw new InvalidDataException("只可唤醒已登记且已获授权的本任务 Dot 原单。");
+        }
+
+        private static bool WakeModeMatches(GroupPost post)
+        {
+            return post.DotWakeMode == Mode || (post.DotWakeMode == PilotMode && post.WorkId == WorkId &&
+                !String.IsNullOrEmpty(post.LoopRootPostId)) || (post.DotWakeMode == LoopMode &&
+                post.WorkId == WorkId && !String.IsNullOrEmpty(post.LoopRootPostId) &&
+                !String.IsNullOrEmpty(post.LoopDotGrantId));
+        }
+
+        // The private installation's Slack relay is not part of the portable distribution.
+        internal static string CreateNotice(GroupPost post, GroupDelivery dot)
+        {
+            throw new InvalidOperationException("公开版未配置专用中继。请使用本机队列。");
+        }
+
+        internal static string CreateFastNotice(GroupPost post, GroupDelivery dot, bool? useStagedCandidate = null)
+        {
+            return CreateNotice(post, dot);
+        }
+
+        internal sealed class WakeGate
+        {
+            public string Id { get; set; }
+            public string WorkId { get; set; }
+            public string Ticket { get; set; }
+            public long Since { get; set; }
+            public bool AttemptReserved { get; set; }
+            public bool Acquired { get; set; }
+            public string WakeStatus { get; set; }
+        }
+
+        internal static WakeGate RelayGate(WorkStore store, string id, bool arm)
+        {
+            var data = store.DirectoryPath;
+            if (!Enabled(data)) throw new InvalidDataException("工作台唤醒开关已关闭。");
+            var post = ReadIndexedPost(data, id, true);
+            var row = System.Linq.Enumerable.Single(post.Deliveries, d => d.Member == "Dot");
+            if (post.DotWakeMode == LoopMode)
+                new UiReviewLoop(store).VerifyDotAuthorization(store, post.WorkId, post.Id);
+            var pilot = post.DotWakeMode == PilotMode ? new UiCoordinationPilot(store) : null;
+            if (pilot != null) pilot.WithDotChild(post, () => true);
+            var dispatch = new DispatchQueue(store);
+            var created = DateTimeOffset.Parse(post.CreatedAt, CultureInfo.InvariantCulture);
+            long since = (long)Math.Floor((created.UtcDateTime - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds) - 60;
+            string attempt = Path.Combine(data, "dot-codex-wake-attempts-v1", id + ".ref");
+            Func<string> status = () => {
+                var ticket = dispatch.DotTask(post.WorkId, row.Ticket);
+                if (!DispatchQueue.IsTaskGroupDotRelay(ticket))
+                    throw new InvalidDataException("此原帖未登记有效的 Dot 工单。");
+                if (ticket.State == "完成") return "dot_already_completed";
+                if (ticket.State == "处理中") return "dot_already_claimed";
+                return ticket.State == DispatchQueue.Pending && PendingInbox.CanDispatch(PendingInbox.Read(data), ticket)
+                    ? "ready" : "dot_not_pending";
+            };
+            var gate = new WakeGate {
+                Id = id, WorkId = post.WorkId, Ticket = row.Ticket, Since = since,
+                AttemptReserved = File.Exists(attempt), WakeStatus = status()
+            };
+            if (!arm || gate.WakeStatus != "ready") return gate;
+            try
+            {
+                Func<bool> reserve = () => dispatch.ReserveTaskGroupDotWake(post.WorkId, row.Ticket, attempt);
+                gate.Acquired = pilot != null ? pilot.WithDotChild(post, reserve) :
+                    String.IsNullOrEmpty(post.LoopRootPostId) ? reserve() :
+                    new UiReviewLoop(store).ReserveWakeForActiveStep(store, post, reserve);
+            }
+            catch (InvalidDataException)
+            {
+                gate.WakeStatus = status();
+                if (gate.WakeStatus == "ready") throw;
+            }
+            gate.AttemptReserved = File.Exists(attempt);
+            return gate;
+        }
+    }
+
+    internal static class CodexDotWakeDelivery
+    {
+        internal static bool Send(WorkStore store, GroupPost post, GroupDelivery dot, out string detail)
+        {
+            var route = new Coordination(store).CodexRouteFor(CodexDotWake.WorkId);
+            if (route == null || !CodexDotWake.Supports(CodexDotWake.WorkId, "codex://threads/" + route.ThreadId))
+                throw new InvalidDataException("绑定的 Codex 对话已改变。");
+            var relay = new CodexDesktopRelay(store);
+            var entry = relay.StageDotWake(post);
+            relay.AdvanceProgramWake(entry.Ticket, guide: true);
+            detail = CodexDesktopRelay.DotWakeDetail(store.DirectoryPath, post, dot);
+            return true;
+        }
+    }
+
+    internal static class UiReviewLoopWake
+    {
+        internal static bool TryWake(WorkStore store, string workId, string postId)
+        {
+            return false;
+        }
+    }
+
     internal interface IDotWakeNotifier { void Notify(string localMessageId); }
 
     internal sealed class SlackDotWakeNotifier : IDotWakeNotifier

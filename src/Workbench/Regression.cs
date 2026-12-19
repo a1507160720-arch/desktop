@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -97,6 +98,185 @@ namespace DailyWorkDesk
             router.ClaimDotTask(work,first.Id,key);
             Assert(router.FinishTaskGroupDotSilently(work,first.Id,key).State=="完成","silent finish works for the new envelope");
             Console.WriteLine("PASS: default, persisted edit, snapshot retry, explicit empty, legacy, ordinary Dot and silent finish");
+            return 0;
+        }
+
+        private static int RunCodexGroupReceiptRegression()
+        {
+            var path = Path.Combine(Root, "codex-group-receipt-" + Guid.NewGuid().ToString("N"));
+            var store = new WorkStore(path, demo: true);
+            store.ImportEvent(Sample(0), null);
+            var work = store.Read(WorkStore.Now.Date).Work.First().WorkId;
+            var ledger = new WorkGroupLedger(path);
+            var codexId = Guid.NewGuid().ToString("D");
+            var codexUrl = "codex://threads/" + codexId;
+            using (var services = new AppServices(store, startPolling: false))
+            {
+                var router = services.Dispatch;
+                var coordination = new Coordination(store);
+                File.WriteAllText(Path.Combine(path, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                    ThreadId = Guid.NewGuid().ToString("D"), ThreadTitle = "Synthetic default", CodexExe = Path.Combine(path, "codex.exe")
+                }));
+                coordination.SetCodexBinding(work, codexId, "Synthetic bound Codex");
+                var groupCodex = WorkGroupLedger.Create(work, "Synthetic coordination-only question", new[] { "Codex" }, m => codexUrl);
+                var codexTicket = coordination.RegisterSharedAssistant(work, "Synthetic Codex", groupCodex.Body, null, null, codexUrl);
+                groupCodex.Deliveries.Single().Ticket = codexTicket.Id;
+                ledger.Save(groupCodex);
+                Assert(router.Read().All(q => q.Id != codexTicket.Id), "Codex group ticket only exists in coordination");
+                Func<string> codexSnapshot = () => Json.Serialize(ledger.Snapshot(work, groupCodex.Id,
+                    w => services.Conversation.Timeline(w, false),
+                    id => WorkGroupLedger.ReadScopedTickets(work, new[] { id }, router, coordination).SingleOrDefault()));
+                Assert(codexSnapshot().Contains(Coordination.Pending), "group shows actual pending coordination state");
+                // Seed a synthetic queue receipt in the isolated fixture; never launch Codex.
+                var trail = new WorkStore(Path.Combine(path, "coordination"),
+                    new[] { Coordination.Pending, Coordination.Queued, Coordination.Accepted, Coordination.Resolved }, 4000);
+                var queued = codexTicket.Latest;
+                queued.EventId = codexTicket.Id + "-synthetic-queued";
+                queued.Status = Coordination.Queued;
+                queued.Note = "Synthetic queue receipt";
+                trail.ImportEvent(queued, null);
+                Assert(!WorkGroupLedger.ReadScopedTickets(work, new[] { codexTicket.Id }, router, coordination).Single().Delivered,
+                    "native queue acceptance is not yet provider delivery");
+                coordination.Acknowledge(codexTicket.Id, Coordination.Accepted, "Synthetic acknowledgment");
+                coordination.Acknowledge(codexTicket.Id, Coordination.Resolved, "Synthetic exact Codex reply");
+                Assert(codexSnapshot().Contains(Coordination.Resolved) &&
+                    codexSnapshot().Contains("Synthetic exact Codex reply"), "group reads the exact coordination reply without resending");
+                Assert(WorkGroupLedger.ReadScopedTickets("other-work", new[] { codexTicket.Id }, router, coordination).Count == 0,
+                    "group ticket cannot cross task boundaries");
+                groupCodex.Deliveries.Single().Target = "codex://threads/" + Guid.NewGuid().ToString("D");
+                ledger.Save(groupCodex);
+                Assert(codexSnapshot().Contains("回执身份不符") && !codexSnapshot().Contains("Synthetic exact Codex reply"),
+                    "group does not render Codex reply for a mismatched bound thread");
+            }
+            Console.WriteLine("PASS: Codex coordination-only post matches exact existing result, cannot cross work or thread, and queue alone is not delivery");
+            return 0;
+        }
+
+
+
+        private static int SeedFastWakeCli()
+        {
+            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "demo-data");
+            if (Directory.Exists(path)) throw new IOException("Use a fresh isolated candidate directory");
+            var store = new WorkStore(path, demo: true);
+            store.ImportEvent(Sample(0), null);
+            var work = store.Read(WorkStore.Now.Date).Work.Single().WorkId;
+            var post = WorkGroupLedger.Create(work, "Dot：只回复快速验收", new[] { "Dot" }, _ => "task-dot:" + work);
+            var row = post.Deliveries.Single();
+            row.Ticket = WorkGroupLedger.QueueKey(post, row);
+            new DispatchQueue(store).PublishTaskGroupDot(post, row, post.Body, null);
+            row.State = "已登记";
+            post.DotWakeMode = CodexDotWake.Mode;
+            new WorkGroupLedger(path).Save(post);
+            CodexDotWake.WriteIndex(path, post);
+            Console.WriteLine(Json.Serialize(new { post.Id, post.WorkId, row.Ticket }));
+            return 0;
+        }
+
+        private static void RunGroupDotReceiptRecovery()
+        {
+            var path = Path.Combine(Root, "group-dot-receipt-" + Guid.NewGuid().ToString("N"));
+            var store = new WorkStore(path, demo: true);
+            store.ImportEvent(Sample(0), null);
+            var work = store.Read(WorkStore.Now.Date).Work.Single().WorkId;
+            var ledger = new WorkGroupLedger(path);
+            var queue = new DispatchQueue(store);
+            Func<string, GroupPost> add = body => {
+                var post = WorkGroupLedger.Create(work, body, new[] { "Dot" }, m => "task-dot:" + work);
+                var row = post.Deliveries.Single();
+                row.Ticket = WorkGroupLedger.QueueKey(post, row);
+                queue.PublishTaskGroupDot(post, row, body, null);
+                row.State = "已登记";
+                post.DotWakeMode = CodexDotWake.Mode;
+                ledger.Save(post);
+                return post;
+            };
+            var newPost = add("可恢复的群聊收件回执");
+            queue.ClaimGroupDotTask(work, newPost.Id);
+            var freshRunner = new DispatchQueue(new WorkStore(path, demo: true));
+            Assert(freshRunner.FinishGroupDotTask(work, newPost.Id, "新回执", new string[0]).State == "完成",
+                "a separate caller can finish a persisted group claim");
+            freshRunner.FinishGroupDotTask(work, newPost.Id, "新回执", new string[0]);
+            var compatibility = add("兼容旧命令领取");
+            queue.ClaimDotTask(work, compatibility.Deliveries.Single().Ticket, Guid.NewGuid().ToString("D"));
+            Assert(freshRunner.FinishGroupDotTask(work, compatibility.Id, "兼容回执", new string[0]).State == "完成",
+                "legacy group claim also persists its token for a separate caller");
+            var oldPost = add("旧领取凭证恢复");
+            var oldTicket = oldPost.Deliveries.Single().Ticket;
+            var oldToken = Guid.NewGuid().ToString("N");
+            queue.ClaimDotTask(work, oldTicket, oldToken);
+            File.Delete(Path.Combine(path, "dot-group-claims-v1", oldTicket + ".dat"));
+            var claimEvent = "dot-claim-" + DispatchQueue.DotHash(oldTicket + "|" + oldToken);
+            var staleRejected = false;
+            try { queue.RecoverGroupDotClaim(work, oldPost.Id, "dot-claim-" + new string('0', 64)); }
+            catch (InvalidDataException) { staleRejected = true; }
+            Assert(staleRejected, "stale recovery cannot supersede a valid claim");
+            queue.RecoverGroupDotClaim(work, oldPost.Id, claimEvent);
+            var oldRejected = false;
+            try { queue.FinishDotTask(work, oldTicket, oldToken, "过期领取", null); }
+            catch (InvalidDataException) { oldRejected = true; }
+            Assert(oldRejected, "previous claim cannot write after recovery");
+            Assert(freshRunner.FinishGroupDotTask(work, oldPost.Id, "恢复回执", new string[0]).State == "完成",
+                "recovery completes the original ticket");
+            var replies = new SharedConversation(store, new Coordination(store), queue).Timeline(work, saveReplyFiles: false);
+            foreach (var post in new[] { newPost, compatibility, oldPost })
+            {
+                var row = post.Deliveries.Single();
+                Assert(replies.Count(r => WorkGroupLedger.Belongs(row, r)) == 1,
+                    "exactly one reply is linked to each original post");
+            }
+
+            var fast = add("只在当前原帖回复");
+            CodexDotWake.WriteIndex(path, fast);
+            var input = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(queue.ReadWakeInput(fast.Id)));
+            Assert((string)input["UserBody"] == fast.Body && (int)input["TaskGroupRelayVersion"] == 2,
+                "fast wake input is scoped to the indexed v2 post");
+            try { queue.CompleteWakeText(fast.Id, "不同原帖", "不应写入"); Assert(false, "changed source accepted"); }
+            catch (InvalidDataException) { }
+            Assert(queue.DotTask(work, fast.Deliveries.Single().Ticket).State == "待转交", "input mismatch never claims");
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var fastResult = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(queue.CompleteWakeText(fast.Id, fast.Body, "快速回执")));
+            timer.Stop();
+            Assert((bool)fastResult["Verified"] && (bool)fastResult["Claimed"], "fast receipt is verified");
+            var replay = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(queue.CompleteWakeText(fast.Id, fast.Body, "重复回执")));
+            Assert(!(bool)replay["Claimed"] && !(bool)replay["Verified"], "repeated event does not claim or write");
+            var silent = add("仅供参考");
+            CodexDotWake.WriteIndex(path, silent);
+            var quiet = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(queue.CompleteWakeText(silent.Id, silent.Body, null)));
+            Assert((bool)quiet["Verified"] && (bool)quiet["Claimed"], "silent opt-out verified");
+            var taken = add("另一路已经领取");
+            CodexDotWake.WriteIndex(path, taken);
+            queue.ClaimDotTask(work, taken.Deliveries.Single().Ticket, Guid.NewGuid().ToString("N"));
+            var busy = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(queue.CompleteWakeText(taken.Id, taken.Body, "不得抢占")));
+            Assert(!(bool)busy["Claimed"] && (string)busy["State"] == "处理中", "regular queue claim is not overridden");
+            var view = new SharedConversation(store, new Coordination(store), queue).Timeline(work, saveReplyFiles: false);
+            Assert(view.Count(m => WorkGroupLedger.Belongs(fast.Deliveries.Single(),m)) == 1 &&
+                !view.Any(m => WorkGroupLedger.Belongs(silent.Deliveries.Single(),m)) &&
+                !view.Any(m => WorkGroupLedger.Belongs(taken.Deliveries.Single(),m)),
+                "only the indexed original post gets one receipt");
+            Console.WriteLine("PASS Fast Dot: v2 source, exact original, duplicate, silent, and existing claim; local ms=" + timer.ElapsedMilliseconds);
+            Console.WriteLine("PASS: persisted Dot claim, scoped old-claim recovery, and exact original-post receipt");
+        }
+
+        private static int RunTaskGroupPickerRefreshRegression()
+        {
+            var original = Sample(0);
+            original.Title = "Example";
+            var added = Sample(1);
+            added.Title = "C";
+            var rows = new ObservableCollection<TaskGroupUnreadPickerRow>();
+            TaskGroupUnreadPickerRow.RefreshRows(rows, new[] { original });
+            var selected = rows.Single();
+            selected.Update(3);
+            var picker = new ComboBox { ItemsSource = rows, SelectedItem = selected };
+            int selectionChanges = 0;
+            picker.SelectionChanged += delegate { selectionChanges++; };
+            TaskGroupUnreadPickerRow.RefreshRows(rows, new[] { original, added });
+            Assert(picker.Items.OfType<TaskGroupUnreadPickerRow>().Select(row => row.Name).SequenceEqual(new[] { "C", "Example" }),
+                "a new task appears in the existing picker");
+            Assert(Object.ReferenceEquals(picker.SelectedItem, selected) && selectionChanges == 0 &&
+                selected.CountLabel == "3 未读", "refresh preserves the selected group, its draft handler and unread count");
+            Console.WriteLine("PASS: T3code task picker refresh");
             return 0;
         }
 
@@ -281,57 +461,30 @@ namespace DailyWorkDesk
                 rejected=false;
                 try { preview("unrelated-work",answer.Id); } catch(InvalidDataException){ rejected=true; }
                 Assert(rejected && router.Read().Count==before,"cross-task preview refused and nothing sent");
+                if(Application.Current==null)new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
                 var window=new MainWindow(services);
                 var field=typeof(MainWindow).GetField("_taskGroupNav",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
                 var button=(Button)field.GetValue(window);
-                Assert(AutomationProperties.GetName(button)=="T3code 任务群聊","sidebar entry exists");
+                Assert(button.Tag.Equals(true) && AutomationProperties.GetName(button)=="T3code 任务群聊","T3code is selected at startup");
                 button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert(button.Tag.Equals(true),"sidebar entry opens group view");
                 var gf=typeof(MainWindow).GetField("_taskGroup",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
                 Func<DependencyObject,IEnumerable<DependencyObject>> find=null;
                 find=x=>new[]{x}.Concat(LogicalTreeHelper.GetChildren(x).OfType<DependencyObject>().SelectMany(c=>find(c)));
                 var root=(DependencyObject)gf.GetValue(window);
-                var picker=find(root).OfType<ComboBox>().Single(x=>AutomationProperties.GetName(x)=="群聊任务");
+                var picker=find(root).OfType<ListBox>().Single(x=>AutomationProperties.GetName(x)=="群聊任务");
                 var composer=find(root).OfType<TextBox>().Single(x=>AutomationProperties.GetName(x)=="群聊消息正文");
-                picker.SelectedItem=picker.Items.OfType<WorkEvent>().Single(w=>w.WorkId==work);
+                picker.SelectedItem=picker.Items.OfType<TaskGroupUnreadPickerRow>().Single(w=>w.WorkId==work);
                 composer.Text="Keep this draft.";
-                var chip=find(root).OfType<CheckBox>().Single(x=>(x.Tag as string)=="DeepSeek");
-                chip.IsChecked=true;
+                Assert((string)picker.SelectedValue==work && composer.Text=="Keep this draft.","selected group and draft");
                 Assert(find(root).OfType<Button>().Any(x=>AutomationProperties.GetName(x)=="添加文件或图片") &&
-                    find(root).OfType<Button>().Any(x=>AutomationProperties.GetName(x)=="粘贴截图"),"shared composer exposes the same attachment controls");
-                Assert(((StackPanel)chip.Content).Children.OfType<Canvas>().Any(),"selected provider reuses its graphical icon");
+                    find(root).OfType<Button>().Any(x=>AutomationProperties.GetName(x)=="粘贴截图"),"attachment controls");
                 Assert(MainWindow.IsComposerSendShortcut(Key.Enter,ModifierKeys.None,true) &&
                     !MainWindow.IsComposerSendShortcut(Key.Enter,ModifierKeys.Shift,true),"Enter sends; Shift+Enter remains for newline");
-                var scroll=find(root).OfType<ScrollViewer>().Single(x=>AutomationProperties.GetName(x)=="任务群聊历史");
-                var feed=(StackPanel)scroll.Content;
-                var candidates=find(feed).OfType<Button>().ToArray();
-                var cite=candidates.FirstOrDefault(x=>(x.Content as string)=="引用到草稿");
-                Assert(cite!=null,"quote action present; selected="+picker.SelectedValue+" buttons="+String.Join("|",feed.Children.OfType<TextBlock>().Select(x=>x.Text))+" all="+String.Join("|",find(root).OfType<TextBlock>().Select(x=>x.Text))+" wb="+router.Read().Single(x=>x.Id==handoff.Ticket).State);
-                cite.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                var shown=find(root).OfType<Expander>().Single(x=>(x.Header as string)=="WorkBuddy 引用 · 将随消息发送");
-                Assert(shown.Visibility==Visibility.Visible && composer.Text=="Keep this draft." &&
-                    chip.IsChecked==false && router.Read().Count==before,"quote preview does not change draft, inherit recipients, or enqueue");
-                if (Environment.GetEnvironmentVariable("DWD_T3_RENDER_FIXTURE")=="1")
-                {
-                    var surface=(FrameworkElement)root;
-                    var folder=Path.GetDirectoryName(typeof(Regression).Assembly.Location);
-                    foreach (var width in new[]{1152,720})
-                    {
-                        var size=new Size(width,720);
-                        surface.Measure(size);
-                        surface.Arrange(new Rect(size));
-                        surface.UpdateLayout();
-                        Assert(composer.ActualWidth>200 && scroll.ActualHeight>100,"layout usable at width "+width);
-                        var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap(width,720,96,96,PixelFormats.Pbgra32);
-                        bitmap.Render(surface);
-                        var encoder=new System.Windows.Media.Imaging.PngBitmapEncoder();
-                        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-                        using(var output=File.Create(Path.Combine(folder,"T3Group-Fixture-"+width+".png"))) encoder.Save(output);
-                    }
-                }
-                var remove=find(root).OfType<Button>().Single(x=>(x.Content as string)=="去掉引用");
-                remove.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Assert(shown.Visibility==Visibility.Collapsed,"quote removed");
+                // A demo group has no live recipients. Exercise production card and quote controls in isolation.
+                window.CheckReplyCards(work,path,Assert);
+                window.CheckMonitorCards(work,path,Assert);
+                Assert(composer.Text=="Keep this draft." && router.Read().Count==before,"quote preview cannot enqueue or overwrite a draft");
                 var operatorPost = WorkGroupLedger.Create(work,"第二轮：核对同一任务的回执。",new[]{"Dot"},m=>"task-dot:"+work);
                 var operatorRoute = operatorPost.Deliveries.Single();
                 operatorRoute.Ticket = WorkGroupLedger.QueueKey(operatorPost,operatorRoute);
@@ -347,10 +500,8 @@ namespace DailyWorkDesk
                 var operatorClaim=Guid.NewGuid().ToString("D");
                 router.ClaimDotTask(work,operatorTicket,operatorClaim);
                 router.FinishDotTask(work,operatorTicket,operatorClaim,"本地收件回执：第二轮测试。",null);
-                picker.SelectedItem=null;
-                picker.SelectedItem=picker.Items.OfType<WorkEvent>().Single(w=>w.WorkId==work);
-                Assert(find(feed).OfType<TextBlock>().Count(x=>x.Text == "本地收件回执：第二轮测试。 …")==1,
-                    "a native local receipt appears exactly once in the task-group feed");
+                Assert(services.Conversation.Timeline(work,false).Count(r=>r.Id=="result-"+operatorTicket &&
+                    r.Text.Contains("本地收件回执：第二轮测试。"))==1,"one local receipt in the selected group");
                 // Exercise the actual group adapter without starting a worker or accessing a browser.
                 const string testGemini = "https://gemini.google.com/app/0123456789abcdef";
                 coordination.SetWorkContact(work, "Gemini", testGemini);
@@ -546,13 +697,272 @@ namespace DailyWorkDesk
             Console.WriteLine("WorkBuddy readiness PASS: fresh busy / stale review / exact terminal / new turn / wrong turn / old terminal / idle.");
         }
 
+        private static int RunKnowledgeDraftClick()
+        {
+            var data=Path.Combine(Root,"kb-click-"+Guid.NewGuid().ToString("N"),"data");
+            var store=new WorkStore(data);
+            store.ImportEvent(Sample(0),null);
+            store.ImportEvent(Sample(1),null);
+            var work=store.Read(WorkStore.Now.Date).Work.First().WorkId;
+            var original=Environment.GetEnvironmentVariable("DWD_KB_MIGRATION_TEST_FILE");
+            if(!String.IsNullOrEmpty(original)){
+                var separate=Path.Combine(data,"migration-check");
+                var migrator=new TaskKnowledge(separate);
+                migrator.Import(work,original,"-");
+                string legacyVersion;var legacy=migrator.Edit(work,out legacyVersion);
+                var migrated=migrator.KnowledgeFiles(work);
+                string fileVersion;var projected=migrator.Edit(work,out fileVersion);
+                Assert(legacy.Facts.Count==21 && projected.Facts.Count==21 &&
+                    legacy.Facts.All(p=>projected.Facts.ContainsKey(p.Key)&&projected.Facts[p.Key]==p.Value),"all 21 existing terms must keep exact definitions");
+                var glossary=migrated.Single(p=>p.Name==TaskKnowledge.TermsName);
+                var cards=TaskKnowledge.ReadTerms(migrator.ReadKnowledgeFile(work,glossary));
+                Assert(cards.Count(t=>!String.IsNullOrWhiteSpace(t.Old))==21 && legacy.Documents.Any(d=>d.Text==migrator.ReadKnowledgeFile(work,glossary)),"the original reference becomes the exact canonical file");
+                Console.WriteLine("PASS: all 21 terms preserved; "+cards.Count(t=>!String.IsNullOrWhiteSpace(t.Old))+" cards have original old names");
+            }
+            var kb=new TaskKnowledge(data);kb.Save(work,new TaskKnowledge.Snapshot {
+                SchemaVersion=1, Facts=new Dictionary<string,string>{{"术语","实体跨度"}},
+                Rules=new TaskKnowledge.Rule[0], Documents=new[]{new TaskKnowledge.Document{Id="demo",Title="参考材料",Text="只用于隔离测试"}}
+            },"-");
+            var terms=kb.KnowledgeFiles(work).Single(x=>x.Name==TaskKnowledge.TermsName);
+            var pre=kb.ReadKnowledgeFile(work,terms);
+            Assert(pre.Contains("实体跨度"),"legacy glossary migrates to real Markdown");
+            var a1=kb.PinKnowledgeAttachment(work,terms);
+            var v2=kb.SaveKnowledgeFile(work,terms.Name,pre.Replace("实体跨度","严格跨度"),terms.Version);
+            Assert(v2.Version==2 && File.ReadAllText(a1.SourcePath).Contains("实体跨度"),"old draft bytes remain unchanged");
+            var imported=kb.SaveKnowledgeFile(work,"指标口径表.csv","指标,口径\nF1,\"严格,匹配\"\n",0);
+            Assert(TaskKnowledge.CsvRows(kb.ReadKnowledgeFile(work,imported))[1][1]=="严格,匹配","quoted CSV round trip");
+            Assert(kb.KnowledgeVersions(work,v2).Select(v=>v.Version).SequenceEqual(new[]{2,1}),"independent file history available");
+            string id;var before=kb.Edit(work,out id);
+            Assert(before.Facts["术语"]=="严格跨度","reader projects same current Markdown");
+            var path=kb.OpenKnowledgeWorkingCopy(work,v2);
+            File.WriteAllText(path,kb.ReadKnowledgeFile(work,v2).Replace("严格跨度","精确跨度"),new System.Text.UTF8Encoding(false));
+            var tracked=kb.KnowledgeWorkingCopies(work).Single();
+            var v3=kb.SaveKnowledgeFile(work,tracked.Item1.Name,File.ReadAllText(tracked.Item2),tracked.Item1.Version);
+            kb.AdvanceKnowledgeWorkingCopy(work,v3);
+            Assert(kb.Edit(work,out id).Facts["术语"]=="精确跨度" && v3.Version==3 && before.Facts["术语"]=="严格跨度","local editor update reaches validator");
+            var rules=kb.SaveKnowledgeFile(work,TaskKnowledge.RulesName,"| 停用词 | 改为 |\n| --- | --- |\n| 旧词 | 新词 |\n",0);
+            bool ok;kb.Lint(work,a1.SourcePath,null,out ok);Assert(ok,"unrelated old attachment unchanged");
+            var target=Path.Combine(data,"lint.txt");File.WriteAllText(target,"旧词");
+            kb.Lint(work,target,null,out ok);Assert(!ok,"published rules drive lint");
+            bool cross=false;try{kb.PinKnowledgeAttachment("unrelated-test-work",v3);}catch(IOException){cross=true;}
+            Assert(cross,"attachment cannot cross work scopes");
+            using(var services=new AppServices(store,startPolling:false))
+            {
+                if(Application.Current==null) new Application { ShutdownMode=ShutdownMode.OnExplicitShutdown };
+                var window=new MainWindow(services) { ShowActivated=false, ShowInTaskbar=false, Left=-20000 };
+                var flags=BindingFlags.Instance|BindingFlags.NonPublic;
+                System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(window.Dispatcher));
+                window.Show();
+                try {
+                    ((Button)typeof(MainWindow).GetField("_taskGroupNav",flags).GetValue(window)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    ((Action<string>)typeof(MainWindow).GetField("_selectTaskGroup",flags).GetValue(window))(work);
+                    var root=(DependencyObject)typeof(MainWindow).GetField("_taskGroup",flags).GetValue(window);
+                    Func<DependencyObject,IEnumerable<DependencyObject>> find=null;
+                    find=x=>new[]{x}.Concat(LogicalTreeHelper.GetChildren(x).OfType<DependencyObject>().SelectMany(c=>find(c)));
+                    var manage=find(root).OfType<Button>().Single(x=>(x.Content as string)=="管理知识库");
+                    var text=find(root).OfType<TextBox>().Single(x=>AutomationProperties.GetName(x)=="群聊消息正文");
+                    var chip=find(root).OfType<CheckBox>().Single(x=>(x.Tag as string)=="DeepSeek");
+                    text.Text="保留草稿"; chip.IsChecked=true;
+                    var previous=services.Dispatch.Read().Count;
+                    Exception failure=null;
+                    window.Dispatcher.BeginInvoke(new Action(()=>{
+                        var dialog=window.OwnedWindows.Cast<Window>().SingleOrDefault();
+                        try {
+                            Assert(dialog != null,"knowledge dialog visible");
+                            find(dialog).OfType<Button>().Single(x=>AutomationProperties.GetName(x).StartsWith("知识文件 "+terms.Name+" v")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            dialog.UpdateLayout();
+                            var surface=(FrameworkElement)dialog.Content;
+                            var bmp=new System.Windows.Media.Imaging.RenderTargetBitmap((int)surface.ActualWidth,(int)surface.ActualHeight,96,96,PixelFormats.Pbgra32);
+                            bmp.Render(surface);var png=new System.Windows.Media.Imaging.PngBitmapEncoder();
+                            png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
+                            using(var pic=File.Create(Path.Combine(Root,"知识库_新版实机预览.png")))png.Save(pic);
+                            Assert(window.IsEnabled && !find(dialog).OfType<Button>().Any(x=>Equals(x.Content,"附到草稿")) &&
+                                find(dialog).OfType<Button>().Any(x=>AutomationProperties.GetHelpText(x).Contains("拖到本群输入框")),"modeless drag targets");
+                        } catch(Exception e) { failure=e; }
+                        finally { if(dialog!=null && dialog.IsVisible)dialog.Close(); }
+                    }),System.Windows.Threading.DispatcherPriority.Background);
+                    manage.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>{}));
+                    if(failure!=null)throw failure;
+                    Assert(text.Text=="保留草稿" && chip.IsChecked==true && services.Dispatch.Read().Count==previous,"attach keeps draft and recipients and does not enqueue");
+                    var pick=typeof(MainWindow).GetMethod("PickKnowledgeRecipients",flags);
+                    Exception pickError=null;
+                    window.Dispatcher.BeginInvoke(new Action(()=>{
+                        var d=window.OwnedWindows.Cast<Window>().SingleOrDefault();
+                        try{
+                            var picks=find(d).OfType<CheckBox>().ToArray();
+                            Assert(picks.All(x=>x.IsChecked!=true),"no recipient is preselected");
+                            picks.Single(x=>(x.Content as string)=="全员（已绑定成员）").IsChecked=true;
+                            Assert(!picks.Any(x=>(string)x.Tag=="Dot" || (string)x.Tag=="Codex") &&
+                                picks.Single(x=>(string)x.Tag=="Gemini").IsChecked==true,"only selectable, available members");
+                            picks.Single(x=>(string)x.Tag=="Gemini").IsChecked=false;
+                            find(d).OfType<Button>().Single(x=>(x.Content as string)=="仅发送给 Dot 管理员").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        }catch(Exception ex){pickError=ex;if(d!=null && d.IsVisible)d.Close();}
+                    }),System.Windows.Threading.DispatcherPriority.Background);
+                    var availableMembers=new[]{"Dot","Gemini","Codex"}.Select(m=>new TaskGroupMember {
+                        Name=m,Provider=m,Key=m,Available=m!="Codex"}).ToList();
+                    var choices=(string[])pick.Invoke(window,new object[]{window,terms.Name,terms.Version,availableMembers});
+                    if(pickError!=null)throw pickError;
+                    var selected=TaskGroupAudience.Recipients(availableMembers,choices);
+                    Assert(selected.SequenceEqual(new[]{"Dot"}),"explicit admin-only action includes one Dot");
+                    var ledger=new WorkGroupLedger(data);
+                    var post=WorkGroupLedger.Create(work,"知识库文件："+terms.Name+"（v1）",selected,k=>"task-dot:"+work);
+                    post.KnowledgeFileId=terms.Id;post.KnowledgeVersion=terms.Version;
+                    var register=typeof(MainWindow).GetMethod("RegisterGroupPost",flags);
+                    register.Invoke(window,new object[]{ledger,post,new[]{a1}});
+                    var ticket=services.Dispatch.Read().Single(x=>x.Id==post.Deliveries[0].Ticket);
+                    var attachment=ticket.Attachments.Single();
+                    var archived=Path.Combine(data,"requests","attachments",attachment.StorageKey.Replace('/',Path.DirectorySeparatorChar));
+                    Assert(services.Dispatch.Read().Count==previous+1 && ticket.Destination=="Dot" &&
+                        File.ReadAllBytes(archived).SequenceEqual(File.ReadAllBytes(a1.SourcePath)) && attachment.Name==terms.Name &&
+                        ledger.Read(work).Single().KnowledgeVersion==1,"one isolated delivery stores exact selected older version and destination");
+                } finally { window.Close(); Application.Current.Shutdown(); }
+            }
+            Console.WriteLine("PASS: file tree, versions, edit sync, CLI projection and native attach button verified");
+            return 0;
+        }
+
         [STAThread]
         internal static int Main(string[] args)
         {
+            if (args.SequenceEqual(new[] { "--group-monitor-regression" })) { try { return RunMonitorContracts(); } catch(Exception error) { Console.Error.WriteLine(error); return 1; } }
+            if (args.Length==3 && args[0]=="--inspect-group-monitor") { try { return InspectGroupMonitor(args[1],args[2]); } catch(Exception error) { Console.Error.WriteLine(error); return 1; } }
+            if (args.Length==3 && args[0]=="--inspect-group-workspace") {
+                try { return MainWindow.InspectGroupWorkspace(args[1],args[2]); }
+                catch (Exception error) { Console.Error.WriteLine(error.GetType().Name); return 1; }
+            }
+            if (args.SequenceEqual(new[] { "--work-bots-regression" })) { try { return RunWorkBots(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--task-group-picker-refresh-regression" })) { try { return RunTaskGroupPickerRefreshRegression(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--gemini-generated-artifact-regression" })) { try { CheckGeminiGeneratedArtifacts(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--workbuddy-queue-regression" })) {
+                try { return WorkBuddyQueueContracts(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            }
+            if (args.Length == 5 && args[0] == "--inspect-workbuddy-native-turns") {
+                try { return InspectNativeTurns(args[1],args[2],Int32.Parse(args[3]),Int32.Parse(args[4])); }
+                catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            }
+            if (args.Length == 3 && args[0] == "--inspect-workbuddy-queue") {
+                try { return InspectWorkBuddyQueue(args[1],args[2]); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            }
             if (args.SequenceEqual(new[] { "--workbuddy-interleaved-regression" })) { try { RunWorkBuddyInterleavedRegression(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
             if (args.SequenceEqual(new[] { "--workbuddy-readiness-regression" })) { try { RunWorkBuddyReadinessRegression(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
             if (args.SequenceEqual(new[] { "--dot-multiple-attachment-regression" })) { try { return RunTaskGroupRegression(true); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--knowledge-library" })) { try { return RunKnowledgeLibrary(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--group-usage" })) { try { return RunGroupUsage(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--group-reply-alerts" })) { try { return CheckGroupReplyAlerts(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.Length == 2 && args[0] == "--inspect-group-reply-alerts") {
+                try { return InspectGroupReplyAlerts(args[1]); }
+                catch (Exception ex) { Console.Error.WriteLine(ex.GetType().Name + " " + ex.StackTrace); return 1; }
+            }
+            if (args.SequenceEqual(new[] { "--reply-cards" })) { try { return RunReplyCards(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--knowledge-draft-click" })) { try { return RunKnowledgeDraftClick(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--deepseek-safe-retry-regression" }))
+            {
+                string folder = Path.Combine(Path.GetTempPath(), "dwd-deepseek-retry-" + Guid.NewGuid().ToString("N"));
+                Assert(ConversationWorker.CanRetryBeforeDeepSeekClick("DWD_NOT_CLICKED"), "pre-click transport loss may retry");
+                Assert(ConversationWorker.CanRetryBeforeDeepSeekClick("DWD_UPLOAD_FAILED"), "explicit upload failure is before click");
+                Assert(ConversationWorker.CanRetryBeforeDeepSeekClick("DWD_UPLOAD_DEADLINE"), "attachment stage deadline is before click");
+                foreach (var code in new[] { null, "DWD_CLICKED", "DWD_CLICK_UNKNOWN", "DWD_EARLIER_CLICK",
+                    "connection-unavailable", "receipt-unconfirmed", "DWD_DRAFT_CHANGED", "DWD_BOUNDARY_CHANGED" })
+                    Assert(!ConversationWorker.CanRetryBeforeDeepSeekClick(code), "never retry without permitted no-click evidence");
+                var settings = ModelSettings.Read(folder);
+                Assert(settings.AutoReconnectDeepSeek && settings.DeepSeekRecoveryLimit == 4 && settings.DeepSeekRecoveryInterval == 3,
+                    "old config is compatible and uses bounded defaults");
+                ModelSettings.Update(folder, m => { m.DeepSeekAutoReconnect = false; m.DeepSeekRecoveryAttempts = 2; m.DeepSeekRecoveryDelayMinutes = 5; });
+                settings = ModelSettings.Read(folder);
+                Assert(!settings.AutoReconnectDeepSeek && settings.DeepSeekRecoveryLimit == 2 && settings.DeepSeekRecoveryInterval == 5 &&
+                    settings.AutoReconnectGemini && settings.GeminiRecoveryLimit == 4, "persisted DeepSeek settings are independent of Gemini");
+                Console.WriteLine("PASS DeepSeek: no-click classification, limits, saved settings, unchanged Gemini");
+                return 0;
+            }
             if (args.SequenceEqual(new[] { "--dot-notice-regression" })) { try { return RunTaskGroupNoticeRegression(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--dot-fast-cli-fixture" })) return SeedFastWakeCli();
+            if (args.SequenceEqual(new[] { "--ui-review-loop-regression" })) { try { RunUiReviewLoop(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--ui-coordination-pilot-regression" })) { try { CheckUiCoordinationPilot(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.Length == 2 && args[0] == "--file-record-pilot-evidence")
+            {
+                try { CheckFileHistory(args[1]); Console.WriteLine("PASS: file record filters, actions, layout and empty state."); return 0; }
+                catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            }
+            if (args.Length == 2 && args[0] == "--ui-coordination-pilot-restart-regression") { try { CheckUiCoordinationPilotRestart(args[1]); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--ui-review-loop-authorization-regression" })) { try { RunUiReviewLoopAuthorization(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--dot-group-receipt-regression" })) { try { RunGroupDotReceiptRecovery(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--codex-dot-wake-regression" }))
+            {
+                try {
+                    var target = "codex://threads/" + CodexDotWake.ThreadId;
+                    if (!CodexDotWake.Supports(CodexDotWake.WorkId, target) ||
+                        CodexDotWake.Supports("other-work", target) ||
+                        CodexDotWake.Supports(CodexDotWake.WorkId, "codex://threads/" + Guid.Empty))
+                        throw new Exception("Wrong scope.");
+                    string root = Path.Combine(Path.GetTempPath(), "dwd-wake-test-" + Guid.NewGuid().ToString("N"));
+                    if (CodexDotWake.Enabled(root)) throw new Exception("Not off by default.");
+                    CodexDotWake.SetEnabled(root,true);
+                    if (!CodexDotWake.Enabled(root)) throw new Exception("Toggle not persisted.");
+                    CodexDotWake.SetEnabled(root,false);
+                    if (CodexDotWake.Enabled(root)) throw new Exception("Toggle off did not persist.");
+                    var post = WorkGroupLedger.Create("second-work", "SECRET-TEST-BODY",
+                        new[] { "Dot" }, m => "task-dot:second-work");
+                    var d = post.Deliveries.Single();
+                    d.Ticket = WorkGroupLedger.QueueKey(post, d); d.State = "已登记";
+                    try { CodexDotWake.CreateNotice(post, d); throw new Exception("Default sent a wake."); }
+                    catch (InvalidDataException) { }
+                    post.DotWakeMode = CodexDotWake.Mode;
+                    var notice = CodexDotWake.CreateNotice(post, d);
+                    if (!notice.Contains("DWD-LINK-1210 " + post.Id + "｜") || notice.Contains(post.Body))
+                        throw new Exception("Wake envelope includes wrong data.");
+                    var ledger = new WorkGroupLedger(root);
+                    ledger.Save(post);
+                    CodexDotWake.WriteIndex(root, post);
+                    var resolved = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(CodexDotWake.Resolve(root,post.Id));
+                    if (!resolved.Contains("second-work") || !resolved.Contains(d.Ticket) || resolved.Contains(post.Body))
+                        throw new Exception("Index resolution wrong.");
+                    CodexDotWake.SetEnabled(root, true);
+                    var fastStore = new WorkStore(root, demo: true);
+                    fastStore.ImportEvent(Sample(0), null);
+                    string fastWork = fastStore.Read(WorkStore.Now.Date).Work.Single().WorkId;
+                    bool rejectedOldIndex = false;
+                    try { CodexDotWake.RelayGate(fastStore, post.Id, false); }
+                    catch (InvalidDataException) { rejectedOldIndex = true; }
+                    Assert(rejectedOldIndex, "older queued notices cannot use the new relay");
+                    var fast = WorkGroupLedger.Create(fastWork, "PRIVATE BODY", new[] { "Dot" }, m => "task-dot:" + fastWork);
+                    fast.DotWakeMode = CodexDotWake.Mode;
+                    var fastRow = fast.Deliveries.Single();
+                    fastRow.Ticket = WorkGroupLedger.QueueKey(fast, fastRow);
+                    fastRow.State = "已登记";
+                    ledger.Save(fast);
+                    CodexDotWake.WriteIndex(root, fast, fast: true);
+                    bool rejectedMissingTicket = false;
+                    try { CodexDotWake.RelayGate(fastStore, fast.Id, false); }
+                    catch (InvalidDataException) { rejectedMissingTicket = true; }
+                    Assert(rejectedMissingTicket, "an index cannot substitute for a real Dot ticket");
+                    new DispatchQueue(fastStore).PublishTaskGroupDot(fast, fastRow, "fixture", null);
+                    var fastNotice = CodexDotWake.CreateFastNotice(fast, fastRow);
+                    Assert(fastNotice.Contains(fast.Id) && fastNotice.Contains("--dot-codex-wake-relay") &&
+                        !fastNotice.Contains(fast.Body), "single call sends only the original post identifier");
+                    var fastResult = Json.Serialize(CodexDotWake.Resolve(root, fast.Id));
+                    Assert(fastResult.Contains(fastRow.Ticket), "new index retains Dot receiver compatibility");
+                    var contenders = Enumerable.Range(0, 4).Select(_ => System.Threading.Tasks.Task.Run(() =>
+                        Json.Serialize(CodexDotWake.RelayGate(fastStore, fast.Id, true)))).ToArray();
+                    System.Threading.Tasks.Task.WaitAll(contenders);
+                    Assert(contenders.Count(task => task.Result.Contains("\"Acquired\":true")) == 1,
+                        "parallel relays reserve exactly one attempt");
+                    Assert(Json.Serialize(CodexDotWake.RelayGate(fastStore, fast.Id, false)).Contains("\"AttemptReserved\":true"),
+                        "a fresh invocation can identify an unresolved prior attempt");
+                    CodexDotWake.SetEnabled(root, false);
+                    bool rejectedDisabled = false;
+                    try { CodexDotWake.RelayGate(fastStore, fast.Id, false); }
+                    catch (InvalidDataException) { rejectedDisabled = true; }
+                    Assert(rejectedDisabled, "turning the switch off prevents pending sends");
+                    d.Ticket = "wrong";
+                    try { CodexDotWake.CreateNotice(post, d); throw new Exception("Mismatched ticket sent a wake."); }
+                    catch (InvalidDataException) { }
+                    Console.WriteLine("PASS: default queue, manual wake, exact binding and ticket, opaque Slack message");
+                    return 0;
+                } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            }
+            if (args.SequenceEqual(new[] { "--codex-group-receipt-regression" })) { try { return RunCodexGroupReceiptRegression(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
+            if (args.SequenceEqual(new[] { "--codex-ticket-desktop-regression" })) { try { CheckCodexTicketDesktopRelay(); return 0; } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
             if (args.SequenceEqual(new[] { "--task-group-regression" })) { try { return RunTaskGroupRegression(); } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; } }
             if (args.SequenceEqual(new[] { "--web-parity-regression" }))
             {
@@ -645,6 +1055,7 @@ namespace DailyWorkDesk
                 CheckComposerFileTransfers();
                 CheckCoordination(store);
                 CheckCodexRouting();
+                CheckCodexTicketDesktopRelay();
                 CheckCodexBridgeApprovalGuidance();
                 CheckDesktopSteerControls();
                 CheckSharedTaskData();
@@ -682,6 +1093,7 @@ namespace DailyWorkDesk
                 CheckWorkBuddyFlagDispatch();
                 CheckWorkBuddyGeminiUpload();
                 CheckRegisteredGeminiZeroTab();
+                CheckGeminiGeneratedArtifacts();
                 CheckFileHistory();
                 Console.WriteLine("PASS: legacy JSONL, six statuses, replay and rollback, HTTPS/local links, queue persistence and receipts, native WPF controls, compound queue filters, short timestamps, sidebar hover and focus, request palettes, pending shortcut, exact-equal timestamps, filtered summary, clear all visible work filters once, stable current-work sorting, discoverable work search shortcut, visual work-card timelines and outcome marks, milestone timeline and storage, docked handoff and persistent attachments, durable as-of work timeline and version notes, categorical status dial");
                 Console.WriteLine("PASS: rounded action, input and filter templates retain the native content host, popup and keyboard focus cues");
@@ -797,6 +1209,82 @@ namespace DailyWorkDesk
             return 0;
         }
 
+        private static void CheckCodexTicketDesktopRelay()
+        {
+            const string defaultThread = "00000000-0000-4000-8000-000000000011";
+            const string original = "22222222-2222-2222-2222-222222222222";
+            string folder = Path.Combine(Root, "codex-ticket-desktop-" + Guid.NewGuid().ToString("N"));
+            var store = new WorkStore(Path.Combine(folder, "data"));
+            store.ImportEvent(Sample(0), null);
+            string exe = Path.Combine(folder, "codex.exe");
+            File.Copy(Assembly.GetExecutingAssembly().Location, exe);
+            var route = new CoordinationRoute {
+                ThreadId = defaultThread, ThreadTitle = "默认对话", CodexExe = exe
+            };
+            File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(route));
+            var coordination = new Coordination(store);
+            coordination.SetCodexBinding("work-0", original, "合成绑定原对话");
+            var ordinary = coordination.RegisterAssistant("work-0", "合成验收", "合成正文", null);
+            var bound = coordination.CodexRouteFor("work-0");
+            var receiver = new CodexDotDesktopWorker.Receiver { ThreadId = defaultThread, Title = "独立唤醒" };
+            Assert(DotWakeExecutionRoute.Select(bound, receiver, "codex://threads/" + original).ThreadId == defaultThread &&
+                bound.ThreadId == original && DotWakeExecutionRoute.Select(bound, null, "codex://threads/" + original) == null &&
+                DotWakeExecutionRoute.Select(bound, null, null) == null &&
+                DotWakeExecutionRoute.Select(bound, receiver, "codex://threads/" + defaultThread) == null,
+                "mixed recipients use the independent wake conversation and do not silently queue behind the work");
+            receiver.ThreadId = original;
+            Assert(DotWakeExecutionRoute.Select(bound, receiver, "codex://threads/" + original) == null, "wake receiver cannot be the work conversation");
+            var transport = new WakeTransportFixture();
+            var relay = new CodexDesktopRelay(store, transport);
+            relay.StartTicket(ordinary, bound, "合成通知");
+            var pending = relay.AdvanceProgramWake(ordinary.Id, guide: true);
+            var readOnly = relay.AdvanceProgramWake(ordinary.Id, guide: true);
+            Assert(pending.State == "receipt_pending" && readOnly.MessageId == null &&
+                transport.Sends == 1 && transport.Guides == 1 && transport.Target == original,
+                "submission uses the bound conversation and uncertain receipt never submits twice");
+            transport.Receipt = new CodexDirectDelivery.DesktopReceipt { TurnId = "turn-fixture", MessageId = "message-fixture" };
+            var observed = relay.AdvanceProgramWake(ordinary.Id, guide: true);
+            Assert(observed.State == "delivered" && coordination.Get(ordinary.Id).DesktopDelivery.MessageId == "message-fixture" &&
+                transport.Sends == 1, "the original conversation receipt completes the same ticket");
+            ModelSettings.Update(store.DirectoryPath, setting => setting.CodexAutoSteer = false);
+            var queued = coordination.RegisterAssistant("work-0", "关闭引导", "合成正文", null);
+            relay.StartTicket(queued, bound, "另一个合成通知");
+            transport.Receipt = null;
+            Assert(relay.AdvanceProgramWake(queued.Id, guide: true).State == "receipt_pending" &&
+                transport.Sends == 2 && transport.Guides == 1, "disabling guidance still queues directly without guiding");
+            Assert(CodexDirectDelivery.NormalizeQueuedUserText("marker\\r\\nbody\\n\\n") == "marker\\nbody" &&
+                CodexDirectDelivery.NormalizeQueuedUserText("marker\\nbody ") != "marker\\nbody",
+                "queued native receipt tolerates the added terminal line break without dropping message content");
+            Console.WriteLine("PASS: bound destination, one submission, delayed native receipt, and queue-only mode.");
+        }
+
+        private sealed class WakeTransportFixture : CodexDesktopRelay.IWakeTransport
+        {
+            internal int Sends;
+            internal int Guides;
+            internal string Target;
+            internal CodexDirectDelivery.DesktopReceipt Receipt;
+
+            public bool Enqueue(CoordinationRoute route, string directory, string prompt, out string receipt)
+            {
+                Sends++;
+                Target = route.ThreadId;
+                receipt = "Queued message 11111111-1111-1111-1111-111111111111 for thread " + Target + ".";
+                return true;
+            }
+
+            public void Guide(CoordinationRoute route, string prompt, Action beforeInvoke)
+            {
+                beforeInvoke();
+                Guides++;
+            }
+
+            public CodexDirectDelivery.DesktopReceipt FindReceipt(CoordinationRoute route, string directory, string prompt)
+            {
+                return Receipt;
+            }
+        }
+
         private static void CheckCodexRouting()
         {
             const string oldThread = "00000000-0000-4000-8000-000000000011";
@@ -840,8 +1328,15 @@ namespace DailyWorkDesk
             coordination.Acknowledge(stale.Id, Coordination.Resolved, "处理结果已记录");
 
             string control = Path.Combine(folder, "control-state.txt");
-            Func<string, CoordinationTicket> notify = title => coordination.Notify(
-                coordination.RegisterAssistant("work-0", title, "合成正文", null).Id);
+            Func<string, CoordinationTicket> notify = title => {
+                var ticket = coordination.RegisterAssistant("work-0", title, "合成正文", null);
+                string notice = Coordination.AssistantNotice(ticket, store.CommandExecutable);
+                string receipt;
+                bool directAccepted = coordination.GuideBoundCodex(coordination.CodexRouteFor(ticket.OwnerWorkId), folder,
+                    notice, out receipt, followWorkId: ticket.OwnerWorkId);
+                Invoke(coordination, "Add", ticket, directAccepted ? Coordination.Queued : Coordination.Unknown, receipt, null, null);
+                return coordination.Get(ticket.Id);
+            };
             File.WriteAllText(control, "active");
             var steered = notify("应该引导");
             Assert(steered.ThreadId == dedicated && steered.Latest.Note.StartsWith(CodexDirectDelivery.Steered), "active work uses turn/steer");
@@ -882,6 +1377,7 @@ namespace DailyWorkDesk
             try { coordination.RegisterAssistantAttachments(dedicated, "错投", "", assistantFiles); }
             catch (InvalidDataException) { wrongThread = true; }
             var attached = coordination.RegisterAssistantAttachments(oldThread, "请查看附件", "", assistantFiles);
+            ModelSettings.Update(store.DirectoryPath, model => model.CodexAutoSteer = false);
             var delivered = coordination.Notify(attached.Id, false);
             coordination.Notify(attached.Id, false);
             string assistantNotice = Coordination.AssistantNotice(delivered, store.CommandExecutable);
@@ -2905,9 +3401,10 @@ namespace DailyWorkDesk
             }
         }
 
-        private static void CheckFileHistory()
+        private static void CheckFileHistory(string evidenceFolder = null)
         {
-            string directory = Path.Combine(Root, "file-history-test");
+            string directory = Path.Combine(Root, evidenceFolder == null ? "file-history-test" :
+                "file-history-evidence-" + Guid.NewGuid().ToString("N"));
             var store = new WorkStore(directory);
             store.ImportEvent(Sample(0), null);
             store.ImportEvent(Sample(1), null);
@@ -2945,7 +3442,7 @@ namespace DailyWorkDesk
                 Invoke(services.Coordination, "Add", ticket, Coordination.Queued, "合成入队", null, null);
                 services.Coordination.Acknowledge(ticket.Id, Coordination.Accepted, "合成接手");
                 services.Coordination.Acknowledge(ticket.Id, Coordination.Resolved, "合成返回", new Uri(document).AbsoluteUri);
-                string feedback = Path.Combine(Root, "history-feedback.jsonl");
+                string feedback = Path.Combine(directory, "history-feedback.jsonl");
                 string missing = Path.Combine(directory, "已移走结果.docx");
                 WriteEvents(feedback, new[] { new WorkEvent {
                     EventId = "history-feedback", WorkId = "work-1", Project = "DeepSeek", Title = "反馈", Status = "反馈",
@@ -3018,8 +3515,37 @@ namespace DailyWorkDesk
                 Descendants(window).OfType<Button>().Single(button => Equals(button.Content, "清除筛选"))
                     .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert(((ListCollectionView)grid.ItemsSource).Count == 8 && search.Text.Length == 0, "reset restores the full file history");
+                if (evidenceFolder != null)
+                {
+                    Directory.CreateDirectory(evidenceFolder);
+                    var content = (FrameworkElement)window.Content;
+                    CaptureFileRecordPilot(content, window.Background, Path.Combine(evidenceFolder, "file-record-after-populated.png"));
+                    search.Text = "没有符合条件的测试文件名";
+                    Assert(((ListCollectionView)grid.ItemsSource).Count == 0, "layout evidence has an empty filtered state");
+                    CaptureFileRecordPilot(content, window.Background, Path.Combine(evidenceFolder, "file-record-after-empty.png"));
+                }
                 window.Close();
             }
+        }
+
+        private static void CaptureFileRecordPilot(FrameworkElement content, Brush background, string path)
+        {
+            var size = new Size(1280, 760);
+            content.Measure(size);
+            content.Arrange(new Rect(size));
+            content.UpdateLayout();
+            var bitmap = new RenderTargetBitmap(1280, 760, 96, 96, PixelFormats.Pbgra32);
+            var layout = new DrawingVisual();
+            using (var dc = layout.RenderOpen())
+            {
+                dc.DrawRectangle(background ?? Brushes.White, null, new Rect(size));
+                dc.DrawRectangle(new VisualBrush(content) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left,
+                    AlignmentY = AlignmentY.Top }, null, new Rect(size));
+            }
+            bitmap.Render(layout);
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bitmap));
+            using (var output = File.Create(path)) png.Save(output);
         }
 
         private static void WaitForFileHistory(MainWindow window, Action refresh)
@@ -3047,7 +3573,7 @@ namespace DailyWorkDesk
             Assert(nav[0].Tag.Equals(true) && AutomationProperties.GetItemStatus(nav[0]) == "当前视图", "selected view metadata");
             nav[0].ApplyTemplate();
             var activeBorder = nav[0].Template.FindName("RootBorder", nav[0]) as Border;
-            Assert(activeBorder != null && ((SolidColorBrush)activeBorder.Background).Color == Color.FromRgb(37, 99, 235), "normal selection uses dark blue");
+            Assert(activeBorder != null && ((SolidColorBrush)activeBorder.Background).Color == (Color)ColorConverter.ConvertFromString(WorkspacePalette.Accent), "normal selection uses the shared workspace accent");
             var triggers = nav[0].Template.Triggers;
             Assert(triggers.OfType<Trigger>().Any(x => x.Property == UIElement.IsKeyboardFocusedProperty &&
                 x.Setters.OfType<Setter>().Any(y => y.Property == Border.BorderBrushProperty && y.TargetName == "RootBorder")), "visible focus has a separate outline");
@@ -3219,7 +3745,7 @@ namespace DailyWorkDesk
             string root = Path.Combine(Root, "workbuddy-native");
             Directory.CreateDirectory(root);
             string log = Path.Combine(root, "session.jsonl");
-            const string session = "00000000-0000-4000-8000-000000000023";
+            const string session = "a5575a6d-54eb-4605-9f5b-72cf5a926bf9";
             var records = new[] {
                 Json.Serialize(new { type = "message", role = "user", id = "question", sessionId = session, cwd = root,
                     timestamp = 1796200000000L, content = new[] { new { type = "input_text",
@@ -3337,11 +3863,13 @@ namespace DailyWorkDesk
                     replyBody(restored).Visibility == Visibility.Visible && ReplyDocumentText(replyBody(restored)).Contains("这是完成的 WorkBuddy 回复。") &&
                     !Descendants(restored).OfType<TextBlock>().Any(label => label.Text == "WorkBuddy · 生成中"),
                     "refresh replaces generating status with the expanded final body under the same question and filter");
-                var bindingPages = (TabControl)Invoke(window, "BuildWorkBindingPages", coordination.ReadWorkBindings(work.WorkId).Single());
-                Assert(bindingPages.TabStripPlacement == Dock.Left && bindingPages.Items.OfType<TabItem>()
-                    .Select(AutomationProperties.GetName).OrderBy(x => x).SequenceEqual(expectedModels.OrderBy(x => x)),
-                    "work bindings use a provider sidebar with all five services");
-                var buddyPage = bindingPages.Items.OfType<TabItem>().Single(page => AutomationProperties.GetName(page) == "WorkBuddy");
+                var bindingPages = (DockPanel)Invoke(window, "BuildWorkBindingPages", coordination.ReadWorkBindings(work.WorkId).Single());
+                var rail = bindingPages.Children.OfType<ListBox>().Single();
+                var entries = rail.Items.OfType<ListBoxItem>().ToArray();
+                Assert(expectedModels.All(model => entries.Count(entry => (string)entry.Tag == model) == 1),
+                    "work bindings retain each primary alongside bot-specific members");
+                rail.SelectedItem = entries.Single(item => (string)item.Tag == "WorkBuddy");
+                var buddyPage = bindingPages.Children.OfType<ScrollViewer>().Single();
                 Assert(Descendants(buddyPage.Content).OfType<TextBox>().Any(box =>
                     AutomationProperties.GetName(box) == "WorkBuddy 对话链接" && box.Text == incoming.Thread),
                     "WorkBuddy service shows its saved original conversation link");
@@ -3359,7 +3887,7 @@ namespace DailyWorkDesk
             var work = Sample(0);
             store.ImportEvent(work, null);
             const string gemini = "https://gemini.google.com/app/workbuddyhandoff";
-            const string target = "workbuddy://chat/00000000-0000-4000-8000-000000000021";
+            const string target = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc";
             const string body = "workbuddy，把这个发给gemini的截图分析一下，获取其内容，然后发给gemini\n" +
                 "gemini，你负责回答我现在是北京时间几点";
             Func<byte, byte[]> png = value => {
@@ -3457,7 +3985,7 @@ namespace DailyWorkDesk
             File.WriteAllText(executable, "isolated fixture; never execute");
             const string gemini = "https://gemini.google.com/app/workbuddyflags";
             const string thread = "21e5de08-2260-4e81-a181-868614bea6db";
-            const string workBuddy = "workbuddy://chat/00000000-0000-4000-8000-000000000021";
+            const string workBuddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc";
             File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
                 ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = executable,
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
@@ -3586,6 +4114,121 @@ namespace DailyWorkDesk
             Console.WriteLine("PASS: shared WorkBuddy flag routing, minimized payloads, original threads, retries, and rollback holds.");
         }
 
+        private static void CheckGeminiGeneratedArtifacts()
+        {
+            string data = Path.Combine(Root, "gemini-artifact-" + Guid.NewGuid().ToString("N"));
+            var store = new WorkStore(data, demo: true);
+            var work = Sample(0);
+            store.ImportEvent(work, null);
+            const string target = "https://gemini.google.com/app/artifactfixture";
+            var exe = Path.Combine(data, "codex.exe");
+            File.WriteAllText(exe, "fixture only");
+            File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
+                ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = exe,
+                WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
+                    CodexThreadId = "21e5de08-2260-4e81-a181-868614bea6db", CodexThreadTitle = work.Title,
+                    Gemini = target, WorkBuddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc" } } }
+            }));
+            var chat = new SharedConversation(store, new Coordination(store), new DispatchQueue(store));
+            const string firstPrompt = "用户:00000001", secondPrompt = "用户:00000002";
+            const string first = "Gemini:r_00000011", second = "Gemini:r_00000012", orphan = "Gemini:r_00000013";
+            var png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xr1sAAAAASUVORK5CYII=";
+            var pdf = Convert.ToBase64String(Encoding.ASCII.GetBytes("%PDF-1.4 fixture"));
+            Func<string, string, string, GeminiGeneratedArtifact[], ConversationMessage> reply = (id, prompt, text, files) =>
+                new ConversationMessage { Id = id, QuestionId = prompt, Author = "Gemini", Text = text,
+                    RecordedAt = WorkStore.Now.ToString("o"), GeminiGeneratedArtifacts = files };
+            Func<List<ConversationMessage>> rows = () => new List<ConversationMessage> {
+                new ConversationMessage {Id = firstPrompt, Author = "用户", Text = "做一张图", RecordedAt=WorkStore.Now.ToString("o")},
+                reply(first, firstPrompt, "Gemini 生成了附件", new [] {
+                    new GeminiGeneratedArtifact {Kind = "image", Name = "render.png", Data = png} }),
+                new ConversationMessage {Id = secondPrompt, Author = "用户", Text = "做一份文档", RecordedAt=WorkStore.Now.ToString("o")},
+                reply(second, secondPrompt, "文档已生成", new [] {
+                    new GeminiGeneratedArtifact {Kind = "document", Name = "report.pdf", Data = pdf},
+                    new GeminiGeneratedArtifact {Kind = "document", Name = "Canvas 导出"},
+                    new GeminiGeneratedArtifact {Kind = "document", Name = "../escape.pdf", Data = pdf} }),
+                reply(orphan, "用户:ffffffff", "不该归档", new [] { new GeminiGeneratedArtifact {Kind = "image", Name = "wrong.png", Data = png} })
+            };
+            Action<bool> ingest = verified => chat.Ingest(work.WorkId, "Gemini",
+                new ConversationSource {Thread = target, State = "已同步", Messages = rows() },
+                verifiedGeminiPage: verified, scheduleGeminiSummary: false);
+            ingest(false);
+            Assert(!Directory.Exists(Path.Combine(data, "gemini-files")), "unverified source archived assets");
+            ingest(true);
+            ingest(true);
+            var timeline = chat.Timeline(work.WorkId, saveReplyFiles: false);
+            var image = timeline.Single(r => r.Id == SharedConversation.NativeId("Gemini", target, first));
+            var document = timeline.Single(r => r.Id == SharedConversation.NativeId("Gemini", target, second));
+            Assert(image.QuestionId == SharedConversation.NativeId("Gemini", target, firstPrompt), "image response changed parent");
+            Assert(document.QuestionId == SharedConversation.NativeId("Gemini", target, secondPrompt), "document response changed parent");
+            Assert(Path.GetFileName(image.LocalGeminiFiles.Single()) == "render.png" && File.Exists(image.LocalGeminiFiles[0]),
+                "image not archived in exact reply");
+            Assert(Path.GetFileName(document.LocalGeminiFiles.Single()) == "report.pdf" && File.Exists(document.LocalGeminiFiles[0]),
+                "document not archived in exact reply");
+            Assert(document.GeminiArtifactNeedsOriginal && !image.GeminiArtifactNeedsOriginal,
+                "fallback must be limited to a reply with unavailable or invalid artifacts");
+            Assert(timeline.Single(r => r.Id == SharedConversation.NativeId("Gemini", target, orphan)).LocalGeminiFiles == null,
+                "orphan artifact attached");
+            Assert(Directory.EnumerateFiles(Path.Combine(data, "gemini-files"), "*", SearchOption.AllDirectories).Count() == 2,
+                "archive duplicates or unverified files");
+            Assert(document.GeminiPendingFiles.Contains("Canvas 导出") &&
+                !document.GeminiPendingFiles.Any(n=>n.Contains("escape")), "pending labels exposed an unsafe path");
+            Func<bool,ConversationSource> page = available => new ConversationSource {
+                Thread=target, State="已同步", ObservationOnly=true, HistoryTailSafe=true, Messages=new List<ConversationMessage> {
+                    new ConversationMessage { Id="用户:00000003", Author="用户", Text="补充图和文档" },
+                    reply("Gemini:r_00000014","用户:00000003","已完成",new [] {
+                        new GeminiGeneratedArtifact { Kind="image", Name=available ? "Gemini 生成图片 1.png" : "Gemini 生成图片 1",
+                            Data=available ? png : null },
+                        new GeminiGeneratedArtifact { Kind="document", Name="更新.pdf", Data=available ? pdf : null } }) }
+            };
+            var pending=page(false);
+            pending.Messages[1].Markdown="**已完成**";
+            pending.Messages[1].Text+="\n 你也可以：";
+            Assert(!GeminiHistoryCheck.SameAnswer("已完成\n 你也可以：","已完成",false) &&
+                !GeminiHistoryCheck.SameAnswer("未完成\n 你也可以：","已完成",true) &&
+                !GeminiHistoryCheck.SameAnswer("已完成\n 你也可以：继续修改","已完成",true) &&
+                GeminiHistoryCheck.SameAnswer("已完成","已完成\r\n 你也可以：",true),"image suggestion comparison too broad");
+            chat.Ingest(work.WorkId,"Gemini",pending,verifiedGeminiPage:true,scheduleGeminiSummary:false,historyOnly:true);
+            var observedPage=page(true);
+            observedPage.HistoryTailSafe=false;
+            Assert(!GeminiHistoryCheck.FromPage(target,observedPage).OnPage,"unsafe last group looked fresh");
+            observedPage.HistoryTailSafe=true;
+            var check=GeminiHistoryCheck.FromPage(target,observedPage);
+            Assert(GeminiHistoryCheck.Unavailable("等待原生会话历史载入或消息识别").LoadingPage &&
+                !GeminiHistoryCheck.Unavailable("task-tab-scope-mismatch · 等待当前 Chrome 连接中唯一的绑定原对话（当前 2 个）").LoadingPage &&
+                !check.LoadingPage,"only a loading page should be rechecked");
+            Assert(!GeminiHistoryCheck.FromPage(target+"/other",observedPage).OnPage,"accepted stale binding");
+            chat.Ingest(work.WorkId,"Gemini",observedPage,verifiedGeminiPage:true,scheduleGeminiSummary:false,historyOnly:true);
+            var source=chat.SourceForTarget(work.WorkId,"Gemini",target);
+            var enriched=source.Messages.Last();
+            Assert(check.MatchesTail(source.Messages) && enriched.Text=="已完成\n 你也可以：" &&
+                enriched.VerifiedGeminiReply && !enriched.GeminiArtifactNeedsOriginal &&
+                enriched.GeminiPendingFiles==null && enriched.LocalGeminiFiles.Length==2 &&
+                enriched.LocalGeminiFiles.All(File.Exists),"delayed files missing from native answer");
+            var api=Json.Serialize(SharedConversation.DescribeGeminiHistory(work.WorkId,target,source,check));
+            Assert(api.Contains("\"PageVerified\":true") && api.Contains("更新.pdf") && !api.Contains(png),"Dot history did not match page");
+            Assert(Json.Serialize(SharedConversation.DescribeGeminiHistory(work.WorkId,target,source,null)).Contains("\"PageVerified\":false"),
+                "unverified cache masquerades as latest history");
+            var wrong=page(true);
+            wrong.Messages[1].Text="另一条回答";
+            Assert(!GeminiHistoryCheck.FromPage(target,wrong).MatchesTail(source.Messages),"text conflict accepted");
+            chat.Ingest(work.WorkId,"Gemini",page(false),verifiedGeminiPage:true,scheduleGeminiSummary:false,historyOnly:true);
+            var repeated=chat.SourceForTarget(work.WorkId,"Gemini",target).Messages.Last();
+            Assert(!repeated.GeminiArtifactNeedsOriginal && repeated.LocalGeminiFiles.Length==2,"later scan lost archived files");
+            var a=new ConversationMessage {Id="A"};
+            var b=new ConversationMessage {Id="B"};
+            var c=new ConversationMessage {Id="C"};
+            var backfill=SharedConversation.MergeGeminiOrder(new List<ConversationMessage>{b},
+                new List<ConversationMessage>{b,a},new[]{"A","B"});
+            Assert(backfill.SequenceEqual(new[]{a,b}),"older backfill displaced the latest answer");
+            var older=SharedConversation.MergeGeminiOrder(new List<ConversationMessage>{a,c},
+                new List<ConversationMessage>{a,c,b},new[]{"A","B"});
+            Assert(older.SequenceEqual(new[]{a,b,c}),"stale observation displaced a newer unseen answer");
+            var corrected=SharedConversation.MergeGeminiOrder(new List<ConversationMessage>{b,a},
+                new List<ConversationMessage>{b,a},new[]{"A","B"});
+            Assert(corrected.SequenceEqual(new[]{a,b}),"known misordered history did not recover");
+            Console.WriteLine("PASS Gemini history: bound tail, pairing, cache disclosure, delayed images and documents, invalid paths, dedup, orphan rejection");
+        }
+
         private static void CheckRegisteredGeminiZeroTab()
         {
             string data = Path.Combine(Root, "zero-gemini-tab-" + Guid.NewGuid().ToString("N"));
@@ -3599,7 +4242,7 @@ namespace DailyWorkDesk
                 ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = codexExecutable,
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId, new WorkAssistantRoute {
                     CodexThreadId = "21e5de08-2260-4e81-a181-868614bea6db", CodexThreadTitle = work.Title,
-                    Gemini = target, WorkBuddy = "workbuddy://chat/00000000-0000-4000-8000-000000000021" } } }
+                    Gemini = target, WorkBuddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc" } } }
             }));
             var coordination = new Coordination(store);
             var dispatch = new DispatchQueue(store);
@@ -3653,7 +4296,7 @@ namespace DailyWorkDesk
             string codexExecutable = Path.Combine(folder, "codex.exe");
             File.WriteAllText(codexExecutable, "isolated fixture; never execute");
             const string gemini = "https://gemini.google.com/app/wbupload";
-            const string buddy = "workbuddy://chat/00000000-0000-4000-8000-000000000021";
+            const string buddy = "workbuddy://chat/a151528d-33b6-456f-82e6-d8328e7a5ffc";
             const string codex = "21e5de08-2260-4e81-a181-868614bea6db";
             File.WriteAllText(Path.Combine(data, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
                 ThreadId = "b4223d9a-2d93-44bb-bdd6-d8f731347127", ThreadTitle = "默认", CodexExe = codexExecutable,
@@ -3822,7 +4465,7 @@ namespace DailyWorkDesk
                 chat.GeminiFirstState(id).SidecarReplies.Single(r => r.BatchId == mixedBatch).NativeId == mixedNative,
                 "the screenshot and document both appear on the same verified WorkBuddy send under the original question");
             RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload-check", other.WorkId, batch);
-            coord.SetWorkContact(id, "WorkBuddy", "workbuddy://chat/00000000-0000-4000-8000-000000000022");
+            coord.SetWorkContact(id, "WorkBuddy", "workbuddy://chat/066df641-b28a-4fa4-9d7b-d25200e9a62f");
             RunExecutable(executable, 1, "--demo", "--workbuddy-gemini-upload-check", id, batch);
             Console.WriteLine("PASS: WorkBuddy Gemini image CLI uses same-work authorization, reserves one upload, and verifies native attachment receipt.");
         }
@@ -3970,7 +4613,7 @@ namespace DailyWorkDesk
             var store = new WorkStore(Path.Combine(Root, "workbuddy-delivery"), demo: true);
             var work = Sample(0);
             store.ImportEvent(work, null);
-            const string session = "00000000-0000-4000-8000-000000000023";
+            const string session = "a5575a6d-54eb-4605-9f5b-72cf5a926bf9";
             string target = "workbuddy://chat/" + session;
             var coordination = new Coordination(store);
             File.WriteAllText(Path.Combine(store.DirectoryPath, "coordination-route.json"), Json.Serialize(new CoordinationRoute {
@@ -4056,7 +4699,7 @@ namespace DailyWorkDesk
             Assert(WorkBuddyDelivery.NotifyDesktop(DirectDeliveryResult.Unavailable, () => true,
                 () => { throw new InvalidDataException("rebound"); }) == WorkBuddyDelivery.CodexOpenFailed,
                 "opening a changed binding fails without losing the original queue receipt");
-            Assert(WorkBuddyDelivery.ComposerReceipt(new RequestItem { State = "待转交", Receipt = awakened }) == awakened &&
+            Assert(WorkBuddyDelivery.ComposerReceipt(new RequestItem { State = "待转交", Receipt = awakened }) == "WorkBuddy 等待转交。" &&
                 WorkBuddyDelivery.ComposerReceipt(new RequestItem { State = "处理中", Delivered = true }) == "WorkBuddy 已收到，等待回复。" &&
                 WorkBuddyDelivery.ComposerReceipt(queue.Read().Single()) == "WorkBuddy 已回复。",
                 "composer reports the transport and original reply status rather than blaming idle WorkBuddy");
@@ -4190,7 +4833,7 @@ namespace DailyWorkDesk
             Assert(coordination.ReadWorkBuddyWorkflow() == null && WorkBuddyDelivery.TryAppendWorkflow(direct, null, out payload) &&
                 payload == direct && coordination.ReadGeminiWorkflow() == "Gemini 独立规程", "clear restores exact original text and leaves Gemini alone");
 
-            const string buddyTarget = "workbuddy://chat/00000000-0000-4000-8000-000000000023";
+            const string buddyTarget = "workbuddy://chat/a5575a6d-54eb-4605-9f5b-72cf5a926bf9";
             coordination.SetWorkContact(first.WorkId, WorkBuddyHistory.Provider, buddyTarget);
             var queued = queue.Publish(WorkBuddyHistory.Provider, buddyTarget, "超限恢复", "完整正文", first.WorkId);
             string claim = WorkBuddyDelivery.NewRequestId();
@@ -5417,7 +6060,7 @@ namespace DailyWorkDesk
                 uploadThread.Replies.Any(reply => reply.Text == "收到了。"), "verified file card and native answer appear under the original Codex question");
             Assert(Json.Serialize(chat.CheckCodexGeminiUpload(id, uploadBatch)).Contains("codex-upload-sent") &&
                 queue.DotTask(id, audit.Id).State == "完成", "Dot completes only after the native receipt");
-            const string prepare = "Codex 整理好 Step 2 的量化分析底稿与真实临床病例后发给gemin";
+            const string prepare = "Codex 整理好 Step 2 的量化分析底稿与合成核验案例后发给gemin";
             add("prepare-file", "用户", prepare, null);
             snapshot(new[] { "repeat-sent", "prepare-file" });
             state = chat.GeminiFirstState(id);

@@ -31,7 +31,7 @@ namespace DailyWorkDesk
             return button;
         }
 
-        private void OpenWorkbenchSettings()
+        private void OpenWorkbenchSettings(string initialPage = null)
         {
             var content = new DockPanel { Margin = new Thickness(22, 18, 22, 18) };
             var dialog = new Window { Owner = this, Title = "工作台设置", Width = 760, Height = 590, MinWidth = 520,
@@ -48,8 +48,12 @@ namespace DailyWorkDesk
             heading.Margin = new Thickness(0, 0, 0, 12);
             DockPanel.SetDock(heading, Dock.Top);
             content.Children.Add(heading);
-            content.Children.Add(BuildModelSettingsPages());
+            var pages = BuildModelSettingsPages();
+            if (initialPage != null)
+                pages.SelectedItem = pages.Items.OfType<TabItem>().FirstOrDefault(item => Equals(item.Header, initialPage)) ?? pages.SelectedItem;
+            content.Children.Add(pages);
             dialog.ShowDialog();
+            _services.GroupUsage.ReloadSettings();
         }
 
         private TabControl BuildModelSettingsPages()
@@ -90,26 +94,110 @@ namespace DailyWorkDesk
                 "已保存，下次调用生效。");
             browser.Margin = new Thickness(0, 12, 0, 0);
             modelCard.Children.Add(browser);
+            var currentOnly = BuildModelSwitch("只发送本轮内容",
+                "新消息优先于旧回执。发送前清空当前绑定对话输入框中的旧文字和旧附件，保留聊天记录。已开始上传的消息会先发完。",
+                settings.SendCurrentOnly, (current, value) => current.GeminiSendCurrentOnly = value,
+                "已保存，下次投递生效。");
+            currentOnly.Margin = new Thickness(0, 12, 0, 0);
+            modelCard.Children.Add(currentOnly);
+            var repairTab = BuildModelSwitch("自动重建失去连接的 Gemini 标签",
+                "启用自动重连后，仅处理本群当前 Bot 绑定的日常 Chrome 原页。先关闭已失去控制的空闲标签，再打开同一链接。正在生成、上传或核对本轮送达时保留原页。",
+                settings.GeminiReplaceDetachedTab != false, (current, value) => current.GeminiReplaceDetachedTab = value,
+                "已保存，下次连接生效。");
+            repairTab.Margin = new Thickness(0, 12, 0, 0);
+            modelCard.Children.Add(repairTab);
             coding.Children.Add(FollowPanel(modelCard));
+            coding.Children.Add(BuildGroupUsageSettings(settings));
             coding.Children.Add(BuildWorkBuddySettings(settings));
+            coding.Children.Add(FollowPanel(BuildModelSwitch("自动引导",
+                "开启时，已绑定的 Codex 忙时接收当前回合引导，空闲时启动新回合。关闭后按原对话队列发送。",
+                settings.AutoSteerCodex, (current, value) => current.CodexAutoSteer = value, "已保存，下次投递生效。")));
             coding.Children.Add(FollowPanel(BuildDefaultListeningSettings(settings)));
-            coding.Children.Add(FollowPanel(BuildGeminiReconnectSetting(settings)));
+            coding.Children.Add(FollowPanel(BuildWebReconnectSetting(settings)));
+            coding.Children.Add(FollowPanel(BuildWebReconnectSetting(settings, true)));
             coding.Children.Add(FollowPanel(BuildGeminiProcessLockSetting(settings.AutoReclaimGeminiProcessLock)));
             var tabs = SettingsNavigation();
             AddSettingsPage(tabs, "API Key", api);
             AddSettingsPage(tabs, "Coding Plan", coding);
+            AddSettingsPage(tabs, "回复提醒", BuildGroupReplyAlertSettings(settings));
             var autoDl = AutoDlSettings.ForStore(_services.DataDirectory, _services.UsesDemoData);
             AddSettingsPage(tabs, "AutoDL", BuildAutoDlSettingsPage(autoDl));
             AddSettingsPage(tabs, "Gemini 工作规程", BuildGeminiWorkflowEditor(true));
             AddSettingsPage(tabs, "Gemini 后台控制", BuildGeminiDiagnosticsSetting());
+            AddSettingsPage(tabs, "Playwright Extension", BuildPlaywrightExtensionSettings());
             AddSettingsPage(tabs, "WorkBuddy 工作流程", BuildWorkBuddyWorkflowEditor());
             AddSettingsPage(tabs, "WorkBuddy 接口", BuildWorkBuddyInterfaceSettings());
             AddSettingsPage(tabs, "Dot 唤醒", BuildDotSlackWakeSettings());
+            AddSettingsPage(tabs, "智能体协作流程", BuildAgentWorkflowSettings());
             AddSettingsPage(tabs, "待处理事项", BuildPendingInboxSettings());
             tabs.SelectedIndex = 0;
             return tabs;
         }
 
+        private UIElement BuildPlaywrightExtensionSettings()
+        {
+            var panel = new StackPanel();
+            panel.Children.Add(FollowHeading("Playwright Extension"));
+            panel.Children.Add(FollowText("日常 Chrome 的全局连接令牌。使用 Playwright 扩展的 Gemini、DeepSeek 对话共用这项设置，无需逐个任务更换。", "#475569"));
+            panel.Children.Add(FollowText("在 Chrome 的 Playwright Extension → Manage clients 复制新令牌并粘贴到这里。令牌由 Windows 加密保存在本机，不显示已保存的明文。", "#475569"));
+            var state = FollowText("", "#475569");
+            panel.Children.Add(state);
+            var credential = new PasswordBox { MaxLength = 320, Padding = new Thickness(6),
+                Margin = new Thickness(0, 6, 0, 6) };
+            AutomationProperties.SetName(credential, "Playwright 连接令牌");
+            panel.Children.Add(credential);
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            var save = MakeActionButton("保存令牌", "#EFF6FF", "#1D4ED8", "#BFDBFE");
+            var clear = MakeActionButton("清除令牌", "#FFFFFF", "#334155", "#CBD5E1");
+            clear.Margin = new Thickness(6, 0, 0, 0);
+            actions.Children.Add(save);
+            actions.Children.Add(clear);
+            panel.Children.Add(actions);
+            var status = FollowText("", "#475569");
+            panel.Children.Add(status);
+            Action refresh = () => {
+                bool configured = !_services.UsesDemoData && GeminiDailyChromeCredential.IsConfigured;
+                state.Text = _services.UsesDemoData ? "演示模式不读写正式令牌。" :
+                    (configured ? "已保存令牌 · 尚不代表扩展已连接" : "未配置令牌");
+                save.IsEnabled = !_services.UsesDemoData;
+                clear.IsEnabled = configured;
+            };
+            refresh();
+            save.Click += delegate {
+                if (_services.UsesDemoData) return;
+                try {
+                    GeminiDailyChromeCredential.Save(credential.Password);
+                    _services.GroupUsage.Invalidate(UsageProvider.Gemini);
+                    _services.GroupUsage.Invalidate(UsageProvider.Gpt);
+                    credential.Clear();
+                    refresh();
+                    status.Text = "已保存全局令牌。下次连接时生效。";
+                }
+                catch (InvalidDataException error) { status.Text = error.Message; }
+                catch (Exception error) {
+                    if (!(error is IOException || error is UnauthorizedAccessException || error is CryptographicException)) throw;
+                    status.Text = "无法保存令牌，请检查 Windows 账户权限后重试。";
+                }
+            };
+            clear.Click += delegate {
+                if (_services.UsesDemoData || !GeminiDailyChromeCredential.IsConfigured) return;
+                if (MessageBox.Show(Window.GetWindow(clear), "清除后，所有使用此令牌的对话都将需要重新授权。",
+                    "清除全局令牌", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+                try {
+                    GeminiDailyChromeCredential.Remove();
+                    _services.GroupUsage.Invalidate(UsageProvider.Gemini);
+                    _services.GroupUsage.Invalidate(UsageProvider.Gpt);
+                    credential.Clear();
+                    refresh();
+                    status.Text = "已清除全局令牌。";
+                }
+                catch (Exception error) {
+                    if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                    status.Text = "无法清除令牌，请检查 Windows 账户权限后重试。";
+                }
+            };
+            return FollowPanel(panel);
+        }
         private UIElement BuildPendingInboxSettings()
         {
             var panel = new StackPanel();
@@ -386,6 +474,13 @@ namespace DailyWorkDesk
             var profile = SettingText(grid, "CLI 配置目录", defaultProfile);
             var valid = SettingText(grid, "预检有效分钟", "15");
             var retry = SettingText(grid, "预检重试分钟", "2");
+            var queueWindow = SettingText(grid, "未发过期分钟", "");
+            var quotaReview = SettingText(grid, "额度复查分钟", "");
+            var fallbackWait = SettingText(grid, "切换无进展秒数", "");
+            var paidFlash = new CheckBox { Content = "Hy4 Flash 免费额度不足或过载时，自动切换至 Hy4 Flash 积分版",
+                Margin = new Thickness(0,10,0,6) };
+            body.Children.Add(paidFlash);
+            body.Children.Add(FollowText("自动切换会消耗积分。免费额度恢复后优先使用免费版。未发消息从登记起最多排队 15 分钟，过期后保留原帖。未给出重置时间时，按复查间隔核对。", "#475569"));
 
             var current = WorkBuddyRuntimeSettings.Read(_services.DataDirectory);
             source.SelectedItem = current.AuthSource ?? WorkBuddyRuntimeSettings.AuthLocalFile;
@@ -396,6 +491,10 @@ namespace DailyWorkDesk
             profile.Text = current.EffectiveProfile;
             valid.Text = current.ValidMinutes.ToString();
             retry.Text = current.RetryMinutes.ToString();
+            queueWindow.Text = current.QueueMinutes.ToString();
+            quotaReview.Text = current.QuotaMinutes.ToString();
+            fallbackWait.Text = current.FallbackSeconds.ToString();
+            paidFlash.IsChecked = current.AllowPaidFlashFallback;
 
             var status = FollowCompact("", 11, "#475569");
             var details = new StackPanel();
@@ -418,10 +517,12 @@ namespace DailyWorkDesk
             };
             refresh.Click += delegate { render(); };
             save.Click += delegate {
-                int validMinutes, retryMinutes;
-                if (!Int32.TryParse(valid.Text, out validMinutes) || !Int32.TryParse(retry.Text, out retryMinutes))
+                int validMinutes, retryMinutes, expiryMinutes, quotaMinutes, idleSeconds;
+                if (!Int32.TryParse(valid.Text, out validMinutes) || !Int32.TryParse(retry.Text, out retryMinutes) ||
+                    !Int32.TryParse(queueWindow.Text, out expiryMinutes) || !Int32.TryParse(quotaReview.Text, out quotaMinutes) ||
+                    !Int32.TryParse(fallbackWait.Text, out idleSeconds))
                 {
-                    status.Text = "预检分钟必须是整数，设置未保存。";
+                    status.Text = "时间参数必须是整数，设置未保存。";
                     status.Foreground = Brushes.Firebrick;
                     return;
                 }
@@ -449,6 +550,10 @@ namespace DailyWorkDesk
                         currentSettings.CliProfile = profile.Text.Trim();
                         currentSettings.ProbeValidMinutes = validMinutes;
                         currentSettings.ProbeRetryMinutes = retryMinutes;
+                        currentSettings.QueueExpiryMinutes = expiryMinutes;
+                        currentSettings.QuotaReviewMinutes = quotaMinutes;
+                        currentSettings.FallbackIdleSeconds = idleSeconds;
+                        currentSettings.AllowPaidFlashFallback = paidFlash.IsChecked == true;
                     });
                     WorkBuddyRuntime.Record(_services.DataDirectory, "interfaces_ui_set", "WorkBuddy 接口设置已保存");
                     status.Text = "已保存，下一次投递生效。";
@@ -846,17 +951,19 @@ namespace DailyWorkDesk
             return section;
         }
 
-        private UIElement BuildGeminiReconnectSetting(ModelSettings settings)
+        private UIElement BuildWebReconnectSetting(ModelSettings settings, bool deepSeek = false)
         {
-            const string details = "持续无进展或原页明确报错时核对绑定原对话。恢复前检查原生回执、草稿和生成状态。保留已点击待核对的消息。";
-            var panel = BuildModelSwitch("Gemini 自动重连", details, settings.AutoReconnectGemini,
-                (current, value) => current.GeminiAutoReconnect = value);
+            string details = deepSeek
+                ? "确认未点击时，等待日常 Chrome 恢复后按上限重试。可能已点击时只核对绑定原页和附件回执，不重发；页面草稿有变更时不会覆盖。"
+                : "持续无进展或原页明确报错时核对绑定原对话。恢复前检查原生回执、草稿和生成状态。保留已点击待核对的消息。";
+            var panel = BuildModelSwitch(deepSeek ? "DeepSeek 自动重连与重试" : "Gemini 自动重连", details, deepSeek ? settings.AutoReconnectDeepSeek : settings.AutoReconnectGemini,
+                (current, value) => { if (deepSeek) current.DeepSeekAutoReconnect = value; else current.GeminiAutoReconnect = value; });
             var grid = NewModelGrid();
             grid.Margin = new Thickness(0, 6, 0, 0);
             var limits = Enumerable.Range(1, 8).Select(value => value.ToString()).ToArray();
             var intervals = Enumerable.Range(ModelSettings.GeminiMinReconnectIntervalMinutes, 11 - ModelSettings.GeminiMinReconnectIntervalMinutes).Select(value => value.ToString()).ToArray();
-            var limit = ModelChoice(grid, "每轮自动重连上限（次）", limits, settings.GeminiRecoveryLimit.ToString());
-            var interval = ModelChoice(grid, "无进展检查与重连间隔（分钟）", intervals, settings.GeminiRecoveryInterval.ToString());
+            var limit = ModelChoice(grid, "每轮自动重连上限（次）", limits, (deepSeek ? settings.DeepSeekRecoveryLimit : settings.GeminiRecoveryLimit).ToString());
+            var interval = ModelChoice(grid, "无进展检查与重连间隔（分钟）", intervals, (deepSeek ? settings.DeepSeekRecoveryInterval : settings.GeminiRecoveryInterval).ToString());
             panel.Children.Add(grid);
             var status = FollowCompact("", 11, "#475569");
             panel.Children.Add(status);
@@ -866,7 +973,12 @@ namespace DailyWorkDesk
                 try
                 {
                     settings = ModelSettings.Update(_services.DataDirectory, current => {
-                        if (ReferenceEquals(sender, limit)) current.GeminiRecoveryAttempts = limit.SelectedIndex + 1;
+                        if (deepSeek)
+                        {
+                            if (ReferenceEquals(sender, limit)) current.DeepSeekRecoveryAttempts = limit.SelectedIndex + 1;
+                            else current.DeepSeekRecoveryDelayMinutes = interval.SelectedIndex + ModelSettings.GeminiMinReconnectIntervalMinutes;
+                        }
+                        else if (ReferenceEquals(sender, limit)) current.GeminiRecoveryAttempts = limit.SelectedIndex + 1;
                         else current.GeminiRecoveryDelayMinutes = interval.SelectedIndex + ModelSettings.GeminiMinReconnectIntervalMinutes;
                     });
                     status.Foreground = Brushes.SeaGreen;
@@ -880,8 +992,8 @@ namespace DailyWorkDesk
                     status.Text = "未能保存重连设置。";
                 }
                 restoring = true;
-                limit.SelectedIndex = settings.GeminiRecoveryLimit - 1;
-                interval.SelectedIndex = settings.GeminiRecoveryInterval - ModelSettings.GeminiMinReconnectIntervalMinutes;
+                limit.SelectedIndex = (deepSeek ? settings.DeepSeekRecoveryLimit : settings.GeminiRecoveryLimit) - 1;
+                interval.SelectedIndex = (deepSeek ? settings.DeepSeekRecoveryInterval : settings.GeminiRecoveryInterval) - ModelSettings.GeminiMinReconnectIntervalMinutes;
                 restoring = false;
             };
             limit.SelectionChanged += save;
@@ -1021,7 +1133,8 @@ namespace DailyWorkDesk
             return grid;
         }
 
-        private void AddModelSave(Panel page, string label, Action<ModelSettings> update, bool applyGemini = false)
+        private void AddModelSave(Panel page, string label, Action<ModelSettings> update, bool applyGemini = false,
+            Button secondaryAction = null)
         {
             var status = FollowCompact("", 11, "#475569");
             status.VerticalAlignment = VerticalAlignment.Center;
@@ -1029,6 +1142,11 @@ namespace DailyWorkDesk
             var save = MakeActionButton(label, "#2563EB", "#FFFFFF", "#2563EB");
             DockPanel.SetDock(save, Dock.Right);
             actions.Children.Add(save);
+            if (secondaryAction != null)
+            {
+                DockPanel.SetDock(secondaryAction, Dock.Right);
+                actions.Children.Add(secondaryAction);
+            }
             actions.Children.Add(status);
             page.Children.Add(actions);
             save.Click += async delegate {
@@ -1294,6 +1412,7 @@ namespace DailyWorkDesk
                 try
                 {
                     keys.Save(provider, edit.Password);
+                    if (provider == ApiProvider.DeepSeek) _services.GroupUsage.Invalidate(UsageProvider.DeepSeek);
                     setEditing(false);
                     readStatus("已保存。");
                 }

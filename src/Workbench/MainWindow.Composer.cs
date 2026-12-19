@@ -36,6 +36,7 @@ namespace DailyWorkDesk
             internal bool IsThread, IsAssistantChat, IsTaskGroup, Sending, Checking, EnterSends, ComposingText, HasCurrentMessageImage;
             internal string AssistantRecipient;
             internal UIElement GroupRecipients;
+            internal Func<string> GroupSendText;
             internal int GroupDraftVersion;
             internal Func<bool> CanSubmit;
             internal Func<Task> Submit;
@@ -71,8 +72,8 @@ namespace DailyWorkDesk
             composer.Frame = frame;
             if (composer.IsTaskGroup)
             {
-                frame.Background = CreateBrush("#191E28");
-                frame.BorderBrush = CreateBrush("#303949");
+                frame.Background = CreateBrush("#FFFFFF");
+                frame.BorderBrush = CreateBrush("#D4D2E2");
                 frame.CornerRadius = new CornerRadius(11);
             }
             AutomationProperties.SetName(frame, composer.IsTaskGroup ? "T3code 群聊输入区" : composer.IsAssistantChat ? "工作助手输入区" : composer.IsThread ? "留言追问" : "新对话输入区");
@@ -133,10 +134,15 @@ namespace DailyWorkDesk
                 Margin = new Thickness(0, 0, 0, 7) };
             if (composer.IsTaskGroup)
             {
-                composer.Body.Background = CreateBrush("#222936");
-                composer.Body.Foreground = CreateBrush("#EDF2FA");
-                composer.Body.CaretBrush = Brushes.White;
-                composer.Body.BorderBrush = CreateBrush("#384354");
+                composer.Body.Background = CreateBrush("#FFFFFF");
+                composer.Body.Foreground = CreateBrush(WorkspacePalette.Ink);
+                composer.Body.CaretBrush = CreateBrush(WorkspacePalette.AccentText);
+                composer.Body.BorderBrush = Brushes.Transparent;
+                composer.Body.BorderThickness = new Thickness(0);
+                composer.Body.Padding = new Thickness(2,7,3,6);
+                composer.Body.IsKeyboardFocusWithinChanged += delegate {
+                    frame.BorderBrush=CreateBrush(composer.Body.IsKeyboardFocusWithin?WorkspacePalette.Accent:"#D4D2E2");
+                };
             }
             AutomationProperties.SetName(composer.Body, composer.IsAssistantChat ? assistantRecipient + " 输入框" : "输入交接要求");
             composer.Body.TextChanged += delegate(object sender, TextChangedEventArgs args)
@@ -182,7 +188,12 @@ namespace DailyWorkDesk
             var fileStrip = new ScrollViewer { MaxHeight = 116, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = composer.FileTiles };
             body.Children.Add(fileStrip);
-            body.Children.Add(composer.Body);
+            if (composer.IsTaskGroup)
+            {
+                body.Children.Add(new Border { Height=1, Background=CreateBrush(WorkspacePalette.Line) });
+                body.Children.Add(WorkspacePlaceholder(composer.Body,"写消息，输入 @ 选择队友…"));
+            }
+            else body.Children.Add(composer.Body);
             composer.ShareAttachments = new CheckBox { Visibility = Visibility.Collapsed,
                 Margin = new Thickness(0, 0, 0, 6), Foreground = CreateBrush("#334155") };
             body.Children.Add(composer.ShareAttachments);
@@ -218,11 +229,11 @@ namespace DailyWorkDesk
             {
                 foreach (var button in new[] { addFiles, paste })
                 {
-                    button.Background = CreateBrush("#1F2632");
-                    button.BorderBrush = CreateBrush("#414C5F");
-                    button.Foreground = CreateBrush("#DCE6F4");
+                    button.Background = CreateBrush("#F7F8FA");
+                    button.BorderBrush = CreateBrush("#DADDE3");
+                    button.Foreground = CreateBrush("#34373C");
                 }
-                composer.Send.Background = TaskGroupGradient("#3957CF", "#367CDC", "#399DCB");
+                composer.Send.Background = composer.Send.BorderBrush = CreateBrush(NavSelection);
             }
             addActions.Children.Add(addFiles);
             addActions.Children.Add(paste);
@@ -281,8 +292,9 @@ namespace DailyWorkDesk
                 fileStrip.MaxHeight = compact ? 56 : 116;
                 addFiles.Content = compact ? "＋ 附件" : "+ 添加文件或图片";
                 paste.Content = compact ? "截图" : "粘贴截图";
-                composer.Send.MinWidth = compact ? 90 : 116;
+                composer.Send.MinWidth = compact ? (composer.IsTaskGroup ? 106 : 90) : 116;
                 addFiles.Height = paste.Height = composer.Send.Height = compact ? 27 : 30;
+                if (composer.IsTaskGroup) { composer.Send.MinHeight=35; composer.Send.Height=35; }
                 composer.TransportHint.MaxWidth = compact ? 0 : Double.PositiveInfinity;
                 composer.TransportHint.Margin = new Thickness(0, 0, compact ? 0 : 9, 0);
                 arrangeToolbar();
@@ -581,8 +593,9 @@ namespace DailyWorkDesk
             composer.EnterSends = composer.IsTaskGroup || composer.IsAssistantChat || composer.IsThread || composer.Work != null || assistant;
             if (composer.IsTaskGroup || composer.IsAssistantChat)
             {
-                composer.Body.MaxLength = composer.IsTaskGroup ? 6000 : Coordination.AssistantBodyLimit;
-                composer.Send.Content = composer.Sending ? "正在发送…" : composer.IsTaskGroup ? "发送给所选成员" : "发送给 " + (composer.AssistantRecipient ?? "Codex");
+                composer.Body.MaxLength = composer.IsTaskGroup ? Int32.MaxValue : Coordination.AssistantBodyLimit;
+                composer.Send.Content = composer.IsTaskGroup && composer.GroupSendText != null ? composer.GroupSendText() :
+                    composer.Sending ? "正在发送…" : composer.IsTaskGroup ? "发送" : "发送给 " + (composer.AssistantRecipient ?? "Codex");
                 composer.TransportHint.Visibility = Visibility.Collapsed;
                 composer.Send.IsEnabled = !composer.Sending && composer.CanSubmit != null && composer.CanSubmit() &&
                     (!String.IsNullOrWhiteSpace(composer.Body.Text) || composer.Files.Count > 0);
@@ -661,6 +674,13 @@ namespace DailyWorkDesk
         private static void SyncComposerShortcuts(ComposerState composer)
         {
             AutomationProperties.SetName(composer.Send, (string)composer.Send.Content);
+            if (composer.IsTaskGroup)
+            {
+                const string keys="Enter 开始待发送，倒计时内再按一次 Enter 立即发送，Esc 撤回，Shift+Enter 换行";
+                composer.Send.ToolTip=keys;
+                AutomationProperties.SetHelpText(composer.Body,keys+"。可粘贴或拖入文件作为附件。");
+                return;
+            }
             if (composer.Recipient == WorkBuddyHistory.Provider)
             {
                 string action = composer.EnterSends ? "Enter 发送，Shift+Enter 换行" : "Ctrl+Enter 发送";
@@ -781,6 +801,7 @@ namespace DailyWorkDesk
 
         private bool TryAttachHandoffImage(ComposerState composer, bool showEmpty)
         {
+            if (composer.IsTaskGroup && composer.Sending) return false;
             RequestFileDraft file;
             bool handled = TryCreateClipboardAttachment(showEmpty, message => SetHandoffNotice(composer, message), out file);
             if (file != null)
@@ -989,7 +1010,9 @@ namespace DailyWorkDesk
                 try
                 {
                     var sent = await Task.Run(() => _services.Coordination.Notify(question.Id));
-                    if (sent.Latest.Status == Coordination.Unknown) ShowBanner("已保存，提交结果待核对。", true);
+                    if (sent.Latest.Status == Coordination.Unknown)
+                        ShowBanner(sent.Latest.Note == CodexDesktopRelay.AwaitingDesktop ?
+                            "原单已保存，等待 Codex 桌面送达回执。" : "已保存，提交结果待核对。", true);
                 }
                 catch (Exception error) { ShowBanner("问题已保存。" + error.Message, true); }
                 return;

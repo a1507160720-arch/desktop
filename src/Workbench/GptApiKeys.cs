@@ -45,6 +45,11 @@ namespace DailyWorkDesk
             public bool Active { get; set; }
             public bool HasKey { get; set; }
             public bool QuotaExhausted { get; set; }
+
+            // Process-only identity. A replacement in the same slot must not inherit a balance.
+            internal string BalanceRevision;
+            internal bool Expired;
+            internal string BalanceScope { get { return Id + "/" + BalanceRevision + "/" + Status; } }
         }
 
         internal sealed class GptCredential
@@ -206,6 +211,12 @@ namespace DailyWorkDesk
             }
         }
 
+        internal string ReadBalanceKey(GptProfileInfo profile)
+        {
+            var key = ReadGptProfileKey(profile.Id);
+            return key != null && KeyFingerprint(key) == profile.BalanceRevision ? key : null;
+        }
+
         internal string ReadGptProfileKey(string id)
         {
             var p = LoadGptProfiles().Profiles.SingleOrDefault(x => x.Id == id);
@@ -224,11 +235,13 @@ namespace DailyWorkDesk
                 string key = TryGptKey(profile, out unreadable);
                 var expires = Expiry(profile);
                 bool expired = expires <= now;
-                bool exhausted = key != null && quotaKeys.Contains(KeyFingerprint(key));
+                string revision = key == null ? null : KeyFingerprint(key);
+                bool exhausted = revision != null && quotaKeys.Contains(revision);
                 bool active = !expired && !exhausted && key != null && !foundActive;
                 foundActive |= active;
                 rows.Add(new GptProfileInfo {
                     Id = profile.Id, Alias = profile.Alias, Model = profile.Model,
+                    BalanceRevision = revision, Expired = expired,
                     ExpiresBeijing = expires.HasValue ? expires.Value.ToOffset(BeijingTime).ToString(DateFormat, CultureInfo.InvariantCulture) : null,
                     Preferred = state.PreferredId == profile.Id, Active = active, HasKey = key != null, QuotaExhausted = exhausted,
                     Status = expired ? "已到期" : unreadable ? "密钥不可读" : key == null ? "待输入密钥" :

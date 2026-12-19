@@ -29,6 +29,10 @@ namespace DailyWorkDesk
             Dispatch = new DispatchQueue(store);
             Coordination = new Coordination(store);
             Conversation = new SharedConversation(store, Coordination, Dispatch);
+            GroupUsage = new GroupUsageService(new GroupUsageProviders(store, Coordination, Conversation), startPolling && !shared && !store.IsDemo);
+            Bots = new WorkBots(store.DirectoryPath,BotTarget,Coordination.CheckRoleThread,new BotTargets(store,Coordination));
+            BotWorkspace = new WorkBotWorkspace(Bots,AvailableBotTarget,Coordination.AvailableRoleThreads,Coordination);
+            BotTemplates = new WorkBotTemplates(store.DirectoryPath);
             GeminiBinding = new GeminiBinding(store, Coordination);
             Gemini = new WebRelay(store, Dispatch, Coordination);
             DeepSeek = new WebRelay(store, Dispatch, Coordination, "DeepSeek");
@@ -55,6 +59,25 @@ namespace DailyWorkDesk
             return new ConversationWorker(store).MaintainGeminiSingleton(workId, true, target);
         }
 
+        internal IWorkBots Bots { get; private set; }
+        internal IBotWorkspace BotWorkspace { get; private set; }
+        internal IBotTemplates BotTemplates { get; private set; }
+
+        internal string BotTarget(string work, string member)
+        {
+            if (member == "Dot") return "task-dot:" + work;
+            var route = Conversation.Binding(work).Contacts.SingleOrDefault(c => c.Agent == member);
+            return route != null && route.Dedicated && Conversation.CanCollect(work, route) ? route.Target : null;
+        }
+
+        internal string AvailableBotTarget(string work, string provider)
+        {
+            try { return BotTarget(work,provider); }
+            catch (InvalidDataException) { return null; }
+            catch (InvalidOperationException) { return null; }
+            catch (IOException) { return null; }
+        }
+
         public DateTime Today { get { return WorkStore.Now.Date; } }
         public string DataDirectory { get { return store.DirectoryPath; } }
         internal bool UsesSharedData { get; private set; }
@@ -63,6 +86,7 @@ namespace DailyWorkDesk
         internal DispatchQueue Dispatch { get; private set; }
         internal Coordination Coordination { get; private set; }
         internal SharedConversation Conversation { get; private set; }
+        internal GroupUsageService GroupUsage { get; private set; }
         internal GeminiBinding GeminiBinding { get; private set; }
         internal WebRelay Gemini { get; private set; }
         internal WebRelay DeepSeek { get; private set; }

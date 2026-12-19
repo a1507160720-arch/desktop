@@ -140,11 +140,11 @@ namespace DailyWorkDesk
             string automaticDir = Path.Combine(Root, "dot-codex-auto-summary");
             var automaticStore = new WorkStore(automaticDir);
             automaticStore.ImportEvent(work, null);
-            const string nativeThread = "01a2033f-1122-4777-8777-990011223344";
+            const string nativeThread = "00000000-0000-4000-8000-000000000031";
             string fake = Path.Combine(automaticDir, "codex.exe");
             File.WriteAllText(fake, "");
             File.WriteAllText(Path.Combine(automaticDir, "coordination-route.json"), Json.Serialize(new {
-                ThreadId = "01a2033f-1122-4777-8777-990011223345", ThreadTitle = "默认", CodexExe = fake,
+                ThreadId = "00000000-0000-4000-8000-000000000032", ThreadTitle = "默认", CodexExe = fake,
                 WorkRoutes = new Dictionary<string, WorkAssistantRoute> { { work.WorkId,
                     new WorkAssistantRoute { CodexThreadId = nativeThread, CodexThreadTitle = "回归对话" } } }
             }));

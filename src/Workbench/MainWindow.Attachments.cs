@@ -223,18 +223,27 @@ namespace DailyWorkDesk
             return added;
         }
 
-        private static void EnableAttachmentDrag(FrameworkElement source, string path, byte[] bytes = null, Func<bool> available = null, string displayName = null)
+        private static void TrackAttachmentDrag(FrameworkElement source, Action<MouseEventArgs> begin)
         {
             Point? start = null;
             source.PreviewMouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs args) { start = args.GetPosition(source); };
             source.PreviewMouseLeftButtonUp += delegate { start = null; };
+            source.LostMouseCapture += delegate { start = null; };
             source.PreviewMouseMove += delegate(object sender, MouseEventArgs args) {
-                if (!start.HasValue || args.LeftButton != MouseButtonState.Pressed) return;
+                if (args.LeftButton != MouseButtonState.Pressed) start = null;
+                if (!start.HasValue) return;
                 Vector offset = args.GetPosition(source) - start.Value;
                 if (Math.Abs(offset.X) < SystemParameters.MinimumHorizontalDragDistance &&
                     Math.Abs(offset.Y) < SystemParameters.MinimumVerticalDragDistance) return;
                 start = null;
-                if (!source.IsEnabled || (available != null && !available())) return;
+                if (source.IsEnabled) begin(args);
+            };
+        }
+
+        private static void EnableAttachmentDrag(FrameworkElement source, string path, byte[] bytes = null, Func<bool> available = null, string displayName = null)
+        {
+            TrackAttachmentDrag(source, args => {
+                if (available != null && !available()) return;
                 DataObject data;
                 if (File.Exists(path)) data = AttachmentDragData(path, displayName);
                 else if (bytes != null)
@@ -247,7 +256,7 @@ namespace DailyWorkDesk
                 args.Handled = true;
                 Mouse.Capture(null);
                 DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
-            };
+            });
         }
 
         private static DataObject AttachmentDragData(string path, string displayName)

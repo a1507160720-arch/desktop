@@ -237,7 +237,7 @@ namespace DailyWorkDesk
             }
             trace("stopped old pid=" + oldPid + " confirmed=" + (Process.GetProcesses().All(p => p.Id != oldPid)));
             // The web backend is demand-started: a fresh client connection re-launches it with
-            // the embedded reader module. Verify by asking the EXE to open a bound session.
+            // the embedded reader module. A version probe requires no work or browser tab.
             Thread.Sleep(600);
             var launched = WorkbenchBrowserProbe.EnsureBackend(installExe, sharedDirectory);
             if (!launched)
@@ -368,70 +368,43 @@ namespace DailyWorkDesk
         }
     }
 
-    // Starts a fresh backend by triggering the demand-started --gemini-session via a
-    // bound sidecar observe. Work/target come from this install's binding config; no hard-coded id.
+    // Start the local pipe by asking for its version. No chat or browser is selected.
     internal static class WorkbenchBrowserProbe
     {
-        private sealed class Route
-        {
-            public string WorkId;
-            public string Gemini;
-        }
-
         internal static bool EnsureBackend(string installExe, string sharedDirectory)
         {
-            var route = FirstBoundRoute(sharedDirectory);
-            if (route == null) return false;
             try
             {
-                string arguments = "--gemini-sidecar-session " + route.WorkId + " " +
-                    Quote(route.Gemini) + " observe -";
-                var start = new ProcessStartInfo(installExe, arguments) {
+                var worker = new ConversationWorker(new WorkStore(Directory.GetParent(sharedDirectory).FullName,
+                    executable: installExe));
+                string profile = worker.BrowserProfile("Gemini"), config = worker.BrowserConfig("Gemini");
+                if (!Directory.Exists(profile) || !File.Exists(config)) return false;
+                string python = Environment.GetEnvironmentVariable("DAILY_WORK_DESK_PYTHON") ?? "python.exe";
+                string arguments = Quote(worker.ExtractReaderModule(false)) + " --backend-version-probe " +
+                    Quote(config) + " " + Quote(profile.TrimEnd(Path.DirectorySeparatorChar)) + " " + Quote(installExe);
+                var start = new ProcessStartInfo(python, arguments) {
                     UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardOutput = true, RedirectStandardError = true
                 };
                 using (var process = Process.Start(start))
                 {
-                    // Async read first so WaitForExit(25000) is a real bound even if the
-                    // demand-start handshake stalls; kill on timeout instead of hanging.
                     var stdout = process.StandardOutput.ReadToEndAsync();
                     var stderr = process.StandardError.ReadToEndAsync();
-                    if (!process.WaitForExit(25000))
+                    if (!process.WaitForExit(20000))
                     {
-                        try { process.Kill(); } catch { }
+                        try { process.Kill(); } catch (InvalidOperationException) { }
                         return false;
                     }
-                    return !String.IsNullOrWhiteSpace(stdout.Result);
+                    if (process.ExitCode != 0) return false;
+                    var response = new System.Web.Script.Serialization.JavaScriptSerializer()
+                        .Deserialize<Dictionary<string, string>>(stdout.Result);
+                    string kind, hash;
+                    return response != null && response.TryGetValue("Kind", out kind) && kind == "version-probe" &&
+                        response.TryGetValue("ModuleHash", out hash) && !String.IsNullOrEmpty(hash) &&
+                        String.Equals(hash, WebBackendLifecycle.EmbeddedReaderModuleHash(), StringComparison.OrdinalIgnoreCase);
                 }
             }
-            catch { return false; }
-        }
-
-        private static Route FirstBoundRoute(string sharedDirectory)
-        {
-            string dataDir = Directory.GetParent(sharedDirectory).FullName;
-            string path = Path.Combine(dataDir, "coordination-route.json");
-            if (!File.Exists(path)) return null;
-            try
-            {
-                var serializer = new System.Web.Script.Serialization.JavaScriptSerializer {
-                    MaxJsonLength = 8 * 1024 * 1024, RecursionLimit = 32 };
-                var doc = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
-                object routes;
-                if (doc == null || !doc.TryGetValue("WorkRoutes", out routes) || routes == null) return null;
-                foreach (KeyValuePair<string, object> entry in (Dictionary<string, object>)routes)
-                {
-                    var work = entry.Value as Dictionary<string, object>;
-                    if (work == null) continue;
-                    object gemini;
-                    if (!work.TryGetValue("Gemini", out gemini) || gemini == null) continue;
-                    string target = gemini.ToString();
-                    if (!target.StartsWith("https://gemini.google.com/app/", StringComparison.OrdinalIgnoreCase)) continue;
-                    return new Route { WorkId = entry.Key, Gemini = target };
-                }
-            }
-            catch { }
-            return null;
+            catch (Exception) { return false; }
         }
 
         private static string Quote(string value)

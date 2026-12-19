@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -1392,7 +1392,7 @@ namespace DailyWorkDesk
 
         private Button BuildConversationCopyButton(string original, string label, Func<string, Task<bool>> writeClipboard, bool taskGroupStyle = false)
         {
-            var button = taskGroupStyle ? TaskGroupButton("", "#202938", "#3A4B63", "#C6D8EF") : MakeActionButton("", "#FFFFFF", "#64748B", "#CBD5E1");
+            var button = taskGroupStyle ? TaskGroupButton("", "#FFFFFF", "#D3D8E0", "#43516A") : MakeActionButton("", "#FFFFFF", "#64748B", "#CBD5E1");
             button.Width = 26;
             button.Height = 24;
             if (taskGroupStyle) button.MinHeight = 24;
@@ -1434,7 +1434,7 @@ namespace DailyWorkDesk
                     return;
                 }
                 icon.Data = Geometry.Parse("M 2,7.5 L 5.5,11 L 13,3.5");
-                if (!SystemParameters.HighContrast) button.Background = CreateBrush(taskGroupStyle ? "#293B4D" : "#F1F3F6");
+                if (!SystemParameters.HighContrast) button.Background = CreateBrush(taskGroupStyle ? "#DFF5EB" : "#F1F3F6");
                 button.ToolTip = "已复制";
                 AutomationProperties.SetItemStatus(button, "已复制");
                 reset.Stop();
@@ -1508,9 +1508,42 @@ namespace DailyWorkDesk
                     addFile(ConversationDisplay.LinkTarget(path));
             }
             foreach (var path in message.DisplayFiles ?? new string[0]) addFile(ConversationDisplay.LinkTarget(path));
+            if (message.VerifiedGeminiReply)
+                foreach (var path in message.LocalGeminiFiles ?? new string[0])
+                {
+                    if (!File.Exists(path)) continue;
+                    AddGeminiGeneratedImagePreview(body, path);
+                    addFile(ConversationDisplay.LinkTarget(path));
+                }
+            if (message.GeminiArtifactNeedsOriginal && message.VerifiedGeminiReply)
+                body.Children.Add(FollowText(GeminiHistoryCheck.Pending(message), "#64748B"));
             foreach (var link in display.Links) addFile(link);
             foreach (var link in artifacts.Keys) addFile(link);
             return seen;
+        }
+
+        private static void AddGeminiGeneratedImagePreview(Panel panel, string path, Action<Image> configure = null)
+        {
+            if (!new[] { ".png", ".jpg", ".gif", ".webp" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)) return;
+            try
+            {
+                var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                bitmap.DecodePixelWidth = 720;
+                bitmap.UriSource = new Uri(path, UriKind.Absolute);
+                bitmap.EndInit();
+                bitmap.Freeze();
+                var image = new Image { Source = bitmap, MaxWidth = 720, MaxHeight = 400,
+                    Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left,
+                    Margin = new Thickness(0, 6, 0, 0) };
+                if (configure != null) configure(image);
+                panel.Children.Add(image);
+            }
+            catch (IOException) { }
+            catch (NotSupportedException) { }
+            catch (ArgumentException) { }
+            catch (System.Runtime.InteropServices.COMException) { }
         }
 
         private Button BuildConversationReference(ConversationMessage reference)
@@ -1548,7 +1581,7 @@ namespace DailyWorkDesk
             return jump;
         }
 
-        private void OpenConversationOriginal(ConversationMessage message)
+        private void OpenConversationOriginal(ConversationMessage message, string sourceWork = null)
         {
             var detail = new StackPanel { Margin = new Thickness(0, 0, 8, 6) };
             detail.Children.Add(FollowHeading(message.Author));
@@ -1568,13 +1601,13 @@ namespace DailyWorkDesk
             {
                 var source = MakeActionButton("打开原生对话", "#FFFFFF", "#1D4ED8", "#CBD5E1");
                 source.HorizontalAlignment = HorizontalAlignment.Left;
-                source.Click += delegate { OpenConversationSource(message.Source); };
+                source.Click += delegate { OpenConversationSource(message.Source,sourceWork); };
                 detail.Children.Add(source);
             }
             ShowFollowDetail("原始消息", ConversationScroll(detail, "原始消息滚动区域"));
         }
 
-        private void OpenConversationSource(string source)
+        private async void OpenConversationSource(string source, string sourceWork = null)
         {
             const string codexPrefix = "codex://threads/";
             Guid thread;
@@ -1588,10 +1621,9 @@ namespace DailyWorkDesk
             {
                 try
                 {
-                    var contact = WorkBindings.WorkBuddyContact(_services.Coordination.Route(), _conversationViewWork);
-                    if (!contact.Dedicated || contact.Target != source)
-                        throw new InvalidDataException("此条 WorkBuddy 原对话已不是该工作的当前绑定。");
-                    _services.Coordination.OpenBoundConversation(_conversationViewWork, WorkBuddyHistory.Provider);
+                    string selected = sourceWork ?? _conversationViewWork;
+                    if (String.IsNullOrEmpty(selected)) throw new InvalidDataException("请从原工作打开 WorkBuddy 对话。");
+                    await Task.Run(() => _services.Coordination.OpenBoundWebSource(WorkBuddyHistory.Provider,source,selected));
                 }
                 catch (Exception error) { ShowBanner(error.Message, true); }
             }
@@ -1600,7 +1632,14 @@ namespace DailyWorkDesk
                 try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(source) { UseShellExecute = true }); }
                 catch (Exception error) { ShowBanner(error.Message, true); }
             }
-            else UseWorkLink(source, true);
+            else
+            {
+                string target;
+                var provider = WorkBindings.WebSourceProvider(source,out target);
+                if (provider == null || sourceWork == null) { UseWorkLink(source,true); return; }
+                try { await Task.Run(() => _services.Coordination.OpenBoundWebSource(provider,target,sourceWork)); }
+                catch (Exception error) { ShowBanner(error.Message,true); }
+            }
         }
 
         private void OpenGeminiDeliveryQueue(string workId)

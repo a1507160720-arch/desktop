@@ -27,10 +27,10 @@ namespace DailyWorkDesk
             label.Children.Add(icon);
             label.Children.Add(new TextBlock { Text = "工作助手", VerticalAlignment = VerticalAlignment.Center });
             var button = new Button { Content = label, Template = template, Tag = false, Height = 38,
-                Cursor = Cursors.Hand, FontSize = 13.5, Padding = new Thickness(12, 0, 12, 0),
-                Margin = new Thickness(0, 4, 0, 6), HorizontalContentAlignment = HorizontalAlignment.Left,
+                Cursor = Cursors.Hand, FontSize = 13.5, Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(0, 0, 0, 2), HorizontalContentAlignment = HorizontalAlignment.Left,
                 VerticalContentAlignment = VerticalAlignment.Center, Background = Brushes.Transparent,
-                Foreground = CreateBrush("#CBD5E1") };
+                Foreground = CreateBrush(NavInk) };
             button.ToolTip = "打开工作助手（Ctrl+Shift+K）";
             AutomationProperties.SetName(button, "工作助手");
             AutomationProperties.SetAcceleratorKey(button, "Ctrl+Shift+K");

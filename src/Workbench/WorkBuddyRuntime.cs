@@ -109,6 +109,13 @@ namespace DailyWorkDesk
         public int? ProbeValidMinutes { get; set; }
         public int? ProbeRetryMinutes { get; set; }
         public int? BusyReviewMinutes { get; set; }
+        public int? QueueExpiryMinutes { get; set; }
+        public int? QuotaReviewMinutes { get; set; }
+        public bool AllowPaidFlashFallback { get; set; }
+        public int? FallbackIdleSeconds { get; set; }
+        internal int FallbackSeconds { get { return FallbackIdleSeconds ?? 60; } }
+        internal int QueueMinutes { get { return QueueExpiryMinutes ?? WorkBuddyQueuePolicy.MaxQueueMinutes; } }
+        internal int QuotaMinutes { get { return QuotaReviewMinutes ?? WorkBuddyQueuePolicy.DefaultQuotaMinutes; } }
         internal TimeSpan BusyReviewAge { get { return TimeSpan.FromMinutes(BusyReviewMinutes ?? 5); } }
 
         internal string EffectiveAuthFile { get { return String.IsNullOrWhiteSpace(AuthFilePath) ? DefaultAuthFile : AuthFilePath; } }
@@ -148,6 +155,9 @@ namespace DailyWorkDesk
                 throw new InvalidDataException("WorkBuddy 兜底策略包含无效选项。");
             if (BusyReviewMinutes.HasValue && (BusyReviewMinutes.Value < 3 || BusyReviewMinutes.Value > 60))
                 throw new InvalidDataException("WorkBuddy 忙闲核对阈值应为 3–60 分钟。");
+            WorkBuddyQueuePolicy.Validate(QueueMinutes, QuotaMinutes);
+            if (FallbackSeconds < 5 || FallbackSeconds > 300)
+                throw new InvalidDataException("WorkBuddy 切换后无进展等待时间应为 5–300 秒。");
             if (TransportMode != null && !TransportModes.Contains(TransportMode))
                 throw new InvalidDataException("WorkBuddy 传输实现包含无效选项。");
         }
@@ -196,7 +206,12 @@ namespace DailyWorkDesk
                 FallbackMode = EffectiveFallback,
                 TransportMode = EffectiveTransport,
                 ProbeValidMinutes = ValidMinutes,
-                ProbeRetryMinutes = RetryMinutes
+                ProbeRetryMinutes = RetryMinutes,
+                QueueExpiryMinutes = QueueMinutes,
+                QuotaReviewMinutes = QuotaMinutes,
+                AllowPaidFlashFallback = AllowPaidFlashFallback,
+                PaidFallbackModel = AllowPaidFlashFallback ? WorkBuddyOptions.PaidFlash : null,
+                FallbackIdleSeconds = FallbackSeconds
             };
         }
     }

@@ -70,16 +70,24 @@ namespace DailyWorkDesk
             bool demoRequested = args.Length > 0 && args[0] == "--demo";
             if (demoRequested) args = args.Skip(1).ToArray();
             Exception dispatcherFailure = null;
+            DesktopUiInstance desktop = null;
             try
             {
                 var domain = AppDomain.CurrentDomain;
                 bool demo;
                 runtimeDirectory = ResolveDataDirectory(domain.BaseDirectory, demoRequested, out demo);
                 string executable = Path.Combine(domain.BaseDirectory, domain.FriendlyName);
-                var store = new WorkStore(runtimeDirectory, executable: executable, demo: demo);
+                bool shared = !demo && !String.Equals(runtimeDirectory, Path.Combine(domain.BaseDirectory, "data"), StringComparison.OrdinalIgnoreCase);
                 bool settingsOnly = args.Length == 1 && args[0] == "--settings-only";
-                if (!settingsOnly && args.Length > 0) return RunCommand(store, args);
-                if (!demo && !settingsOnly)
+                bool previewOnly = shared && args.Length == 0 &&
+                    domain.FriendlyName.Equals("DailyWorkDesk-UiReviewLoop-Preview.exe", StringComparison.OrdinalIgnoreCase);
+                if (!settingsOnly && args.Length > 0)
+                    return RunCommand(new WorkStore(runtimeDirectory, executable: executable, demo: demo), args);
+                desktop = DesktopUiInstance.TryEnter(settingsOnly);
+                if (desktop == null) return 0;
+
+                var store = new WorkStore(runtimeDirectory, executable: executable, demo: demo);
+                if (!demo && !settingsOnly && !previewOnly)
                 {
                     WorkReadReceipts.InitializeBaseline(runtimeDirectory);
                     try { new DispatchQueue(store).ReconcileVerifiedGeminiFeedback(); }
@@ -87,14 +95,13 @@ namespace DailyWorkDesk
                     catch (UnauthorizedAccessException ex) { LogRuntimeFailure(ex); }
                     catch (InvalidDataException ex) { LogRuntimeFailure(ex); }
                 }
-                bool shared = !demo && !String.Equals(runtimeDirectory, Path.Combine(domain.BaseDirectory, "data"), StringComparison.OrdinalIgnoreCase);
                 bool testWindow = shared || demo || IsDesignPreview;
                 if (testWindow)
                 {
                     int status = SetCurrentProcessExplicitAppUserModelID("DailyWorkDesk.Desktop.Test");
                     if (status < 0) LogRuntimeFailure(Marshal.GetExceptionForHR(status));
                 }
-                using (var services = new AppServices(store, shared, startPolling: !settingsOnly))
+                using (var services = new AppServices(store, shared, startPolling: !settingsOnly && !previewOnly))
                 {
                     var application = new Application();
                     if (!SystemParameters.HighContrast) application.Resources.MergedDictionaries.Add(LoadWorkbenchChrome());
@@ -109,12 +116,24 @@ namespace DailyWorkDesk
                         LogRuntimeFailure(dispatcherFailure);
                     };
                     var window = new MainWindow(services, settingsOnly);
+                    desktop.Listen(window, settingsOnly);
                     if (settingsOnly) return application.Run(window);
+                    if (previewOnly)
+                    {
+                        // Shared preview runs its opted-in UI loop only. The installed app owns all other workers.
+                        using (var previewStop = new System.Threading.CancellationTokenSource())
+                        {
+                            var review = new ConversationWorker(store).StartUiReviewPolling(previewStop.Token);
+                            try { return application.Run(window); }
+                            finally { previewStop.Cancel(); review.GetAwaiter().GetResult(); }
+                        }
+                    }
                     // Official installation only: bring the long-lived web backend into the
                     // release lifecycle, then show its real state in the system tray.
                     WebBackendTray webBackendTray = null;
                     if (!testWindow && ConversationWorker.BackgroundEnabled(store))
                     {
+                        window.EnableGroupReplyAlerts();
                         string sharedDir = Path.Combine(store.DirectoryPath, "shared-conversations");
                         try
                         {
@@ -127,10 +146,11 @@ namespace DailyWorkDesk
                         }
                         catch (Exception trayError) { LogRuntimeFailure(trayError); }
                     }
-                    ConversationWorker.StartOnOpen(store);
+                    if (!shared || !domain.FriendlyName.Equals("DailyWorkDesk-WakeFast-1210.exe", StringComparison.OrdinalIgnoreCase))
+                        ConversationWorker.StartOnOpen(store);
                     using (var listening = new System.Threading.CancellationTokenSource())
                     {
-                        var buddy = WorkBuddyHistory.Listen(store, listening.Token);
+                        var buddy = ConversationWorker.BackgroundEnabled(store) ? WorkBuddyHistory.Listen(store, listening.Token) : System.Threading.Tasks.Task.FromResult(0);
                         try { return application.Run(window); }
                         finally
                         {
@@ -146,6 +166,10 @@ namespace DailyWorkDesk
                 if (args.Length > 0) Write(Console.OpenStandardError(), error.Message);
                 else MessageBox.Show(error.Message, "每日工作台 · 无法打开", MessageBoxButton.OK, MessageBoxImage.Error);
                 return 1;
+            }
+            finally
+            {
+                if (desktop != null) desktop.Dispose();
             }
         }
 
@@ -206,6 +230,141 @@ namespace DailyWorkDesk
             try
             {
                 var json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
+                if (args[0] == "--codex-dot-desktop-receiver" && !store.IsDemo)
+                {
+                    if (args.Length != 1 && args.Length != 3)
+                        throw new ArgumentException("用法：--codex-dot-desktop-receiver [对话ID 标题]");
+                    var receiver = args.Length == 1 ? CodexDotDesktopWorker.Read(store) :
+                        CodexDotDesktopWorker.Configure(store, args[1], args[2]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(receiver));
+                    return 0;
+                }
+                if (args[0] == "--codex-dot-desktop-relay-pending" && args.Length == 2 && !store.IsDemo)
+                {
+                    Write(Console.OpenStandardOutput(), json.Serialize(new CodexDesktopRelay(store).PendingDotWake(args[1])));
+                    return 0;
+                }
+                if ((args[0] == "--codex-dot-desktop-relay-claim" || args[0] == "--codex-dot-desktop-relay-confirm") &&
+                    args.Length == 4 && !store.IsDemo)
+                {
+                    var relay = new CodexDesktopRelay(store);
+                    object result = args[0] == "--codex-dot-desktop-relay-claim"
+                        ? relay.ClaimDotWake(args[1], args[2], args[3])
+                        : relay.ConfirmDotWake(args[1], args[2], args[3]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(result));
+                    return 0;
+                }
+                if ((args[0] == "--codex-ticket-desktop-relay-claim" || args[0] == "--codex-ticket-desktop-relay-confirm") &&
+                    args.Length == 5 && !store.IsDemo)
+                {
+                    var relay = new CodexDesktopRelay(store);
+                    var result = args[0] == "--codex-ticket-desktop-relay-claim"
+                        ? relay.ClaimTicket(args[1], args[2], args[3], args[4])
+                        : relay.ConfirmTicket(args[1], args[2], args[3], args[4]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(result));
+                    return 0;
+                }
+                if (args[0].StartsWith("--ui-coordination-pilot-", StringComparison.Ordinal) && !store.IsDemo)
+                {
+                    var pilot = new UiCoordinationPilot(store);
+                    UiPilotRun result;
+                    if (args[0] == "--ui-coordination-pilot-start" && args.Length == 8)
+                        result = pilot.Start(args[1], args[2], args[3], args[4], Int32.Parse(args[5], CultureInfo.InvariantCulture),
+                            Int32.Parse(args[6], CultureInfo.InvariantCulture), Int32.Parse(args[7], CultureInfo.InvariantCulture));
+                    else if (args[0] == "--ui-coordination-pilot-status" && args.Length == 2)
+                        result = pilot.Read(args[1]);
+                    else if (args[0] == "--ui-coordination-pilot-tick" && args.Length == 2)
+                        result = pilot.Tick(args[1]);
+                    else if (args[0] == "--ui-coordination-pilot-pause" && args.Length == 2)
+                        result = pilot.Pause(args[1]);
+                    else throw new ArgumentException("用法：--ui-coordination-pilot-start <工作> <原帖> <Codex工单> <页面> <周期分钟> <检查分钟> <补救上限>；--ui-coordination-pilot-status|tick|pause <原帖>");
+                    Write(Console.OpenStandardOutput(), json.Serialize(result));
+                    return 0;
+                }
+                if (args[0].StartsWith("--ui-review-loop-", StringComparison.Ordinal))
+                {
+                    if (args[0] == "--ui-review-loop-worker" && args.Length == 1 && !store.IsDemo)
+                    {
+                        new ConversationWorker(store).StartUiReviewPolling(System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                        return 0;
+                    }
+                    var loop = new UiReviewLoop(store);
+                    if (args[0] == "--ui-review-loop-members" && args.Length == 2)
+                    {
+                        var flowQueue = new DispatchQueue(store);
+                        var flowCoord = new Coordination(store);
+                        var flowChat = new SharedConversation(store,flowCoord,flowQueue);
+                        var members = new GroupFlowParticipants(store,flowCoord,flowChat,flowQueue);
+                        Write(Console.OpenStandardOutput(),json.Serialize(members.Choices(args[1])));
+                    }
+                    else if (args[0] == "--ui-review-loop-status" && args.Length == 2)
+                        Write(Console.OpenStandardOutput(), json.Serialize(loop.ReadStatus(args[1])));
+                    else if (args[0] == "--ui-review-loop-plan" && args.Length == 2)
+                        Write(Console.OpenStandardOutput(), json.Serialize(loop.ReadPlan(args[1])));
+                    else if (args[0] == "--ui-review-loop-verify-dot" && args.Length == 3 && !store.IsDemo)
+                        Write(Console.OpenStandardOutput(), json.Serialize(loop.VerifyDotAuthorization(store, args[1], args[2])));
+                    else if (args[0] == "--ui-review-loop-save" && args.Length == 3 && args[2] == "--manual")
+                        loop.Save(json.Deserialize<UiReviewLoopPlan>(DotInputText(args[1], 32000)),true);
+                    else if (args[0] == "--ui-review-loop-save" && args.Length == 2)
+                        loop.Save(json.Deserialize<UiReviewLoopPlan>(DotInputText(args[1], 32000)));
+                    else if (args[0] == "--ui-review-loop-enable" && args.Length == 2)
+                    {
+                        if (store.IsDemo) throw new InvalidOperationException("演示数据不启用真实循环。");
+                        loop.SetEnabled(args[1], true, new UiReviewLoopTransport(store));
+                    }
+                    else if (args[0] == "--ui-review-loop-pause" && args.Length == 2)
+                        loop.SetEnabled(args[1], false);
+                    else if (args[0] == "--ui-review-loop-tick" && args.Length == 2 && !store.IsDemo)
+                        Write(Console.OpenStandardOutput(), json.Serialize(loop.Tick(args[1], new UiReviewLoopTransport(store), manual: true)));
+                    else if (args[0] == "--ui-review-loop-retry" && args.Length == 2 && !store.IsDemo)
+                        loop.RetryBlocked(args[1], new UiReviewLoopTransport(store));
+                    else if (args[0] == "--ui-review-loop-prepare-dot-wake" && args.Length == 3 && !store.IsDemo)
+                        Write(Console.OpenStandardOutput(), json.Serialize(loop.PrepareDotWake(store, args[1], args[2])));
+                    else throw new ArgumentException("用法：--ui-review-loop-status <工作ID> | --ui-review-loop-plan <工作ID> | --ui-review-loop-verify-dot <工作ID> <原帖子单ID> | --ui-review-loop-save <配置JSON文件> | --ui-review-loop-enable <工作ID> | --ui-review-loop-pause <工作ID> | --ui-review-loop-tick <工作ID>");
+                    return 0;
+                }
+                if (args[0] == "--gpt-key-balance")
+                {
+                    if (store.IsDemo || args.Length > 2)
+                        throw new InvalidDataException("用法：--gpt-key-balance [已有密钥配置 ID]");
+                    var reading = GptApiBalance.Inspect(store, args.Length == 2 ? args[1] : null);
+                    Write(Console.OpenStandardOutput(), json.Serialize(new {
+                        Provider = "Gpt", reading.Value, reading.Detail, reading.Warning,
+                        CheckedUtc = reading.CheckedUtc.ToString("o")
+                    }));
+                    return 0;
+                }
+                if (args[0] == "--group-usage" && !store.IsDemo)
+                {
+                    if (!String.Equals(store.DirectoryPath,Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"data"),StringComparison.OrdinalIgnoreCase) ||
+                        args.Length != 2 || !store.Read(WorkStore.Now.Date).Work.Any(w => w.WorkId == args[1]))
+                        throw new InvalidDataException("用法：--group-usage <已有工作ID>");
+                    Write(Console.OpenStandardOutput(), json.Serialize(GroupUsageProviders.Inspect(store,args[1])));
+                    return 0;
+                }
+                if (args[0].StartsWith("--task-knowledge-", StringComparison.Ordinal))
+                {
+                    if (args.Length < 2 || !store.Read(WorkStore.Now.Date).Work.Any(w => w.WorkId == args[1]))
+                        throw new InvalidDataException("指定任务不存在。");
+                    var kb = new TaskKnowledge(store.DirectoryPath);
+                    string expected = args.Length == 4 ? args[3] : null;
+                    object result;
+                    bool ok = true;
+                    if (args[0] == "--task-knowledge-status" && args.Length == 2) result = kb.Status(args[1]);
+                    else if (args[0] == "--task-knowledge-files" && args.Length == 2) result = kb.LibraryStatus(args[1]);
+                    else if (args[0] == "--task-knowledge-import" && args.Length == 4)
+                        result = new { WorkId = args[1], Version = kb.Import(args[1], args[2], expected) };
+                    else if (args[0] == "--task-knowledge-lookup" && (args.Length == 3 || args.Length == 4))
+                        result = kb.Lookup(args[1], args[2], expected);
+                    else if (args[0] == "--task-knowledge-search" && (args.Length == 3 || args.Length == 4))
+                        result = kb.Search(args[1], args[2], expected);
+                    else if (args[0] == "--task-knowledge-lint" && (args.Length == 3 || args.Length == 4))
+                        result = kb.Lint(args[1], args[2], expected, out ok);
+                    else throw new ArgumentException("用法：--task-knowledge-status/files <任务> | --task-knowledge-import <任务> <JSON> <当前版本或-> | --task-knowledge-lookup/search/lint <任务> <词条/关键词/UTF8文件> [版本]");
+                    Write(Console.OpenStandardOutput(), json.Serialize(result));
+                    return ok ? 0 : 3;
+                }
+
                 if ((args[0] == "--pending-inbox-status" && args.Length == 1) ||
                     (args[0] == "--pending-inbox-reset" && args.Length == 2))
                 {
@@ -341,7 +500,9 @@ namespace DailyWorkDesk
                     var coordination = new Coordination(store);
                     var dispatch = new DispatchQueue(store);
                     var chat = new SharedConversation(store, coordination, dispatch);
-                    string target = chat.GeminiFirstBoundUrlForSettings(args[1]);
+                    var relay = new WebRelay(store,dispatch,coordination);
+                    string target = args[2] == "direct" ? relay.DirectReceiptTarget(args[1],args[3]) :
+                        chat.GeminiFirstBoundUrlForSettings(args[1]);
                     if (target == null || store.IsDemo) throw new InvalidDataException("未找到本工作已绑定的 Gemini 原对话。");
                     string owner = Guid.NewGuid().ToString("D");
                     var lease = GeminiTabLease.Run(store, target, owner, false, processScoped: true,
@@ -350,7 +511,7 @@ namespace DailyWorkDesk
                     try
                     {
                         bool recorded = args[2] == "direct"
-                            ? new WebRelay(store, dispatch, coordination).ReconcileDirectClickReceipt(args[1], args[3], args[4])
+                            ? relay.ReconcileDirectClickReceipt(args[1],args[3],args[4],target)
                             : chat.ReconcileSidecarClickReceipt(args[1], args[3], args[4]);
                         Write(Console.OpenStandardOutput(), json.Serialize(new { Recorded = recorded }));
                     }
@@ -408,7 +569,7 @@ namespace DailyWorkDesk
                     var coordination = new Coordination(store);
                     var chat = new SharedConversation(store, coordination, new DispatchQueue(store));
                     if (store.IsDemo || !ModelSettings.Read(store.DirectoryPath).AutoReconnectGemini ||
-                        coordination.WebUrlFor(args[1], "Gemini") != args[2] || !chat.PrefersDailyGemini(args[1], args[2]))
+                        !chat.BoundTo(args[1],"Gemini",args[2]) || !chat.PrefersDailyGemini(args[1], args[2]))
                         throw new InvalidDataException("日常 Chrome 的自动恢复设置或绑定已变化。");
                     bool requested = ConversationWorker.StartDailyChrome(args.Length == 4 ? args[2] : null);
                     Write(Console.OpenStandardOutput(), json.Serialize(new { Requested = requested }));
@@ -452,6 +613,8 @@ namespace DailyWorkDesk
                     }
                     Write(Console.OpenStandardOutput(), json.Serialize(new {
                         DefaultMode = settings.DefaultDailyGemini ? "daily" : "dedicated",
+                        SendCurrentOnly = settings.SendCurrentOnly,
+                        ReplaceDetachedTab = settings.ReplaceDetachedTab,
                         ReconnectEnabled = settings.AutoReconnectGemini,
                         NoProgressSeconds = 60 * settings.GeminiRecoveryInterval,
                         AttemptLimit = settings.GeminiRecoveryLimit }));
@@ -499,7 +662,10 @@ namespace DailyWorkDesk
                         bool openDaily = kind == "open-daily" && (key == "-" || reopenAfterClose || verifyDailyOpen || singleton) && !store.IsDemo;
                         string expectedUrl = kind == "model" || connectDailyBackup || openDaily ? coordination.WebUrlFor(id, "Gemini") :
                             conversation.GeminiFirstBoundUrlForSettings(id);
-                        if (expectedUrl == null || expectedUrl != target)
+                        bool historyOnly = kind == "history" && key == "-" && !store.IsDemo;
+                        var linkedBot = expectedUrl == target || (kind != "direct" && kind != "observe" && !openDaily && !historyOnly) ? null :
+                            conversation.BotRoutes.Find(id,"Gemini",target);
+                        if (linkedBot == null && (expectedUrl == null || expectedUrl != target))
                             throw new InvalidDataException("绑定原对话已变化。");
                         bool preferDaily = conversation.PrefersDailyGemini(id, target);
                         bool requireManagedGeminiControl = coordination.RequiresManagedGeminiControl(id);
@@ -508,15 +674,16 @@ namespace DailyWorkDesk
                         if (openDaily && !preferDaily) throw new InvalidDataException("该工作尚未切换到日常 Chrome。");
                         var queue = new DispatchQueue(store);
                         var mode = conversation.GeminiFirstState(id);
-                        bool sidecar = mode.Sidecar && conversation.GeminiFirstMatches(id, target);
+                        bool sidecar = linkedBot == null && mode.Sidecar && conversation.GeminiFirstMatches(id, target);
                         var requests = queue.Read();
-                        var geminiRequests = requests.Where(t => t.WorkId == id && t.Target == target && t.Destination == "Gemini").ToList();
+                        var geminiRequests = requests.Where(t => t.WorkId == id && t.Target == target && t.Destination == "Gemini" &&
+                            (!WebRelay.IsDirectPending(t) || conversation.CurrentRequestTarget(t,true))).ToList();
                         var direct = kind == "direct" ? geminiRequests.SingleOrDefault(t => t.Id == key && WebRelay.IsDirectPending(t)) : null;
                         var relay = new WebRelay(store, queue, coordination);
                         if (direct != null && relay.ExpireUnsentDirect(direct)) direct = null;
                         var pending = sidecar && kind == "reply" ? mode.SidecarReplies.SingleOrDefault(r =>
                             r.BatchId == key && conversation.CanSendGeminiSidecarReply(id, mode, r)) : null;
-                        var active = direct == null && pending == null ? null :
+                        var active = direct == null && pending == null && !openDaily && !connectDailyBackup ? null :
                             conversation.ActiveGeminiPreparation(id, target, mode, geminiRequests);
                         if (active != null && (pending != null || direct != null && relay.IsDirectAwaitingSend(direct)))
                         {
@@ -546,11 +713,33 @@ namespace DailyWorkDesk
                         var settings = ModelSettings.Read(store.DirectoryPath);
                         var selection = settings.GeminiSelection();
                         bool applyModel = !store.IsDemo && kind == "model" && key == "-" && selection != null;
-                        if (direct == null && pending == null && !applyModel && !connectDailyBackup && !openDaily && !((sidecar || preferDaily) && kind == "observe" && key == "-"))
+                        if (direct == null && pending == null && !applyModel && !connectDailyBackup && !openDaily && !((sidecar || preferDaily) && kind == "observe" && key == "-") && !(historyOnly && preferDaily))
                             throw new InvalidDataException("没有与本轮匹配的原页操作。");
+                        bool sendCurrentOnly = settings.SendCurrentOnly && (direct != null && relay.CanPrepareDirect(direct) ||
+                            pending != null && !deferSidecar && uploadPreflightCode == null);
                         var recentAttemptCutoff = WorkStore.Now.AddMinutes(-settings.GeminiRecoveryInterval);
                         var uploadAttempt = pending == null || pending.Delivery == null ? null : pending.Delivery.Attempts.LastOrDefault();
-                        outcome = new { workId = id, target, appliedGeminiWorkflow = coordination.ReadGeminiWorkflow(), executable = store.CommandExecutable,
+                        // Capability applies only to this work, member, link and live operation.
+                        bool repairRequested = (openDaily && key == "-") || connectDailyBackup ||
+                            (direct != null && relay.CanPrepareDirect(direct)) ||
+                            (pending != null && !deferSidecar && uploadPreflightCode == null);
+                        bool activePreparation = active != null || mode.GeminiUrl == target &&
+                            mode.SidecarReplies.Any(r => r.NativeId == null && r.Delivery != null &&
+                                (r.Delivery.State == "preparing" || r.Delivery.State == "waiting" &&
+                                    SharedConversation.LatestGeminiUploadResume(r) != null) &&
+                                conversation.CanSendGeminiSidecarReply(id, mode, r));
+                        bool replaceDetachedTab = repairRequested && settings.ReplaceDetachedTab && !store.IsDemo &&
+                            preferDaily && !requireManagedGeminiControl && !activePreparation &&
+                            (pending == null || SharedConversation.LatestGeminiUploadResume(pending) == null) &&
+                            (uploadAttempt == null || !String.IsNullOrEmpty(uploadAttempt.Outcome)) &&
+                            !geminiRequests.Any(r => relay.HasUnconfirmedDirectAttemptSince(r, recentAttemptCutoff)) &&
+                            !(mode.GeminiUrl == target && mode.SidecarReplies.Any(r => {
+                                DateTimeOffset claimedAt;
+                                return r.Claimed && !r.UploadNotClicked && r.NativeId == null &&
+                                    SharedConversation.TryBeijingTime(r.ClaimedAt, out claimedAt) && claimedAt >= recentAttemptCutoff;
+                            }));
+                        outcome = new { workId = id, target, botScope = linkedBot == null ? null : linkedBot.Key, appliedGeminiWorkflow = coordination.ReadGeminiWorkflow(), executable = store.CommandExecutable,
+                            sendCurrentOnly, detachedTabPolicy = settings.ReplaceDetachedTab, replaceDetachedTab, activePreparation,
                             uploadPreflightCode, uploadPreflightBatchId = uploadPreflightCode == null ? null : pending.BatchId,
                             pending = deferSidecar || pending == null || uploadPreflightCode != null ? null : new {
                                 pending.BatchId, pending.Text, pending.Files, pending.RegisteredUpload, pending.UploadHashes,
@@ -559,20 +748,20 @@ namespace DailyWorkDesk
                                 UploadAttemptPageEpoch = uploadAttempt == null ? null : uploadAttempt.PageEpoch,
                                 UploadResume = SharedConversation.LatestGeminiUploadResume(pending)
                             },
-                             disposableImageDrafts = pending == null || !pending.RegisteredUpload || deferSidecar ? null :
+                             disposableImageDrafts = sendCurrentOnly || pending == null || !pending.RegisteredUpload || deferSidecar ? null :
                                  mode.SidecarReplies.Where(r => r.RegisteredUpload && r.BatchId != pending.BatchId &&
                                      r.Delivery != null && (r.NativeId != null && r.Delivery.State == "delivered" ||
                                          r.NativeId == null && !r.Claimed && (r.Delivery.State == "blocked" || r.Delivery.State == "expired")))
                                      .Select(r => new { r.BatchId, Attempt = r.Delivery.Attempts.LastOrDefault() })
                                      .Where(x => x.Attempt != null).ToDictionary(x => "reply:" + x.BatchId, x => x.Attempt.Id,
                                          StringComparer.Ordinal),
-                             protectedDraftTexts = pending == null || !pending.RegisteredUpload || deferSidecar ? null :
+                             protectedDraftTexts = sendCurrentOnly || pending == null || !pending.RegisteredUpload || deferSidecar ? null :
                                  geminiRequests.Where(r => r.GeminiQuestionReceipt == null && WebRelay.IsDirectPending(r) &&
                                          !relay.IsDirectAwaitingSend(r)).Select(r => r.Body)
                                      .Concat(mode.SidecarReplies.Where(r => r.Claimed && !r.UploadNotClicked && r.NativeId == null)
                                          .Select(r => r.Text)).Select(text => text ?? String.Empty)
                                      .Distinct(StringComparer.Ordinal).ToArray(),
-                            deferSidecar, reopenAfterClose, verifyDailyOpen, requireManagedGeminiControl,
+                            deferSidecar, reopenAfterClose, verifyDailyOpen, requireManagedGeminiControl, historyOnly,
                             singletonCount = singleton ? (int?)requestedCount : null,
                             managedRecoveryBlocked = requireManagedGeminiControl && (mode.SidecarReplies.Any(r =>
                                 r.NativeId == null && (r.ClickNativeId != null || r.Claimed && !r.UploadNotClicked)) ||
@@ -587,20 +776,20 @@ namespace DailyWorkDesk
                             dailyBackupAfterRetries = Math.Min(ModelSettings.GeminiDailyBackupRetries, settings.GeminiRecoveryLimit),
                             autoReconnectLimit = settings.GeminiRecoveryLimit,
                             autoReconnectIntervalSeconds = settings.GeminiRecoveryInterval * 60,
-                            recoveryRequestIds = settings.AutoReconnectGemini ? geminiRequests.Where(r => r.GeminiQuestionReceipt != null)
+                            recoveryRequestIds = !sendCurrentOnly && settings.AutoReconnectGemini ? geminiRequests.Where(r => r.GeminiQuestionReceipt != null)
                                 .GroupBy(r => r.GeminiQuestionReceipt, StringComparer.Ordinal)
                                 .ToDictionary(g => g.Key, g => g.Select(r => r.Id).ToArray(), StringComparer.Ordinal) : null,
-                            recoveryReturnIds = settings.AutoReconnectGemini && sidecar ? mode.SidecarReplies
+                            recoveryReturnIds = !sendCurrentOnly && settings.AutoReconnectGemini && sidecar ? mode.SidecarReplies
                                 .Where(r => r.NativeId != null).GroupBy(r => r.NativeId, StringComparer.Ordinal)
                                 .ToDictionary(g => g.Key, g => g.Select(r => r.BatchId).OrderBy(batchId => batchId, StringComparer.Ordinal).ToArray(),
                                     StringComparer.Ordinal) : null,
-                            recentUnverifiedReturn = mode.SidecarReplies.Any(r => {
+                            recentUnverifiedReturn = !sendCurrentOnly && mode.SidecarReplies.Any(r => {
                                 DateTimeOffset claimedAt, deadline;
                                 return r.Claimed && !r.UploadNotClicked && r.NativeId == null && r.AnchorId != null &&
                                     SharedConversation.TryBeijingTime(r.ClaimedAt, out claimedAt) && claimedAt >= recentAttemptCutoff &&
                                     (!r.RegisteredUpload || SharedConversation.TryGeminiSidecarDeadline(r, out deadline) && deadline > WorkStore.Now);
                             }),
-                            recentUnverifiedDirect = geminiRequests.Any(r => r != direct &&
+                            recentUnverifiedDirect = !sendCurrentOnly && geminiRequests.Any(r => r != direct &&
                                 relay.HasUnconfirmedDirectAttemptSince(r, recentAttemptCutoff)),
                             trackingDirectory = Path.Combine(store.DirectoryPath, "shared-conversations", "original-opening"),
                             module = new ConversationWorker(store).ExtractReaderModule(false),
@@ -721,15 +910,32 @@ namespace DailyWorkDesk
                             throw new InvalidOperationException("请先为本工作区启用后台归集。");
                         return new ConversationWorker(store).Run(args.Length == 2);
                     }
-                    if (args[0] == "--conversation-timeline" && args.Length == 2)
+                    if (args[0]=="--conversation-monitor-provision" && (args.Length==2 || (args.Length==3 && args[2]=="--observe-group")))
+                        result=new GroupMonitor(store).Provision(args[1],args.Length==3);
+                    else if (args[0]=="--conversation-monitor-status" && args.Length==2)
+                        result=new GroupMonitor(store).Status(args[1]);
+                    else if (args[0]=="--conversation-monitor-check" && args.Length==2)
+                        result=new GroupMonitor(store).CheckAgent(args[1]);
+                    else if (args[0]=="--conversation-monitor-when-busy" && args.Length==5 &&
+                             (args[4]=="on" || args[4]=="off"))
+                        result=new GroupMonitor(store).SetTemporaryPolicy(args[1],args[2],args[3],args[4]=="on");
+                    else if (args[0]=="--conversation-monitor-read" && args.Length==3)
+                        result=new GroupMonitor(store).Inspect(args[1],args[2]);
+                    else if (args[0]=="--conversation-monitor-pause" && args.Length==3)
+                        result=new GroupMonitor(store).Disable(args[1],args[2]);
+                    else if (args[0] == "--conversation-gemini-history" && (args.Length == 2 || args.Length == 3 && args[2] == "--refresh"))
+                        result = conversation.ReadGeminiHistory(args[1], args.Length == 3);
+                    else if (args[0] == "--conversation-timeline" && args.Length == 2)
                         result = new { Messages = conversation.Timeline(args[1]), Disagreements = conversation.Disputes(args[1]) };
                     else if (args[0] == "--conversation-timeline" && args.Length == 3 && args[2] == "--compressed")
                         result = new { Messages = conversation.CompressedTimeline(args[1]), Disagreements = conversation.Disputes(args[1]) };
                     else if (args[0] == "--conversation-group-post" && args.Length == 3)
-                        result = new WorkGroupLedger(store.DirectoryPath).Snapshot(args[1], args[2], w => conversation.Timeline(w, false), ticket => new DispatchQueue(store).Read().SingleOrDefault(q => q.Id == ticket));
+                        result = new WorkGroupLedger(store.DirectoryPath).Snapshot(args[1], args[2], w => conversation.Timeline(w, false), ticket => WorkGroupLedger.ReadScopedTickets(args[1], new[] { ticket }, new DispatchQueue(store), coordination).SingleOrDefault());
                     else if (args[0] == "--conversation-group-handoff-preview" && args.Length == 4)
                         result = new WorkGroupLedger(store.DirectoryPath).PreviewWorkBuddyHandoff(args[1], args[2], args[3],
-                            w => conversation.Timeline(w, false), ticket => new DispatchQueue(store).Read().SingleOrDefault(q => q.Id == ticket));
+                            w => conversation.Timeline(w, false), ticket => WorkGroupLedger.ReadScopedTickets(args[1], new[] { ticket }, new DispatchQueue(store), coordination).SingleOrDefault());
+                    else if (args[0] == "--conversation-register-gemini-generated-originals" && args.Length >= 4)
+                        result = conversation.RegisterVerifiedGeminiOriginalImages(args[1], args[2], args.Skip(3).ToArray());
                     else if (args[0] == "--conversation-register-gemini-local-files" && args.Length >= 4)
                         result = conversation.RegisterGeminiLocalFiles(args[1], args[2], args.Skip(3).ToArray());
                     else if (args[0] == "--conversation-gemini-summary" && args.Length == 3)
@@ -775,7 +981,12 @@ namespace DailyWorkDesk
                         conversation.Authorize(args[1]);
                         result = conversation.Policy(args[1]);
                     }
-                    else if (args[0] == "--conversation-enable" && args.Length <= 3)
+                    else if (args[0] == "--conversation-disable" && args.Length == 1)
+                    {
+                        ConversationWorker.Disable(store);
+                        result = new { Enabled = false };
+                    }
+                    else if ((args[0] == "--conversation-enable" || args[0] == "--conversation-enable-startup") && args.Length <= 3)
                     {
                         if (args.Length >= 2)
                         {
@@ -789,7 +1000,7 @@ namespace DailyWorkDesk
                             if (!Directory.Exists(profile)) throw new DirectoryNotFoundException("找不到静默归集的 Chrome 登录目录。");
                             Environment.SetEnvironmentVariable(ConversationWorker.BrowserProfileVariable, profile);
                         }
-                        conversation.EnableBackground();
+                        ConversationWorker.Enable(store, args[0] == "--conversation-enable-startup");
                         result = new { Enabled = !store.IsDemo };
                     }
                     else if ((args[0] == "--conversation-plan" || args[0] == "--conversation-send") && args.Length >= 3 && args.Length <= 6)
@@ -958,7 +1169,9 @@ namespace DailyWorkDesk
                             bool replyVerified = item.State == "待验收" || item.State == "完成";
                             return new {
                                 Ticket = item.Id, WorkId = item.WorkId, Target = item.Target,
-                                State = item.State, Enqueued = true, NativeDelivered = item.Delivered,
+                                State = item.State, DisplayState = WorkBuddyQueuePolicy.DisplayState(item),
+                                Enqueued = true, NativeDelivered = item.Delivered,
+                                NativeQuestionId = item.WorkBuddyNativeQuestionId, CreatedAt = item.CreatedAt,
                                 ReplyVerified = replyVerified, Incomplete = !replyVerified,
                                 Receipt = item.Receipt
                             };
@@ -974,6 +1187,15 @@ namespace DailyWorkDesk
                 if (args[0] == "--workbuddy-interfaces" && args.Length == 1)
                 {
                     Write(Console.OpenStandardOutput(), json.Serialize(WorkBuddyRuntime.Describe(store.DirectoryPath)));
+                    return 0;
+                }
+                if (args[0] == "--workbuddy-paid-flash" && args.Length == 2)
+                {
+                    if (args[1] != "on" && args[1] != "off") throw new ArgumentException("请指定 on 或 off。");
+                    var updated = WorkBuddyRuntimeSettings.Update(store.DirectoryPath, current =>
+                        current.AllowPaidFlashFallback = args[1] == "on");
+                    WorkBuddyRuntime.Record(store.DirectoryPath,"paid_flash",args[1]);
+                    Write(Console.OpenStandardOutput(), json.Serialize(updated.Describe()));
                     return 0;
                 }
                 if (args[0] == "--workbuddy-interfaces-set" && args.Length == 9)
@@ -1171,7 +1393,8 @@ namespace DailyWorkDesk
                     var relay = new WebRelay(store, new DispatchQueue(store), new Coordination(store), provider);
                     object result;
                     if (action == "read" && args.Length == 2) result = relay.Read(args[1]);
-                    else if (provider == "Gemini" && action == "queue" && args.Length == 2) result = relay.ReadGeminiQueue(args[1]);
+                    else if (provider == "Gemini" && action == "queue" && (args.Length == 2 || args.Length == 3))
+                        result = relay.ReadGeminiQueue(args[1],args.Length == 3 ? args[2] : null);
                     else if (action == "notify" && (args.Length == 2 || (args.Length == 3 && args[2] == "--include-existing-attachments")))
                         result = relay.Notify(args[1], args.Length == 3);
                     else if (provider == "Gemini" && action == "direct-claim" && (args.Length >= 3 && args.Length <= 6))
@@ -1229,6 +1452,10 @@ namespace DailyWorkDesk
                         result = coordination.ReadWorkBuddyDesignReview(args[1], args[2]);
                     else if (args[0] == "--assistant-create-work" && args.Length == 5)
                         result = WorkStore.Record(coordination.CreateRequestedWork(args[1], args[2], args[3], args[4]));
+                    else if (args[0] == "--assistant-finish-files" && args.Length >= 5)
+                        result = coordination.FinishAssistantFiles(args[1], args[2], ReplyMarkdown.InputFile(args[3]), args.Skip(4).ToArray());
+                    else if (args[0] == "--assistant-delivery-read" && args.Length == 3)
+                        result = coordination.ReadAssistantDelivery(args[1], args[2]);
                     else if ((args[0] == "--assistant-finish" || args[0] == "--assistant-finish-file") && (args.Length == 4 || args.Length == 5))
                         result = coordination.Acknowledge(args[1], Coordination.Resolved,
                             args[0] == "--assistant-finish-file" ? ReplyMarkdown.InputFile(args[2]) : args[2],
@@ -1248,6 +1475,56 @@ namespace DailyWorkDesk
                 {
                     var entries = new DispatchQueue(store).ReadFeedback(args[1]);
                     Write(Console.OpenStandardOutput(), json.Serialize(entries.Select(WorkStore.Record).ToList()));
+                    return 0;
+                }
+                if (args[0] == "--dot-codex-wake-relay" && args.Length == 3 &&
+                    (args[2] == "inspect" || args[2] == "arm"))
+                {
+                    if (store.IsDemo) throw new InvalidOperationException("演示数据不向 Slack 投递。");
+                    Write(Console.OpenStandardOutput(), json.Serialize(CodexDotWake.RelayGate(store, args[1], args[2] == "arm")));
+                    return 0;
+                }
+                if (args[0] == "--dot-codex-wake-route" && args.Length == 2 && !store.IsDemo)
+                {
+                    Write(Console.OpenStandardOutput(), json.Serialize(new CodexDesktopRelay(store).InspectDotReceiver(args[1])));
+                    return 0;
+                }
+                if (args[0] == "--dot-codex-wake-resolve" && args.Length == 2)
+                {
+                    if (store.IsDemo) throw new InvalidOperationException("演示数据没有唤醒索引。");
+                    Write(Console.OpenStandardOutput(), json.Serialize(CodexDotWake.Resolve(store.DirectoryPath,args[1])));
+                    return 0;
+                }
+
+                if (args[0] == "--dot-wake-input" && args.Length == 2)
+                {
+                    Write(Console.OpenStandardOutput(), json.Serialize(new DispatchQueue(store).ReadWakeInput(args[1])));
+                    return 0;
+                }
+                if (args[0] == "--dot-wake-complete-text" && args.Length == 4)
+                {
+                    string expected = DotInputText(args[2], ReplyMarkdown.BodyLimit);
+                    string reply = args[3] == "--silent" ? null : DotInputText(args[3], ReplyMarkdown.BodyLimit);
+                    Write(Console.OpenStandardOutput(), json.Serialize(new DispatchQueue(store).CompleteWakeText(args[1], expected, reply)));
+                    return 0;
+                }
+                if (args[0].StartsWith("--dot-group-", StringComparison.Ordinal))
+                {
+                    var queue = new DispatchQueue(store);
+                    RequestItem outcome;
+                    if (args[0] == "--dot-group-claim" && args.Length == 3)
+                        outcome = queue.ClaimGroupDotTask(args[1], args[2]);
+                    else if (args[0] == "--dot-group-finish" && args.Length >= 4)
+                        outcome = queue.FinishGroupDotTask(args[1], args[2],
+                            DotInputText(args[3], ReplyMarkdown.BodyLimit), args.Skip(4).ToArray());
+                    else if (args[0] == "--dot-group-recover-claim" && args.Length == 4 && !store.IsDemo)
+                        outcome = queue.RecoverGroupDotClaim(args[1], args[2], args[3]);
+                    else throw new InvalidDataException("Dot 群聊领单、回填或恢复命令无效。");
+                    if (args[0]=="--dot-group-claim")
+                        Write(Console.OpenStandardOutput(), json.Serialize(new { outcome.Id, outcome.WorkId, outcome.State, outcome.Receipt,
+                            GeminiHistoryCommand=GeminiHistoryCheck.Command(outcome.WorkId), GeminiHistoryUsage=GeminiHistoryCheck.Usage }));
+                    else
+                        Write(Console.OpenStandardOutput(), json.Serialize(new { outcome.Id, outcome.WorkId, outcome.State, outcome.Receipt }));
                     return 0;
                 }
                 if (args[0].StartsWith("--dot-task-", StringComparison.Ordinal) || args[0] == "--dot-execution-source")

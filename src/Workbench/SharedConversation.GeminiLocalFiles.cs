@@ -1,12 +1,20 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace DailyWorkDesk
 {
+    public sealed class GeminiGeneratedArtifact
+    {
+        public string Kind { get; set; }
+        public string Name { get; set; }
+        public string Data { get; set; }
+    }
+
     internal sealed partial class SharedConversation
     {
         internal sealed class GeminiLocalFile
@@ -97,6 +105,179 @@ namespace DailyWorkDesk
                 Write(GeminiLocalIndex(workId), index);
             });
             return new { WorkId = workId, MessageId = messageId, Source = "用户确认的本机原件", Files = entries };
+        }
+
+        internal object RegisterVerifiedGeminiOriginalImages(string workId, string nativeReplyId, string[] files)
+        {
+            var contact = Binding(workId).Contacts.SingleOrDefault(c => c.Agent == "Gemini");
+            if (contact == null || !contact.Dedicated || !CanCollect(workId, contact) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(nativeReplyId ?? "", @"\Ar_[0-9a-fA-F]{8,64}\z") ||
+                files.Length < 1 || files.Length > 4)
+                throw new InvalidDataException("请指定当前任务的专属 Gemini 原生回复与 1 至 4 张原图。");
+            var archived = new List<string>();
+            var responseId = NativeId("Gemini", contact.Target, "Gemini:" + nativeReplyId);
+            WithLock(workId, () => {
+                var source = Source(workId, "Gemini");
+                var rows = source == null || source.Thread != contact.Target ? null : source.Messages;
+                var reply = rows == null ? null : rows.SingleOrDefault(x => x.Id == responseId && x.VerifiedGeminiReply &&
+                    x.Author == "Gemini" && x.Source == contact.Target && x.Thread == contact.Target);
+                if (reply == null || !rows.Any(x => x.Id == reply.QuestionId && x.Author == "用户" &&
+                    x.Source == contact.Target && x.Thread == contact.Target))
+                    throw new InvalidDataException("未找到经过核验的原生问答，不归档。");
+                long budget = 12L * 1024 * 1024;
+                var artifacts = new List<GeminiGeneratedArtifact>();
+                var hashes = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var path in files)
+                {
+                    if (!Path.IsPathRooted(path) || path.StartsWith(@"\\", StringComparison.Ordinal))
+                        throw new InvalidDataException("只接受明确指定的本机原图。");
+                    var full = Path.GetFullPath(path);
+                    ValidateSidecarFile(full);
+                    var info = new FileInfo(full);
+                    if (info.Length <= 0 || info.Length > budget)
+                        throw new InvalidDataException("原图为空或超过归档上限。");
+                    byte[] body;
+                    using (var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        if (stream.Length <= 0 || stream.Length > budget)
+                            throw new InvalidDataException("原图大小已变化。");
+                        using (var copy = new MemoryStream()) { stream.CopyTo(copy); body = copy.ToArray(); }
+                    }
+                    var extension = Path.GetExtension(full).ToLowerInvariant();
+                    if (extension == ".jpeg") extension = ".jpg";
+                    if (!((extension == ".jpg" && StartsWith(body, new byte[] {255,216,255})) ||
+                        (extension == ".png" && StartsWith(body, new byte[] {137,80,78,71,13,10,26,10}))))
+                        throw new InvalidDataException("原图不是有效的 JPEG 或 PNG。");
+                    string hash;
+                    using (var stream = new MemoryStream(body)) hash = LocalAttachmentHash(stream);
+                    if (!hashes.Add(hash)) throw new InvalidDataException("选择的原图内容重复。");
+                    budget -= body.Length;
+                    artifacts.Add(new GeminiGeneratedArtifact { Kind="image", Name="Gemini 原图 " + (artifacts.Count+1) + extension,
+                        Data=Convert.ToBase64String(body) });
+                }
+                var scratch = new ConversationMessage { Id=reply.Id, VerifiedGeminiReply=true, QuestionId=reply.QuestionId };
+                CaptureGeminiGenerated(workId, scratch, artifacts.ToArray());
+                if (scratch.GeminiArtifactNeedsOriginal || scratch.LocalGeminiFiles == null ||
+                    scratch.LocalGeminiFiles.Length != artifacts.Count)
+                    throw new IOException("未保存全部原图，不修改已归档的回复。");
+                reply.LocalGeminiFiles = scratch.LocalGeminiFiles;
+                reply.GeminiOriginalImageCount = artifacts.Count;
+                reply.GeminiArtifactNeedsOriginal = false;
+                reply.GeminiPendingFiles = null;
+                Write(Path.Combine(WorkFolder(workId), "Gemini.json"), source);
+                archived.AddRange(reply.LocalGeminiFiles);
+            });
+            return new { WorkId=workId, ReplyId=responseId, Count=archived.Count, Files=archived };
+        }
+
+        private bool CaptureGeminiGenerated(string workId, ConversationMessage message, GeminiGeneratedArtifact[] assets)
+        {
+            if (!message.VerifiedGeminiReply || String.IsNullOrEmpty(message.QuestionId)) return false;
+            bool fallback = false, changed = false;
+            var local = (message.LocalGeminiFiles ?? new string[0]).ToList();
+            var pending = new List<string>();
+            long budget = 12 * 1024 * 1024;
+            foreach (var asset in assets.Take(8))
+            {
+                if (asset == null || (asset.Kind != "image" && asset.Kind != "document")) continue;
+                string name = asset.Name;
+                var label = PendingGeminiName(asset);
+                pending.Add(label);
+                try
+                {
+                    if (String.IsNullOrEmpty(name) || name.Length > 100 ||
+                        name != Path.GetFileName(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                        asset.Data == null || asset.Data.Length > Math.Ceiling(budget / 3.0) * 4)
+                    { fallback = true; continue; }
+                    var data = Convert.FromBase64String(asset.Data);
+                    if (data.Length == 0 || data.Length > budget) { fallback = true; continue; }
+                    var ext = Path.GetExtension(name).ToLowerInvariant();
+                    bool valid = asset.Kind == "image" ?
+                        (ext == ".png" && StartsWith(data, new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
+                        ext == ".jpg" && StartsWith(data, new byte[] { 255, 216, 255 }) ||
+                        ext == ".gif" && (StartsWith(data, Encoding.ASCII.GetBytes("GIF87a")) || StartsWith(data, Encoding.ASCII.GetBytes("GIF89a"))) ||
+                        ext == ".webp" && data.Length >= 12 && Encoding.ASCII.GetString(data, 0, 4) == "RIFF" && Encoding.ASCII.GetString(data, 8, 4) == "WEBP") :
+                        (ext == ".pdf" && StartsWith(data, Encoding.ASCII.GetBytes("%PDF-")) ||
+                        new[] { ".docx", ".xlsx", ".pptx" }.Contains(ext) && StartsWith(data, new byte[] { 80, 75, 3, 4 }) ||
+                        new[] { ".txt", ".md", ".csv" }.Contains(ext) && !data.Contains((byte)0));
+                    if (!valid) { fallback = true; continue; }
+                    string imageSlot = asset.Kind == "image" ? GeneratedImageSlot(name) : null;
+                    bool preview = imageSlot != null && name.Contains("（图片预览）");
+                    if (preview && local.Any(archived => !archived.Contains("（网页预览）") &&
+                        GeneratedImageSlot(Path.GetFileName(archived)) == imageSlot && File.Exists(archived)))
+                    { pending.Remove(label); continue; }
+                    budget -= data.Length;
+                    string hash;
+                    using (var input = new MemoryStream(data)) hash = LocalAttachmentHash(input);
+                    string path = GeminiLocalPath(workId, new GeminiLocalFile {
+                        MessageId = message.Id, Name = name, Hash = hash
+                    });
+                    if (!File.Exists(path))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(path));
+                        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        try { File.WriteAllBytes(tmp, data); File.Move(tmp, path); }
+                        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                    }
+                    ValidateSidecarFile(path);
+                    using (var copy = File.OpenRead(path))
+                        if (copy.Length != data.Length || LocalAttachmentHash(copy) != hash)
+                        { fallback = true; continue; }
+                    if (imageSlot != null)
+                        changed |= local.RemoveAll(old => GeneratedImageSlot(Path.GetFileName(old)) == imageSlot &&
+                            (old.Contains("（网页预览）") || (!preview && old.Contains("（图片预览）")))) != 0;
+                    if (!local.Contains(path, StringComparer.OrdinalIgnoreCase))
+                    { local.Add(path); changed = true; }
+                    pending.Remove(label);
+                }
+                catch (IOException) { fallback = true; }
+                catch (ArgumentException) { fallback = true; }
+                catch (FormatException) { fallback = true; }
+                catch (UnauthorizedAccessException) { fallback = true; }
+            }
+            if (changed) message.LocalGeminiFiles = local.ToArray();
+            // Count individual slots rather than files: two revisions of a
+            // document cannot stand in for an unavailable image on this reply.
+            var remaining = fallback ? pending.Where(label => !local.Any(path => File.Exists(path) &&
+                MatchesGeminiAsset(Path.GetFileName(path),label))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : new string[0];
+            if (!(message.GeminiPendingFiles ?? new string[0]).SequenceEqual(remaining) ||
+                message.GeminiArtifactNeedsOriginal != (remaining.Length > 0))
+            {
+                message.GeminiPendingFiles = remaining.Length == 0 ? null : remaining;
+                message.GeminiArtifactNeedsOriginal = remaining.Length > 0;
+                changed = true;
+            }
+            return changed;
+        }
+
+        private static string PendingGeminiName(GeminiGeneratedArtifact asset)
+        {
+            var name = asset.Name;
+            if (String.IsNullOrWhiteSpace(name) || name.Length > 100 ||
+                name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name == "." || name == "..")
+                return asset.Kind == "image" ? "Gemini 生成图片" : "Gemini 生成文件";
+            var slot = asset.Kind == "image" ? GeneratedImageSlot(name) : null;
+            return slot != null ? "Gemini 生成图片 " + slot : name;
+        }
+
+        private static bool MatchesGeminiAsset(string file, string label)
+        {
+            string slot = GeneratedImageSlot(file);
+            return String.Equals(file, label, StringComparison.OrdinalIgnoreCase) ||
+                (slot != null && label == "Gemini 生成图片 " + slot) ||
+                (slot == null && String.Equals(Path.GetFileNameWithoutExtension(file), label, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string GeneratedImageSlot(string name)
+        {
+            var match = Regex.Match(name ?? "", @"\AGemini 生成图片 ([1-8])(?:（(?:网页|图片)预览）)?\.(?:png|jpg|gif|webp)\z",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            return match.Success ? match.Groups[1].Value : null;
+        }
+
+        private static bool StartsWith(byte[] data, byte[] signature)
+        {
+            return data.Length >= signature.Length && data.Take(signature.Length).SequenceEqual(signature);
         }
 
         private void ApplyGeminiLocalFiles(string workId, Dictionary<string, ConversationMessage> rows)

@@ -10,7 +10,7 @@ using System.Web.Script.Serialization;
 
 namespace DailyWorkDesk
 {
-    internal sealed class WorkBuddyHistory
+    internal sealed partial class WorkBuddyHistory
     {
         internal const string Provider = "WorkBuddy";
         internal const string Generating = "生成中";
@@ -53,7 +53,7 @@ namespace DailyWorkDesk
                 if (owner != 1) return;
                 try
                 {
-                    while (!stop.IsCancellationRequested)
+                    while (!stop.IsCancellationRequested && ConversationWorker.BackgroundEnabled(store))
                     {
                         TryRead(() => Scan(null));
                         stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(2));
@@ -66,19 +66,22 @@ namespace DailyWorkDesk
         internal void Scan(string requestedWork)
         {
             var route = coordination.Route();
-            if (route == null || route.WorkRoutes == null || !route.WorkRoutes.Values.Any(entry => entry != null && entry.WorkBuddy != null)) return;
+            if (route == null || route.WorkRoutes == null) return;
             bool listenByDefault = ModelSettings.Read(store.DirectoryPath).DefaultWorkBuddyListening;
             var confirmedTickets = queue.Read().Where(IsVerifiedReplyTicket).ToLookup(ticket => ticket.WorkId, StringComparer.Ordinal);
             foreach (var work in store.Read(WorkStore.Now.Date).Work)
             {
                 if (requestedWork != null && requestedWork != work.WorkId) continue;
                 var buddy = WorkBindings.WorkBuddyContact(route, work.WorkId);
-                if (!buddy.Dedicated) continue;
                 TryRead(() => {
-                    if (conversation.WorkBuddyListeningOverride(work.WorkId) ?? listenByDefault)
-                        Refresh(work, route, buddy.Target, confirmedTickets[work.WorkId]);
-                    else
-                        Pause(work.WorkId, buddy.Target);
+                    var targets = conversation.BotRoutes.Joined(work.WorkId,Provider).Select(b => b.Target).ToList();
+                    if (buddy.Dedicated) targets.Insert(0,buddy.Target);
+                    foreach (var target in targets.Where(t=>monitorTarget==null || t==monitorTarget))
+                        TryRead(() => {
+                            if (conversation.WorkBuddyListeningOverride(work.WorkId) ?? listenByDefault)
+                                Refresh(work,route,target,confirmedTickets[work.WorkId]);
+                            else if (monitorTarget==null) Pause(work.WorkId,target);
+                        });
                 });
             }
         }
@@ -87,8 +90,8 @@ namespace DailyWorkDesk
         {
             string paused = target + "|" + ListeningPaused;
             string previous;
-            if (revisions.TryGetValue(workId, out previous) && previous == paused) return;
-            if (conversation.PauseWorkBuddyHistory(workId, target)) revisions[workId] = paused;
+            if (revisions.TryGetValue(workId+"|"+target, out previous) && previous == paused) return;
+            if (conversation.PauseWorkBuddyHistory(workId, target)) revisions[workId+"|"+target] = paused;
         }
 
         private static void TryRead(Action action)
@@ -148,7 +151,7 @@ namespace DailyWorkDesk
                 (session == null ? "" : session.Status) + "|" +
                 (file == null ? "" : file.Length + ":" + file.LastWriteTimeUtc.Ticks);
             string previous;
-            if (revisions.TryGetValue(work.WorkId, out previous) && previous == revision) return;
+            if (revisions.TryGetValue(work.WorkId+"|"+target, out previous) && previous == revision) return;
             if (path != null)
             {
                 // While the session is generating, the last log row is an intermediate progress
@@ -174,16 +177,19 @@ namespace DailyWorkDesk
                     if (source.State == Generating || source.State == "需核对 WorkBuddy 忙闲状态") source.WorkBuddyGeneratingQuestionId = latestQuestion;
                 }
             }
-            if (conversation.CollectWorkBuddyHistory(work.WorkId, source)) revisions[work.WorkId] = revision;
+            if(monitorTarget!=null) { monitorProof=GroupMonitorEvidence.Capture(Provider,source); return; }
+            if (conversation.CollectWorkBuddyHistory(work.WorkId, source)) revisions[work.WorkId+"|"+target] = revision;
         }
 
-        internal WorkBuddySession OpenDeliverySession(WorkEvent work, string target, out string path)
+        internal WorkBuddySession OpenDeliverySession(WorkEvent work, RequestItem request, out string path)
         {
             path = null;
             var binding = WorkBindings.Describe(coordination.Route(), work);
             var buddy = binding.Contacts.Single(contact => contact.Agent == Provider);
             var codexContact = binding.Contacts.Single(contact => contact.Agent == "Codex");
-            if (!buddy.Dedicated || buddy.Target != target || !codexContact.Dedicated) return null;
+            if (request.WorkId != work.WorkId || request.Destination != Provider || !codexContact.Dedicated ||
+                !conversation.BotRoutes.Matches(request,buddy.Dedicated ? buddy.Target : null)) return null;
+            var target = request.Target;
             var folder = CodexFolder(codexContact.Target, useCache: false);
             var session = WorkBuddySessions.Inspect(target, Path.Combine(home, "workbuddy.db"));
             if (session == null || !SameFolder(folder, session.Directory) || !Directory.Exists(folder)) return null;
@@ -259,6 +265,14 @@ namespace DailyWorkDesk
         internal static List<ConversationMessage> ReadLog(string path, string sessionId, string folder,
             bool includePending, out string latestQuestion, Func<ConversationMessage, bool> verifiedReply = null, bool strict = false)
         {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream, Encoding.UTF8))
+                return ReadNativeTurns(reader,sessionId,folder,includePending,out latestQuestion,verifiedReply,strict);
+        }
+
+        internal static List<ConversationMessage> ReadNativeTurns(TextReader reader, string sessionId, string folder,
+            bool includePending, out string latestQuestion, Func<ConversationMessage,bool> verifiedReply = null, bool strict = false)
+        {
             latestQuestion = null;
             var rows = new List<ConversationMessage>();
             var roots = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -267,9 +281,8 @@ namespace DailyWorkDesk
             ConversationMessage pending = null;
             string turnQuestion = null;
             var nativeQuestions = new Dictionary<string, string>(StringComparer.Ordinal);
+            var byQuestion = new Dictionary<string, ConversationMessage>(StringComparer.Ordinal);
             var delayedReplies = new Dictionary<string, ConversationMessage>(StringComparer.Ordinal);
-            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var reader = new StreamReader(stream, Encoding.UTF8))
             {
                 string line;
                 while ((line = reader.ReadLine()) != null)
@@ -288,6 +301,23 @@ namespace DailyWorkDesk
                     bool user = role == "user";
                     if (Text(row, "type") == "message" && cwd != null && (user || role == "assistant"))
                     {
+                        var meta = Value(row, "providerData") as Dictionary<string, object>;
+                        string request = Text(meta, "conversationRequestId");
+                        if (user && Object.Equals(true,Value(meta,"isCompactInternal")) &&
+                            Object.Equals(true,Value(meta,"isCompacted")) && !Object.Equals(true,Value(meta,"startsNewUserRequest")))
+                        {
+                            roots[id] = root;
+                            continue;
+                        }
+                        string originalQuestion;
+                        if (user && Object.Equals(true,Value(meta,"isMeta")) && Object.Equals(false,Value(meta,"startsNewUserRequest")) &&
+                            parent != null && root != null && root == latestQuestion && !String.IsNullOrEmpty(request) &&
+                            nativeQuestions.TryGetValue(request,out originalQuestion) && originalQuestion == root)
+                        {
+                            // A same-request CLI continuation is not a second user or a new turn boundary.
+                            roots[id] = root;
+                            continue;
+                        }
                         if (user)
                         {
                             // A user row is a turn boundary even when its text is client-injected context
@@ -302,18 +332,41 @@ namespace DailyWorkDesk
                         }
                         string text = MessageText(row, user);
                         string time = Timestamp(Value(row, "timestamp"));
+                        if (!user && Value(meta,"error") != null)
+                        {
+                            var failure = WorkBuddyFailure.FromNative(meta, Text(row,"status"), time);
+                            if (failure != null)
+                            {
+                                string exact;
+                                if (!String.IsNullOrEmpty(request) && nativeQuestions.TryGetValue(request,out exact) &&
+                                    exact != null && (parent == null || root == exact))
+                                {
+                                    ConversationMessage owner;
+                                    if (byQuestion.TryGetValue(exact,out owner))
+                                    {
+                                        owner.WorkBuddyFailure = failure;
+                                        if (pending != null && pending.QuestionId == exact) pending = null;
+                                        delayedReplies.Remove(exact);
+                                        rows.RemoveAll(r => r.Author == Provider && r.QuestionId == exact);
+                                        roots[id] = exact;
+                                    }
+                                }
+                                // A provider error envelope may have output_text, but never constitutes a reply.
+                                continue;
+                            }
+                        }
                         if (text != null && time != null)
                         {
                             var message = new ConversationMessage { Id = id, Author = user ? "用户" : Provider, Text = text,
                                 QuestionId = user ? null : root ?? "", RecordedAt = time,
-                                WorkBuddyRequestId = Text(Value(row, "providerData") as Dictionary<string, object>, "conversationRequestId"),
-                                WorkBuddyEffectiveModel = Text(Value(row, "providerData") as Dictionary<string, object>, "model") };
+                                WorkBuddyRequestId = request, WorkBuddyEffectiveModel = Text(meta, "model") };
                             if (user)
                             {
                                 // One desktop reply can span several assistant log rows (progress notes plus
                                 // the final answer). Keep only the last row of a turn so the shared timeline
                                 // records one reply per question, matching what the user sees in the client.
                                 latestQuestion = question = root = id;
+                                byQuestion[id] = message;
                                 rows.Add(message);
                                 if (!String.IsNullOrEmpty(message.WorkBuddyRequestId))
                                 {
@@ -336,6 +389,13 @@ namespace DailyWorkDesk
                                         (parent != null && root != null && root != nativeQuestion))
                                         continue;
                                     root = message.QuestionId = nativeQuestion;
+                                    ConversationMessage original;
+                                    if (byQuestion.TryGetValue(nativeQuestion,out original) && original.WorkBuddyFailure != null)
+                                    {
+                                        if (String.IsNullOrWhiteSpace(message.WorkBuddyEffectiveModel) ||
+                                            Text(row,"status") != "completed") continue;
+                                        original.WorkBuddyFailure = null;
+                                    }
                                     if (nativeQuestion != question)
                                     {
                                         message.WorkBuddyInterleavedReply = true;
@@ -550,12 +610,12 @@ namespace DailyWorkDesk
             bool paused = false;
             WithLock(workId, () => {
                 if (WorkBuddyListeningEnabled(workId)) return;
-                var source = Source(workId, WorkBuddyHistory.Provider);
+                var source = SourceForTarget(workId,WorkBuddyHistory.Provider,target);
                 if (source != null && source.Thread == target && source.State != WorkBuddyHistory.ListeningPaused)
                 {
                     source.State = WorkBuddyHistory.ListeningPaused;
                     source.WorkBuddyGeneratingQuestionId = null;
-                    Write(Path.Combine(WorkFolder(workId), WorkBuddyHistory.Provider + ".json"), source);
+                    Write(ConversationFile(workId,WorkBuddyHistory.Provider,target), source);
                 }
                 paused = true;
             });

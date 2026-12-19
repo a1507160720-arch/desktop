@@ -188,36 +188,45 @@ namespace DailyWorkDesk
             var current = _services.Coordination.CodexRouteFor(null);
             if (WorkAssistantLink(current) != WorkAssistantLink(route))
                 throw new InvalidDataException("工作助手绑定已变更，请核对发送目标。");
-            if (files.Length > 0)
+            if (files.Length > 0 || ModelSettings.Read(_services.DataDirectory).AutoSteerCodex)
             {
-                var ticket = _services.Coordination.RegisterAssistantAttachments(route.ThreadId, GetHandoffTitle(body), body, files);
+                var ticket = _services.Coordination.RegisterAssistantChat(route.ThreadId, GetHandoffTitle(body), body, files);
                 try
                 {
                     var sent = _services.Coordination.Notify(ticket.Id, false);
-                    bool received = sent.Latest.Note.StartsWith(CodexDirectDelivery.Started, StringComparison.Ordinal) ||
+                    bool received = sent.DesktopDelivery != null ||
+                        sent.Latest.Note.StartsWith(CodexDirectDelivery.Started, StringComparison.Ordinal) ||
                         sent.Latest.Note.StartsWith(CodexDirectDelivery.Steered, StringComparison.Ordinal);
-                    string status = received ? "Codex 已接收，附件已保存。" :
-                        sent.Latest.Status == Coordination.Queued ? "附件已保存，等待原对话接收。" : "附件已保存，原对话送达待核对。";
+                    string status = received ? "Codex 已接收。" :
+                        sent.Latest.Status == Coordination.Queued ? "已保存，等待原对话接收。" : "已保存，等待桌面送达回执。";
                     return Tuple.Create(true, status, ticket.Id);
                 }
                 catch (Exception error)
                 {
-                    return Tuple.Create(true, "附件已保存，投递待核对。 " + error.Message, ticket.Id);
+                    return Tuple.Create(true, "原单已保存，投递待核对。 " + error.Message, ticket.Id);
                 }
             }
             string receipt;
             var directory = AppDomain.CurrentDomain.BaseDirectory;
             bool accepted = _services.Coordination.GuideBoundCodex(current, directory, body, out receipt, openThread: false);
-            bool waiting = accepted && receipt != null && receipt.StartsWith(Coordination.QueuedAwaitingGuide, StringComparison.Ordinal);
-            return Tuple.Create(accepted, waiting ? "已进入原对话队列，正在核对引导。" :
+            bool waiting = accepted && Coordination.IsCodexQueueReceipt(receipt, current.ThreadId);
+            return Tuple.Create(accepted, waiting ? "已进入原对话队列，等待原对话接收。" :
                 accepted ? "Codex 已接收。" : receipt, (string)null);
         }
 
         internal static string AssistantAttachmentTicketId(string text)
         {
+            string relayTicket = null;
+            if (text.StartsWith("[DWD-CODEX-RELAY ", StringComparison.Ordinal))
+            {
+                var envelope = Regex.Match(text, @"\A\[DWD-CODEX-RELAY (work-[a-f0-9]{32})\]\r?\n");
+                if (!envelope.Success) return null;
+                relayTicket = envelope.Groups[1].Value;
+                text = text.Substring(envelope.Length);
+            }
             if (!text.StartsWith("任务 · 每日工作台「问 Codex」", StringComparison.Ordinal)) return null;
             var marker = Regex.Match(text, @" --coord-read (work-[0-9a-f]{32}) --with-guidance --as-thread ");
-            return marker.Success ? marker.Groups[1].Value : null;
+            return marker.Success && (relayTicket == null || relayTicket == marker.Groups[1].Value) ? marker.Groups[1].Value : null;
         }
 
         private Border RenderAssistantChatMessage(CodexChatMessage message, string thread)

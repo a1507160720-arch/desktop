@@ -30,12 +30,30 @@ namespace DailyWorkDesk
         public string DeepSeek { get; set; }
         public string Gemini { get; set; }
         public string GeminiThinking { get; set; }
+        public int? GroupUsageRefreshMinutes { get; set; }
+        public bool? GroupReplyPopup { get; set; }
+        public bool? GroupReplySound { get; set; }
+        public int? GroupReplyIntervalMinutes { get; set; }
+        internal GroupReplyAlertPolicy ReplyAlerts { get { return new GroupReplyAlertPolicy(this); } }
+        internal int UsageMinutes { get { return GroupUsageRefreshMinutes ?? GroupUsagePolicy.DefaultMinutes; } }
         public bool? GeminiAutoReconnect { get; set; }
+        public bool? DeepSeekAutoReconnect { get; set; }
+        public int? DeepSeekRecoveryAttempts { get; set; }
+        public int? DeepSeekRecoveryDelayMinutes { get; set; }
+        internal bool AutoReconnectDeepSeek { get { return DeepSeekAutoReconnect != false; } }
+        internal int DeepSeekRecoveryLimit { get { return DeepSeekRecoveryAttempts ?? GeminiReconnectLimit; } }
+        internal int DeepSeekRecoveryInterval { get { return DeepSeekRecoveryDelayMinutes ?? GeminiReconnectIntervalMinutes; } }
         public bool? GeminiAutoReclaimProcessLock { get; set; }
         public bool? GeminiDefaultDailyChrome { get; set; }
         public int? GeminiRecoveryAttempts { get; set; }
+        public bool? GeminiSendCurrentOnly { get; set; }
+        public bool? GeminiReplaceDetachedTab { get; set; }
+        internal bool ReplaceDetachedTab { get { return AutoReconnectGemini && GeminiReplaceDetachedTab != false; } }
+        internal bool SendCurrentOnly { get { return GeminiSendCurrentOnly != false; } }
         public int? GeminiAttachmentSettleSeconds { get; set; }
         public int? GeminiRecoveryDelayMinutes { get; set; }
+        public int? GroupUndoSeconds { get; set; }
+        public bool? CodexAutoSteer { get; set; }
         public bool? CodexDelegationListening { get; set; }
         public bool? GeminiResearchDelegation { get; set; }
         public bool? WorkBuddyListening { get; set; }
@@ -47,6 +65,7 @@ namespace DailyWorkDesk
         internal bool DefaultDailyGemini { get { return GeminiDefaultDailyChrome != false; } }
         internal int GeminiRecoveryLimit { get { return GeminiRecoveryAttempts ?? GeminiReconnectLimit; } }
         internal int GeminiRecoveryInterval { get { return GeminiRecoveryDelayMinutes ?? GeminiReconnectIntervalMinutes; } }
+        internal bool AutoSteerCodex { get { return CodexAutoSteer != false; } }
         internal bool DefaultCodexDelegationListening { get { return CodexDelegationListening != false; } }
         internal bool DefaultGeminiResearchDelegation { get { return GeminiResearchDelegation != false; } }
         internal bool DefaultWorkBuddyListening { get { return WorkBuddyListening != false; } }
@@ -81,11 +100,14 @@ namespace DailyWorkDesk
         private void Validate()
         {
             if (!GptChoices.Contains(Gpt) || !DeepSeekChoices.Contains(DeepSeek) ||
+                !GroupUsagePolicy.Intervals.Contains(UsageMinutes) ||
                 (Gemini != null && !GeminiChoices.Contains(Gemini)) ||
                 !ThinkingChoices.Contains(GeminiThinking) ||
                 AttachmentSettleSeconds < 0 || AttachmentSettleSeconds > GeminiMaxAttachmentSettleSeconds ||
                 GeminiRecoveryLimit < 1 || GeminiRecoveryLimit > 8 ||
                 GeminiRecoveryInterval < GeminiMinReconnectIntervalMinutes || GeminiRecoveryInterval > 10 ||
+                DeepSeekRecoveryLimit < 1 || DeepSeekRecoveryLimit > 8 ||
+                DeepSeekRecoveryInterval < GeminiMinReconnectIntervalMinutes || DeepSeekRecoveryInterval > 10 ||
                 (WorkBuddyModel != null && !WorkBuddyModels.Contains(WorkBuddyModel)) ||
                 (WorkBuddyPermission != null && !WorkBuddyPermissions.Contains(WorkBuddyPermission)))
                 throw new InvalidDataException("工作台模型设置包含无效选项。");
@@ -165,12 +187,32 @@ namespace DailyWorkDesk
 
     internal sealed class WorkBuddyOptions
     {
+        internal const string FreeFlash = "hy4flash-free", PaidFlash = "hy4flash";
+        private const string PaidRoute = "allow-paid-flash";
         internal readonly string Model, Permission;
-        internal WorkBuddyOptions(string model, string permission)
+        internal readonly bool PaidRouteAuthorized;
+        internal WorkBuddyOptions(string model, string permission, bool allowPaid = false)
         {
             Model = model;
             Permission = permission;
+            PaidRouteAuthorized = allowPaid && (model == FreeFlash || model == PaidFlash);
         }
+        internal bool AutoPaid { get { return PaidRouteAuthorized && Model == PaidFlash; } }
+        internal bool CanSwitch { get { return PaidRouteAuthorized && Model == FreeFlash; } }
+        internal string ModelArguments(bool realTurn)
+        {
+            return "--model " + Model + (realTurn && CanSwitch ? " --fallback-model " + PaidFlash : "");
+        }
+        internal bool StillAuthorized(WorkBuddyOptions configured, WorkBuddyRuntimeSettings runtime)
+        {
+            return Permission == configured.Permission && (PaidRouteAuthorized ?
+                runtime.AllowPaidFlashFallback && configured.Model == FreeFlash : Model == configured.Model);
+        }
+        internal string ReplyLabel(string observed)
+        {
+            return PaidRouteAuthorized && IsPaidFlash(observed) ? "Hy4 Flash（积分版）" : ModelLabel;
+        }
+        internal static bool IsPaidFlash(string model) { return model == PaidFlash || model == "hy4-flash"; }
         internal static WorkBuddyOptions Read(string directory)
         {
             var settings = ModelSettings.Read(directory);
@@ -182,16 +224,17 @@ namespace DailyWorkDesk
         internal bool MatchesPermission(string observed) { return observed == Permission || observed == CliPermission; }
         internal bool MatchesModel(string observed)
         {
-            return observed == Model || (Model == "hy4std" && observed == "hy4") ||
+            return observed == Model || (CanSwitch && IsPaidFlash(observed)) || (Model == "hy4std" && observed == "hy4") ||
                 (Model == "hy4flash" && observed == "hy4-flash") ||
                 (Model == "hy4flash-free" && observed == "hy4-flash-free");
         }
-        internal string Stamp { get { return " · " + Model + " · " + Permission; } }
+        internal string Stamp { get { return " · " + Model + " · " + Permission + (PaidRouteAuthorized ? " · " + PaidRoute : ""); } }
         internal static WorkBuddyOptions From(string[] fields, string legacyPermission)
         {
-            return fields.Length == 3 && ModelSettings.WorkBuddyModels.Contains(fields[1]) &&
+            bool paid = fields.Length == 4 && fields[3] == PaidRoute;
+            return (fields.Length == 3 || paid) && ModelSettings.WorkBuddyModels.Contains(fields[1]) &&
                 ModelSettings.WorkBuddyPermissions.Contains(fields[2]) ?
-                new WorkBuddyOptions(fields[1], fields[2]) : new WorkBuddyOptions("hy4std", legacyPermission);
+                new WorkBuddyOptions(fields[1], fields[2], paid) : new WorkBuddyOptions("hy4std", legacyPermission);
         }
     }
 }

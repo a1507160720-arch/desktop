@@ -529,7 +529,7 @@ namespace DailyWorkDesk
         private UIElement BuildWorkBuddyDelivery(RequestItem request)
         {
             var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
-            string detail = WorkBuddyDelivery.NotifiedCodex(request.Receipt) == null ? request.Receipt : WorkBuddyDelivery.ContactingCodex;
+            string detail = WorkBuddyDelivery.ComposerReceipt(request);
             if (!String.IsNullOrWhiteSpace(detail)) panel.Children.Add(FollowText(detail, "#475569"));
             var actions = new WrapPanel();
             panel.Children.Add(actions);
