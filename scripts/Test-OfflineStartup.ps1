@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$ScratchRoot = [IO.Path]::GetTempPath()
+    [string]$ScratchRoot = [IO.Path]::GetTempPath(),
+    [switch]$CommandLineOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,20 @@ function Get-StartupSnapshot {
 try {
     Copy-Item -LiteralPath $binary -Destination $candidate
     $startup = Get-StartupSnapshot
+    if ($CommandLineOnly) {
+        # The desktop session may already contain a live workbench. Never activate it.
+        $stdout = Join-Path $folder 'summary.json'
+        $stderr = Join-Path $folder 'summary.stderr'
+        $appProcess = Start-Process -FilePath $candidate -ArgumentList '--summary' -WorkingDirectory $folder -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        if (!$appProcess.WaitForExit(20000) -or $appProcess.ExitCode -ne 0) { throw 'Fresh workspace summary failed.' }
+        $appProcess.WaitForExit()
+        $summary = Get-Content -LiteralPath $stdout -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $summary.work -or $summary.work.Count -ne 0 -or $summary.changes.Count -ne 0) {
+            throw 'The portable app did not read an empty workspace.'
+        }
+        if ((Get-StartupSnapshot) -cne $startup) { throw 'Startup configuration changed.' }
+        return [pscustomobject]@{ result = 'PASS'; mode = 'command-line'; workItems = 0; startupConfigurationChanges = 0 }
+    }
     $appProcess = Start-Process -FilePath $candidate -WorkingDirectory $folder -WindowStyle Hidden -PassThru
     if (!$appProcess.WaitForInputIdle(12000) -or $appProcess.HasExited) { throw 'The desktop app did not reach its message loop.' }
 

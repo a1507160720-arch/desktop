@@ -29,13 +29,13 @@ try {
     & (Join-Path $root 'build.ps1') -Regression -OutputPath $regression
     Push-Location $folder
     try {
-        foreach ($case in @('--task-group-regression', '--dot-notice-regression', '--dot-multiple-attachment-regression',
+        foreach ($case in @('--task-group-picker-refresh-regression', '--task-group-regression', '--dot-notice-regression', '--dot-multiple-attachment-regression',
                 '--workbuddy-readiness-regression', '--workbuddy-interleaved-regression', '--web-backend-identity-regression')) {
             & $regression $case
             if ($LASTEXITCODE -ne 0) { throw "Regression failed: $case" }
         }
     } finally { Pop-Location }
-    if ($DesktopSmoke) {
+    if ($DesktopSmoke -or $env:GITHUB_ACTIONS -eq 'true') {
         & (Join-Path $PSScriptRoot 'Test-OfflineStartup.ps1') -Executable $candidate -ScratchRoot $parent
     }
 }

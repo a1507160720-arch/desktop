@@ -304,7 +304,7 @@ namespace DailyWorkDesk
             { return System.Windows.Data.Binding.DoNothing; }
         }
 
-        private static FrameworkElementFactory TaskGroupPickerUnreadPill(string name, bool selected)
+        private static FrameworkElementFactory TaskGroupPickerUnreadPill(string name)
         {
             var pill = new FrameworkElementFactory(typeof(Border), name);
             pill.SetValue(Border.BackgroundProperty, CreateBrush(WorkspacePalette.Red));
@@ -316,10 +316,8 @@ namespace DailyWorkDesk
             var count = new FrameworkElementFactory(typeof(TextBlock));
             count.SetValue(TextBlock.ForegroundProperty, CreateBrush("#FFF5F3"));
             count.SetValue(TextBlock.FontSizeProperty, 11.0);
-            var path = selected ? "SelectedItem.CountLabel" : "CountLabel";
-            var label = new System.Windows.Data.Binding(path) { TargetNullValue = "" };
-            var show = new System.Windows.Data.Binding(path) { Converter = new TaskGroupCountVisibility(), FallbackValue = Visibility.Collapsed };
-            if (selected) label.RelativeSource = show.RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent;
+            var label = new System.Windows.Data.Binding("Badge") { TargetNullValue = "" };
+            var show = new System.Windows.Data.Binding("Badge") { Converter = new TaskGroupCountVisibility(), FallbackValue = Visibility.Collapsed };
             count.SetBinding(TextBlock.TextProperty, label);
             pill.SetBinding(UIElement.VisibilityProperty, show);
             pill.AppendChild(count);
@@ -334,9 +332,9 @@ namespace DailyWorkDesk
             ScrollViewer.SetVerticalScrollBarVisibility(picker,ScrollBarVisibility.Auto);
             picker.ItemContainerStyle = GroupChannelStyle();
             var option = new FrameworkElementFactory(typeof(DockPanel));
-            var pill = TaskGroupPickerUnreadPill("MenuUnreadPill", false);
+            var pill = TaskGroupPickerUnreadPill("MenuUnreadPill");
             pill.SetValue(DockPanel.DockProperty, Dock.Right);
-            pill.SetValue(FrameworkElement.MarginProperty, new Thickness(4, 0, 1, 0));
+            pill.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 0, 1, 0));
             option.AppendChild(pill);
             var hash = new FrameworkElementFactory(typeof(TextBlock));
             hash.SetValue(TextBlock.TextProperty,"#");
@@ -946,7 +944,7 @@ namespace DailyWorkDesk
                 VerticalAlignment = VerticalAlignment.Stretch, ResizeDirection = GridResizeDirection.Columns,
                 ResizeBehavior = leftEdge ? GridResizeBehavior.PreviousAndCurrent : GridResizeBehavior.CurrentAndNext,
                 Background = Brushes.Transparent, Cursor = Cursors.SizeWE, ShowsPreview = true };
-            grip.ToolTip = leftEdge ? "拖动调整群聊文件栏宽度" : "拖动调整成员栏宽度";
+            grip.ToolTip = leftEdge ? "拖动调整群聊文件栏宽度" : "拖动调整群聊和成员栏宽度";
             AutomationProperties.SetName(grip, (string)grip.ToolTip);
             Grid.SetColumn(grip, column);
             Panel.SetZIndex(grip, 3);
@@ -1014,18 +1012,17 @@ namespace DailyWorkDesk
             layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = GroupPaneLayout.MinFeed });
             layout.ColumnDefinitions.Add(rightColumn);
             var roster = new StackPanel { Margin = new Thickness(8, 2, 7, 4) };
-            var brand = FollowCompact("群聊成员", 13, WorkspacePalette.Ink);
+            var brand = FollowCompact("群聊成员", 14, WorkspacePalette.Ink);
             brand.FontWeight = FontWeights.Bold;
             var botStore = _services.Bots;
             WorkBotRoster displayedBots = null;
             var memberUnread = new Dictionary<string, Border>(StringComparer.Ordinal);
             var members = new List<TaskGroupMember>();
             Action<TaskGroupMember> openMemberHistory = null;
-            var bindings = TaskGroupButton("绑定", WorkspacePalette.Surface, WorkspacePalette.Surface, WorkspacePalette.AccentText);
+            var bindings = TaskGroupButton("按成员绑定对话", WorkspacePalette.Surface, WorkspacePalette.Surface, WorkspacePalette.AccentText);
             var manage = TaskGroupButton("管理", WorkspacePalette.Surface, WorkspacePalette.Surface, WorkspacePalette.AccentText);
             var addBot = TaskGroupButton("", WorkspacePalette.Selected, WorkspacePalette.Selected, WorkspacePalette.AccentText);
             addBot.Content=WorkspaceIcon("新建", WorkspacePalette.AccentText, 16);
-            var memberHeader = new DockPanel { Margin = new Thickness(14,9,10,7) };
             foreach (var action in new[] { addBot,manage })
             {
                 action.Padding = new Thickness(5,2,5,2);
@@ -1034,25 +1031,20 @@ namespace DailyWorkDesk
                 action.ToolTip=action==addBot?"在本群新建 bot":"管理本群成员";
                 action.IsEnabled = !_services.UsesDemoData;
                 AutomationProperties.SetName(action,action==addBot?"在本群新建 bot":"管理 bot");
-                DockPanel.SetDock(action,Dock.Right);
-                memberHeader.Children.Add(action);
             }
-            brand.VerticalAlignment = VerticalAlignment.Center;
-            memberHeader.Children.Add(brand);
+            bindings.Padding=new Thickness(6,2,6,2);
+            bindings.Cursor=Cursors.Hand;
+            bindings.IsEnabled=!_services.UsesDemoData;
+            AutomationProperties.SetName(bindings,"按群成员绑定对话");
+            var memberHeader = GroupMembersHeader(brand,bindings,manage,addBot);
             var leftStack = new Grid();
-            leftStack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(42, GridUnitType.Star), MinHeight = 110 });
+            leftStack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48, GridUnitType.Star), MinHeight = 110 });
             leftStack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            leftStack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(58, GridUnitType.Star), MinHeight = 135 });
+            leftStack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(52, GridUnitType.Star), MinHeight = 135 });
             var knowledge = BuildGroupKnowledgeCard();
             var memberArea = new DockPanel();
             DockPanel.SetDock(memberHeader,Dock.Top);
             memberArea.Children.Add(memberHeader);
-            bindings.Content="按成员绑定对话";
-            bindings.Margin=new Thickness(10,0,10,4);
-            bindings.IsEnabled=!_services.UsesDemoData;
-            AutomationProperties.SetName(bindings,"按群成员绑定对话");
-            DockPanel.SetDock(bindings,Dock.Top);
-            memberArea.Children.Add(bindings);
             var memberBody = new StackPanel();
             memberBody.Children.Add(roster);
             memberBody.Children.Add(new Border { Child = knowledge.Root, Margin = new Thickness(8,0,7,8) });
@@ -1061,9 +1053,10 @@ namespace DailyWorkDesk
             AutomationProperties.SetName(membersScroll,"当前群聊成员");
             memberArea.Children.Add(membersScroll);
             Grid.SetRow(memberArea,2); leftStack.Children.Add(memberArea);
-            var railSplit = new GridSplitter { Height = 3, Background = CreateBrush(WorkspacePalette.Line),
+            var railSplit = new GridSplitter { Height = 4, Background = CreateBrush(WorkspacePalette.Line),
                 HorizontalAlignment = HorizontalAlignment.Stretch, ResizeDirection = GridResizeDirection.Rows,
                 ResizeBehavior = GridResizeBehavior.PreviousAndNext, ToolTip = "调整群聊与成员区域高度" };
+            AutomationProperties.SetName(railSplit,(string)railSplit.ToolTip);
             Grid.SetRow(railSplit,1); leftStack.Children.Add(railSplit);
             var left = new Border { Child = leftStack, Background = CreateBrush(WorkspacePalette.Surface), BorderThickness = new Thickness(0, 0, 1, 0), BorderBrush = CreateBrush(WorkspacePalette.Line) };
             layout.Children.Add(left);
@@ -1086,8 +1079,11 @@ namespace DailyWorkDesk
             var groupUnread = new TaskGroupUnread(_services.ReadReceipts);
             var pickerRows = new ObservableCollection<TaskGroupUnreadPickerRow>();
             TaskGroupUnreadPickerRow.RefreshRows(pickerRows, _services.WorkspaceStore.Read(WorkStore.Now.Date).Work);
+            AutomationProperties.SetAutomationId(left,"t3-group-rail");
             var groupPane = new DockPanel { Margin = new Thickness(8,12,8,7) };
-            var groupsTitle = FollowCompact("群聊",15,WorkspacePalette.Ink);
+            var groupsTitle = FollowCompact("群聊",14,WorkspacePalette.Ink);
+            groupsTitle.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Count") {
+                Source=pickerRows, StringFormat="群聊 {0}" });
             groupsTitle.FontWeight = FontWeights.SemiBold;
             groupsTitle.Margin = new Thickness(7,0,0,9);
             DockPanel.SetDock(groupsTitle,Dock.Top); groupPane.Children.Add(groupsTitle);

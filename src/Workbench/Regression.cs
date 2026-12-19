@@ -268,14 +268,14 @@ namespace DailyWorkDesk
             TaskGroupUnreadPickerRow.RefreshRows(rows, new[] { original });
             var selected = rows.Single();
             selected.Update(3);
-            var picker = new ComboBox { ItemsSource = rows, SelectedItem = selected };
+            var picker = new ListBox { ItemsSource = rows, SelectedItem = selected };
             int selectionChanges = 0;
             picker.SelectionChanged += delegate { selectionChanges++; };
             TaskGroupUnreadPickerRow.RefreshRows(rows, new[] { original, added });
             Assert(picker.Items.OfType<TaskGroupUnreadPickerRow>().Select(row => row.Name).SequenceEqual(new[] { "C", "Example" }),
                 "a new task appears in the existing picker");
             Assert(Object.ReferenceEquals(picker.SelectedItem, selected) && selectionChanges == 0 &&
-                selected.CountLabel == "3 未读", "refresh preserves the selected group, its draft handler and unread count");
+                selected.Badge == "3" && selected.CountLabel == "3 未读", "refresh preserves the selected group, its draft handler and unread count");
             Console.WriteLine("PASS: T3code task picker refresh");
             return 0;
         }

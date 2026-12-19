@@ -298,6 +298,41 @@ namespace DailyWorkDesk
 
     public partial class MainWindow
     {
+        private void CheckGroupNavigationLayout(FrameworkElement surface)
+        {
+            foreach(double width in new double[]{735,869,870,1039,1040,1500})
+            foreach(bool? preference in new bool?[]{null,true,false})
+            {
+                var normal=new GroupPaneLayout(width,preference,null,null,false);
+                var compact=new GroupPaneLayout(width+WorkspaceLayout.RailWidth,preference,null,null,true);
+                if(compact.Inline!=normal.Inline || compact.Files<normal.Files || compact.Members<=normal.Members ||
+                    (compact.Members+compact.Files)-(normal.Members+normal.Files)>WorkspaceLayout.RailWidth)
+                    throw new Exception("Reclaimed space must benefit the list without shrinking chat or changing files.");
+            }
+            if(!WorkspaceLayout.InHeader(true,false) || WorkspaceLayout.InHeader(true,true) ||
+                WorkspaceLayout.InHeader(false,false) || WorkspaceLayout.InHeader(false,true))
+                throw new Exception("Only a collapsed T3code workspace uses the header.");
+            var editor=GroupBotControls<TextBox>(surface).Single(x=>AutomationProperties.GetName(x)=="群聊消息正文");
+            var picker=GroupBotControls<ListBox>(surface).Single(x=>AutomationProperties.GetName(x)=="群聊任务");
+            var picked=picker.SelectedItem;
+            var before=editor.Text;
+            var marker=_monitorSidebar.Launcher;
+            var splitter=GroupBotControls<GridSplitter>(surface).Single(g=>AutomationProperties.GetName(g)=="调整群聊与成员区域高度");
+            foreach(bool expanded in new[]{true,false})
+            {
+                SetWorkspaceExpanded(expanded);
+                surface.Measure(new Size(940,575));
+                surface.Arrange(new Rect(0,0,940,575));
+                surface.UpdateLayout();
+                var group=(Grid)_taskGroup;
+                if(group.TranslatePoint(new Point(),surface).X!=(expanded?WorkspaceLayout.RailWidth:0) ||
+                    editor.Text!=before || picker.SelectedItem!=picked || _monitorSidebar.Launcher!=marker ||
+                    marker.ActualWidth<40 || _workspaceToggle.ActualWidth<20 || splitter.ActualWidth<150 ||
+                    !surface.IsAncestorOf(editor) || !surface.IsAncestorOf(picker))
+                    throw new Exception("Navigation layout changed the active group, composer or monitor launcher.");
+            }
+        }
+
         internal void CheckBotLayout(IWorkBots bots, WorkEvent work, string path)
         {
             RenderBotPanel((FrameworkElement)Content,1200,740,Path.Combine(path,"board.png"));
@@ -306,6 +341,7 @@ namespace DailyWorkDesk
             var surface = (FrameworkElement)Content;
             RenderBotPanel(surface, 1200, 740, Path.Combine(path,"group.png"));
             RenderBotPanel(surface, 940, 575, Path.Combine(path,"small.png"));
+            CheckGroupNavigationLayout(surface);
             foreach (double width in new double[]{722,760,870,990,1420})
             foreach (bool? requested in new bool?[]{null,true,false})
             {
