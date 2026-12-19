@@ -1314,7 +1314,7 @@ namespace DailyWorkDesk
                 mentionWarning.Visibility = reviewRecipients.Visibility = Visibility.Collapsed;
                 brand.Text = "群聊成员";
                 composer.Frame.IsEnabled = quotes.Root.IsEnabled = false;
-                readKnowledge();
+                if (layout.IsLoaded) readKnowledge();
                 if (work != null && !_services.UsesDemoData)
                 {
                     Func<bool> stale = () => version != System.Threading.Volatile.Read(ref rosterVersion);
@@ -1425,6 +1425,8 @@ namespace DailyWorkDesk
                 refresh();
             };
             refresh = async () => {
+                // Loaded populates the feed once the WPF dispatcher owns this view.
+                if (!layout.IsLoaded) return;
                 var work = selectedWork();
                 if (work == null)
                 {

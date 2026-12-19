@@ -463,6 +463,7 @@ namespace DailyWorkDesk
                 Assert(rejected && router.Read().Count==before,"cross-task preview refused and nothing sent");
                 if(Application.Current==null)new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
                 var window=new MainWindow(services);
+                System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(window.Dispatcher));
                 var field=typeof(MainWindow).GetField("_taskGroupNav",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
                 var button=(Button)field.GetValue(window);
                 Assert(button.Tag.Equals(true) && AutomationProperties.GetName(button)=="T3code 任务群聊","T3code is selected at startup");
