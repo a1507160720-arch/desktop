@@ -477,6 +477,7 @@ namespace DailyWorkDesk
                 var composer=find(root).OfType<TextBox>().Single(x=>AutomationProperties.GetName(x)=="群聊消息正文");
                 picker.SelectedItem=picker.Items.OfType<TaskGroupUnreadPickerRow>().Single(w=>w.WorkId==work);
                 composer.Text="Keep this draft.";
+                window.CheckGroupNavigationLayout((FrameworkElement)window.Content);
                 Assert((string)picker.SelectedValue==work && composer.Text=="Keep this draft.","selected group and draft");
                 Assert(find(root).OfType<Button>().Any(x=>AutomationProperties.GetName(x)=="添加文件或图片") &&
                     find(root).OfType<Button>().Any(x=>AutomationProperties.GetName(x)=="粘贴截图"),"attachment controls");

@@ -221,12 +221,15 @@ namespace DailyWorkDesk
             string dir = Path.Combine(Root, "process-test");
             var store = new WorkStore(dir);
             var work = Sample(1);
-            work.RecordedAt = WorkStore.Now.AddDays(-2).ToString("o", CultureInfo.InvariantCulture);
+            var now = WorkStore.Now;
+            work.RecordedAt = now.AddDays(-2).ToString("o", CultureInfo.InvariantCulture);
             work.Milestones.Clear();
             work.MilestoneTotal = null;
             work.ProgressPercent = 60;
             work.Link = "https://example.org/work";
             var other = Sample(2);
+            // Sample subtracts ten minutes, which can put the unrelated event on the previous day.
+            other.RecordedAt = now.ToString("o", CultureInfo.InvariantCulture);
             string path = Path.Combine(Root, "process-fixture.jsonl");
             WriteEvents(path, new[] { work, other });
             store.Import(path);
@@ -245,7 +248,7 @@ namespace DailyWorkDesk
             var historyFor = typeof(MainWindow).GetMethod("HistoryFor", BindingFlags.Static | BindingFlags.NonPublic);
             var oldCard = (IList<WorkEvent>)historyFor.Invoke(null, new object[] { steps[0], reopened.History });
             Assert(oldCard.Count == 1 && oldCard[0].EventId == work.EventId, "change cards do not include later timeline events");
-            var historical = store.Read(WorkStore.Now.Date.AddDays(-1));
+            var historical = store.Read(now.Date.AddDays(-1));
             Assert(historical.History[work.WorkId].Single().EventId == work.EventId &&
                 !historical.History.ContainsKey(other.WorkId), "historical timeline excludes later and unrelated events");
         }

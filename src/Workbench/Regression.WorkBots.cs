@@ -298,7 +298,7 @@ namespace DailyWorkDesk
 
     public partial class MainWindow
     {
-        private void CheckGroupNavigationLayout(FrameworkElement surface)
+        internal void CheckGroupNavigationLayout(FrameworkElement surface)
         {
             foreach(double width in new double[]{735,869,870,1039,1040,1500})
             foreach(bool? preference in new bool?[]{null,true,false})
