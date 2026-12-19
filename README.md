@@ -125,7 +125,7 @@ Codex 需在本机安装并登录。群聊按收件人选择投递。网页模�
 
 工作台对话设置：对话历史的高度和宽度可调，并会记住上次的设置。公开版不附带生产数据、凭据或绑定。Dot 的 Slack 唤醒仅在配置专用 Webhook 后发 DWD-WAKE，可用 DAILY_WORK_DESK_SLACK_DOT_MEMBER 指定 Dot 成员 ID，不发送正文或附件。恢复时按绑定网址识别同一对话，确认旧页关闭后才重开。具有草稿、附件或正在输出的页面会保留，工作台中的来源入口使用受管连接。
 
-如 WorkBuddy CLI 安装在非默认位置，可用 DAILYWORKDESK_WORKBUDDY_CLI 指向已安装入口。
+工作台通常从系统注册的 WorkBuddy 安装目录查找 CLI。需要自定义时，将 `DAILYWORKDESK_WORKBUDDY_CLI` 指向 CLI 入口脚本，并确保系统 Node.js 位于 `%ProgramFiles%\nodejs\node.exe`。
 
 准备本机 Python 3.11 或更高版本、Node.js、Playwright MCP 和已登录的日常 Chrome。使用本机 TOML 中的 `[mcp_servers.playwright_gemini]` 配置。`command` 指向你的 Node.js 可执行文件，`args` 的首项为 Playwright MCP `cli.js` 的绝对路径。日常 Chrome 模式还需要 Playwright 浏览器连接扩展，首次连接时按浏览器提示授权。可使用 `DAILY_WORK_DESK_PYTHON` 指定本机 Python。
 
@@ -133,7 +133,7 @@ Codex 需在本机安装并登录。群聊按收件人选择投递。网页模�
 .\DailyWorkDesk.exe --conversation-enable '<本机 MCP 配置>' '<本机 Chrome 用户数据目录>'
 ```
 
-在工作台的「绑定对话」中为当前工作设置 Gemini 原网址，再从「归集设置」连接日常 Chrome。显式使用 `--conversation-enable-startup` 可登记此安装的 Windows 开机启动项。使用 `--conversation-disable` 停用本工作区的后台归集，并移除指向此安装的启动项。账号、授权与绑定保存在本机。WorkBuddy CLI 可由系统安装信息发现，也可使用 `DAILY_WORK_DESK_WORKBUDDY_CLI` 指定安装入口。
+在工作台的「绑定对话」中为当前工作设置 Gemini 原网址，再从「归集设置」连接日常 Chrome。显式使用 `--conversation-enable-startup` 可登记此安装的 Windows 开机启动项。使用 `--conversation-disable` 停用本工作区的后台归集，并移除指向此安装的启动项。账号、授权与绑定保存在本机。
 
 运行 `scripts/Test-PublicSources.ps1` 可检查公开源码范围。`scripts/New-WindowsPackage.ps1` 在 `dist` 中生成 Windows 便携包和 SHA-256 校验文件。默认在独立目录启动程序，采样检查子进程、外部 TCP 连接和启动项。已有工作台窗口时，使用 `-CommandLineOnly` 只核对空工作区读取和启动项，桌面启动检查由 GitHub 的 Windows 环境执行。
 
